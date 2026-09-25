@@ -1,0 +1,8 @@
+accessWidener	v2	named
+accessible	class	net/minecraft/client/world/ClientChunkManager$ClientChunkMap
+accessible	method	com/mojang/blaze3d/pipeline/RenderPipeline$Builder	<init>	()V
+accessible	method	com/mojang/blaze3d/pipeline/RenderPipeline$Builder	withSnippet	(Lcom/mojang/blaze3d/pipeline/RenderPipeline$Snippet;)V
+accessible	field	net/minecraft/client/render/command/OrderedRenderCommandQueueImpl	batchingQueues	Lit/unimi/dsi/fastutil/ints/Int2ObjectAVLTreeMap;
+accessible	field	net/minecraft/client/render/RenderSetup	outputTarget	Lnet/minecraft/client/render/OutputTarget;
+accessible	class	net/minecraft/network/packet/c2s/play/PlayerInteractEntityC2SPacket$InteractType
+accessible	class	net/minecraft/network/packet/c2s/play/PlayerInteractEntityC2SPacket$InteractTypeHandler

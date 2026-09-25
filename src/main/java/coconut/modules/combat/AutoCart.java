@@ -1,0 +1,685 @@
+package coconut.modules.combat;
+
+import coconut.event.EventHandler;
+import coconut.event.events.input.KeyEvent;
+import coconut.event.events.input.MouseClickEvent;
+import coconut.event.events.packet.PacketEvent;
+import coconut.event.events.render.Render3DEvent;
+import coconut.event.events.world.TickEvent;
+import coconut.module.Categories;
+import coconut.module.Module;
+import coconut.render.ShapeMode;
+import coconut.setting.BoolSetting;
+import coconut.setting.DoubleSetting;
+import coconut.setting.KeybindSetting;
+import coconut.setting.Setting;
+import coconut.setting.SettingGroup;
+import coconut.util.Utils;
+import coconut.util.misc.Keybind;
+import coconut.util.misc.input.KeyAction;
+import coconut.mixin.ClientPlayerEntityAccessor;
+import coconut.setting.IntSetting;
+import coconut.util.player.FindItemResult;
+import coconut.util.player.InvUtils;
+import coconut.util.player.Rotations;
+import coconut.util.player.SlotUtils;
+import coconut.util.render.color.Color;
+import coconut.util.world.BlockUtils;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.enchantment.Enchantments;
+import net.minecraft.entity.vehicle.AbstractMinecartEntity;
+import net.minecraft.item.BowItem;
+import net.minecraft.item.Item;
+import net.minecraft.item.Items;
+import net.minecraft.item.ItemStack;
+import net.minecraft.network.packet.c2s.play.CloseHandledScreenC2SPacket;
+import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.FluidTags;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
+
+/**
+ * Schiene und TNT-Lore setzen - per Taste oder beim Bogenschuss.
+ *
+ * <p><b>Taste:</b> Schiene und Lore kommen auf den Block, den man ansieht (schaut man auf eine
+ * Schiene, nur die Lore). Danach liegt der Bogen in der Hand - am liebsten einer mit Flame -, und
+ * nach dem Schuss geht es zurueck auf den alten Slot.
+ *
+ * <p><b>Bogen:</b> Solange man spannt, wird der Pfeil vorausgerechnet und gezeigt, wo die Lore
+ * hinkaeme. Laesst man los, kommen Schiene und Lore genau dorthin, wo der Pfeil durchfliegt -
+ * noch bevor er dort ist. Die Idee stammt aus Hugons AutoCart; die Silk- und Vie-Module legten
+ * nur auf das Fadenkreuz.
+ *
+ * <p>Warum Flame: eine TNT-Lore geht durch einen Pfeil nur hoch, wenn er brennt
+ * ({@code TntMinecartEntity.damage} fragt {@code isOnFire()}). Im Wasser und im Regen
+ * erlischt der Pfeil.
+ *
+ * <p>Gesetzt wird mit festen Trefferpunkten auf die gemerkte Stelle, nicht ueber das
+ * Fadenkreuz - wer zwischen Schiene und Lore die Maus bewegt, trifft trotzdem. Beide Klicks
+ * gehen im selben Tick raus; der Server arbeitet sie der Reihe nach ab, die Schiene liegt also,
+ * wenn die Lore kommt. Waehrend des Spannens wird nicht umgeschaltet: ein Slotwechsel bricht
+ * das Spannen beim Server ab. Darum kommt die Lore beim Bogen erst nach dem Loslassen.
+ *
+ * <p>Pfeilbahn wie im Spiel ({@code PersistentProjectileEntity.tick}): erst bewegen, dann
+ * bremsen (Luft 0,99, Wasser 0,6), dann Schwerkraft 0,05. Start 0,1 unter Augenhoehe, Tempo
+ * Spannkraft x 3, dazu die eigene Bewegung des letzten Ticks.
+ */
+public class AutoCart extends Module {
+    private static final double GRAVITY = 0.05;
+    private static final double DRAG_AIR = 0.99;
+    private static final double DRAG_WATER = 0.6;
+    private static final double ARROW_SPEED = 3.0;
+    private static final int MAX_TICKS = 40;
+
+    /** Hitbox einer Lore auf einer Schiene: 0,98 breit, 0,7 hoch, auf Schienenhoehe. */
+    private static final double CART_HALF_WIDTH = 0.49;
+    private static final double CART_BOTTOM = 0.0625;
+    private static final double CART_HEIGHT = 0.7;
+
+    /** So viel Rand bekommt die Lore bei der Treffer-Pruefung - der Server rechnet mit 0,3, wir bleiben vorsichtig. */
+    private static final double HIT_MARGIN = 0.15;
+
+    /** Nach dem Setzen so lange auf den Schuss warten, dann trotzdem zurueckwechseln. */
+    private static final int BOW_WINDOW = 80;
+
+    /** Pause nach dem Setzen - gegen doppelte Loren. */
+    private static final int COOLDOWN = 10;
+
+    private static final int ROTATION_PRIORITY = 80;
+
+    private static final Color PATH_COLOR = new Color(255, 150, 40, 200);
+    private static final Color SPOT_SIDES = new Color(255, 60, 40, 50);
+    private static final Color SPOT_LINES = new Color(255, 60, 40, 230);
+
+    private final SettingGroup sgGeneral = settings.getDefaultGroup();
+
+    private final Setting<Keybind> placeKey = sgGeneral.add(new KeybindSetting.Builder()
+        .name("place-key")
+        .description("Taste: Schiene und TNT-Lore auf den Block, den du ansiehst - danach den Bogen in die Hand.")
+        .defaultValue(Keybind.none())
+        .build());
+
+    private final Setting<Boolean> onBow = sgGeneral.add(new BoolSetting.Builder()
+        .name("on-bow")
+        .description("Beim Bogenschuss: Schiene und Lore genau dorthin, wo der Pfeil durchfliegt.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> onlyFlame = sgGeneral.add(new BoolSetting.Builder()
+        .name("only-flame")
+        .description("Beim Bogenschuss nur mit Flame-Bogen - sonst zuendet der Pfeil die Lore nicht, und sie liegt nur rum.")
+        .defaultValue(true)
+        .visible(onBow::get)
+        .build());
+
+    private final Setting<Boolean> preview = sgGeneral.add(new BoolSetting.Builder()
+        .name("preview")
+        .description("Beim Spannen die Pfeilbahn und die Stelle der Lore zeigen.")
+        .defaultValue(true)
+        .visible(onBow::get)
+        .build());
+
+    private final Setting<Double> minDistance = sgGeneral.add(new DoubleSetting.Builder()
+        .name("min-distance")
+        .description("So weit muss die Lore beim Bogenschuss mindestens weg sein - die Explosion trifft sonst dich.")
+        .defaultValue(3.0)
+        .range(0.0, 4.5)
+        .sliderRange(0.0, 4.5)
+        .visible(onBow::get)
+        .build());
+
+    private final Setting<Boolean> switchToBow = sgGeneral.add(new BoolSetting.Builder()
+        .name("switch-to-bow")
+        .description("Nach dem Setzen per Taste den Bogen in die Hand nehmen (Flame zuerst).")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> switchBack = sgGeneral.add(new BoolSetting.Builder()
+        .name("switch-back")
+        .description("Nach dem Schuss (oder nach 4 Sekunden ohne Schuss) zurueck auf den alten Slot.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
+        .name("rotate")
+        .description("Zum Setzen zur Stelle schauen (fuer strenge Anti-Cheats). Kostet beim Bogenschuss einen Tick - der Pfeil kann dann schon vorbei sein.")
+        .defaultValue(false)
+        .build());
+
+    // --- Nachfuellen
+
+    private final SettingGroup sgRefill = settings.createGroup("Refill");
+
+    private final Setting<Boolean> refill = sgRefill.add(new BoolSetting.Builder()
+        .name("refill")
+        .description("Verbrauchte TNT-Loren aus dem Inventar in die Hotbar nachlegen. Loren stapeln nicht - jede braucht ihren eigenen Slot.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Integer> refillCarts = sgRefill.add(new IntSetting.Builder()
+        .name("carts-in-hotbar")
+        .description("So viele Loren sollen in der Hotbar liegen. Nachgelegt wird nur in leere Slots - am liebsten dorthin, wo vorher eine Lore lag.")
+        .defaultValue(2)
+        .range(1, 9)
+        .sliderRange(1, 5)
+        .visible(refill::get)
+        .build());
+
+    private final Setting<Boolean> refillRails = sgRefill.add(new BoolSetting.Builder()
+        .name("refill-rails")
+        .description("Sind keine Schienen mehr in der Hotbar, einen Stapel aus dem Inventar nachlegen.")
+        .defaultValue(true)
+        .visible(refill::get)
+        .build());
+
+    private final Setting<Integer> refillDelay = sgRefill.add(new IntSetting.Builder()
+        .name("refill-delay")
+        .description("Ticks zwischen zwei Nachlege-Klicks.")
+        .defaultValue(3)
+        .range(1, 20)
+        .sliderRange(1, 10)
+        .visible(refill::get)
+        .build());
+
+    /** Hotbar-Slots, in denen zuletzt eine Lore bzw. Schiene lag - dorthin wird nachgelegt. */
+    private final boolean[] cartSlots = new boolean[9];
+    private final boolean[] railSlots = new boolean[9];
+
+    private int refillWait;
+
+    /** Wo Schiene und Lore hinkommen. */
+    private record Spot(BlockPos pos, boolean needsRail, int arrowTick) {}
+
+    /** Die vorausgerechnete Pfeilbahn und die Stelle, die sie trifft. */
+    private record Plan(List<Vec3d> path, Spot spot) {}
+
+    /** Slot vor dem Ablauf, -1 = nichts zurueckzustellen. */
+    private int originalSlot = -1;
+
+    /** Ticks, die noch auf den Schuss gewartet wird; -1 = kein Warten. */
+    private int bowWait = -1;
+
+    /** Der Bogen-Slot, den das Modul gewaehlt hat - schaltet man selbst um, wird nichts zurueckgestellt. */
+    private int bowSlot = -1;
+
+    /** Nach dem Schuss einen Tick warten, dann zurueck. */
+    private boolean backNextTick;
+
+    private int cooldown;
+    private boolean warnedFlame;
+
+    public AutoCart() {
+        super(Categories.Combat, "auto-cart", "Setzt Schiene und TNT-Lore - per Taste oder genau in die Bahn deines Pfeils.", "cart", "tnt", "lore");
+    }
+
+    @Override
+    public void onActivate() {
+        reset();
+        warnedFlame = false;
+    }
+
+    @Override
+    public void onDeactivate() {
+        if (switchBack.get()) restore();
+        reset();
+    }
+
+    private void reset() {
+        originalSlot = -1;
+        bowWait = -1;
+        bowSlot = -1;
+        backNextTick = false;
+        cooldown = 0;
+    }
+
+    // ------------------------------------------------------------------ Ausloeser
+
+    @EventHandler
+    private void onKey(KeyEvent event) {
+        if (event.action == KeyAction.Press && mc.currentScreen == null && placeKey.get().matches(event.input)) placeOnCrosshair();
+    }
+
+    @EventHandler
+    private void onMouse(MouseClickEvent event) {
+        if (event.action == KeyAction.Press && mc.currentScreen == null && placeKey.get().matches(event.input)) placeOnCrosshair();
+    }
+
+    /**
+     * Der Schuss: das Loslassen-Paket geht raus, solange der Spieler noch spannt - die Spannzeit
+     * stimmt also noch. Gesetzt wird am Ende desselben Ticks ({@link #onPostTick}), nicht
+     * mittendrin: sonst ginge der Slotwechsel vor dem Schuss raus.
+     */
+    @EventHandler
+    private void onSend(PacketEvent.Send event) {
+        if (!(event.packet instanceof PlayerActionC2SPacket packet) || mc.player == null || mc.world == null) return;
+        if (packet.getAction() != PlayerActionC2SPacket.Action.RELEASE_USE_ITEM || !drawingBow()) return;
+
+        // Nach dem Setzen per Taste ist dies der Schuss auf die schon liegende Lore
+        if (bowWait >= 0) {
+            bowWait = -1;
+            backNextTick = true;
+            return;
+        }
+
+        if (!onBow.get() || cooldown > 0) return;
+        if (onlyFlame.get() && !Utils.hasEnchantment(mc.player.getActiveItem(), Enchantments.FLAME)) {
+            if (!warnedFlame) {
+                warnedFlame = true;
+                warning("Bogen ohne Flame - der Pfeil zuendet die Lore nicht (only-flame).");
+            }
+            return;
+        }
+
+        Plan plan = plan(BowItem.getPullProgress(mc.player.getItemUseTime()));
+        if (plan == null || plan.spot() == null) return;
+
+        // Nicht hier setzen: das Paket ist noch nicht raus. mc.execute liefe auf dem Spiel-Thread
+        // sofort - der Slotwechsel kaeme vor dem Schuss beim Server an, und der bricht dann das
+        // Spannen ab: kein Pfeil. Also am Ende dieses Ticks, dann ist der Schuss unterwegs.
+        pendingShot = plan.spot();
+    }
+
+    /** Die Stelle fuer die Lore nach dem Schuss - gesetzt am Ende des Ticks. */
+    private Spot pendingShot;
+
+    @EventHandler
+    private void onPostTick(TickEvent.Post event) {
+        Spot spot = pendingShot;
+        pendingShot = null;
+        if (spot == null || mc.player == null || mc.world == null) return;
+
+        // Danach zurueck auf den Bogen - man will gleich weiterschiessen
+        int before = mc.player.getInventory().getSelectedSlot();
+        place(spot, () -> {
+            if (switchBack.get()) InvUtils.swap(before, false);
+        });
+    }
+
+    /** Taste: Schiene und Lore auf den Block im Fadenkreuz, danach der Bogen. */
+    private void placeOnCrosshair() {
+        if (mc.player == null || mc.world == null || cooldown > 0) return;
+
+        Spot spot = crosshairSpot();
+        if (spot == null) {
+            if (mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK && isRail(hit.getBlockPos()) && hasCart(hit.getBlockPos())) {
+                warning("Da steht schon eine Lore.");
+            } else {
+                warning("Dafuer auf einen Block schauen, auf dem eine Schiene liegen kann (in Reichweite).");
+            }
+            return;
+        }
+
+        int before = mc.player.getInventory().getSelectedSlot();
+        place(spot, () -> {
+            if (originalSlot == -1) originalSlot = before;
+
+            FindItemResult bow = findBow();
+            if (switchToBow.get() && bow.found()) {
+                InvUtils.swap(bow.slot(), false);
+                bowSlot = bow.slot();
+                bowWait = BOW_WINDOW;
+            } else if (switchBack.get()) {
+                restore();
+            } else {
+                originalSlot = -1;
+            }
+        });
+    }
+
+    @EventHandler
+    private void onTick(TickEvent.Pre event) {
+        if (mc.player == null || mc.world == null) {
+            reset();
+            return;
+        }
+        if (cooldown > 0) cooldown--;
+        refillTick();
+
+        if (backNextTick) {
+            backNextTick = false;
+            finishBow();
+            return;
+        }
+
+        if (bowWait < 0) return;
+
+        // Selbst umgeschaltet: das gilt, nichts zurueckstellen
+        if (mc.player.getInventory().getSelectedSlot() != bowSlot) {
+            originalSlot = -1;
+            bowWait = -1;
+            return;
+        }
+
+        // Spannt man gerade, wartet die Uhr - der Schuss kommt ueber das Loslassen-Paket
+        if (!drawingBow() && --bowWait <= 0) finishBow();
+    }
+
+    private void finishBow() {
+        bowWait = -1;
+        if (switchBack.get() && mc.player.getInventory().getSelectedSlot() == bowSlot) restore();
+        originalSlot = -1;
+        bowSlot = -1;
+    }
+
+    private void restore() {
+        if (originalSlot != -1 && mc.player != null) InvUtils.swap(originalSlot, false);
+        originalSlot = -1;
+    }
+
+    // ------------------------------------------------------------------ Nachfuellen
+
+    /**
+     * Pro Durchgang hoechstens ein Klick: eine Lore (oder ein Schienenstapel) aus dem Inventar in
+     * einen leeren Hotbar-Slot tauschen.
+     *
+     * <p>Wie beim Inventory Shield: Sprint aus, ein SWAP-Klick auf das Spielerinventar, sofort
+     * "Inventar zu" hinterher - alles vor dem Bewegungspaket des Ticks. Ohne das verwirft der
+     * Anti-Cheat auf HugoSMP Inventarklicks im Laufen. Nicht beim Spannen (der Server koennte
+     * das Spannen abbrechen), nicht direkt nach dem Setzen und nicht mit offenem Menue.
+     */
+    private void refillTick() {
+        rememberSlots();
+
+        if (!refill.get()) return;
+        if (refillWait > 0) {
+            refillWait--;
+            return;
+        }
+        if (mc.currentScreen != null || mc.player.isUsingItem() || cooldown > 0 || pendingShot != null) return;
+        if (!mc.player.currentScreenHandler.getCursorStack().isEmpty()) return;
+
+        if (count(Items.TNT_MINECART) < refillCarts.get() && moveIntoHotbar(stack -> stack.isOf(Items.TNT_MINECART), cartSlots)) return;
+        if (refillRails.get() && !findRail().found()) moveIntoHotbar(AutoCart::isRailItem, railSlots);
+    }
+
+    /** Merken, wo Loren und Schienen liegen - dorthin kommen sie auch wieder. */
+    private void rememberSlots() {
+        for (int i = 0; i < 9; i++) {
+            ItemStack stack = mc.player.getInventory().getStack(i);
+            if (stack.isOf(Items.TNT_MINECART)) {
+                cartSlots[i] = true;
+                railSlots[i] = false;
+            } else if (isRailItem(stack)) {
+                railSlots[i] = true;
+                cartSlots[i] = false;
+            } else if (!stack.isEmpty()) {
+                // Liegt dort jetzt etwas anderes, gehoert der Slot nicht mehr der Lore
+                cartSlots[i] = false;
+                railSlots[i] = false;
+            }
+        }
+    }
+
+    /** Das erste passende Item aus dem Inventar (9-35) in einen leeren Hotbar-Slot; true, wenn geklickt. */
+    private boolean moveIntoHotbar(java.util.function.Predicate<ItemStack> item, boolean[] preferred) {
+        FindItemResult source = InvUtils.find(item, 9, 35);
+        if (!source.found()) return false;
+
+        int target = emptyHotbarSlot(preferred);
+        if (target == -1) return false;
+
+        if (mc.player.isSprinting()) {
+            mc.player.setSprinting(false);
+            ((ClientPlayerEntityAccessor) mc.player).coconut$sendSprintingPacket();
+        }
+
+        int syncId = mc.player.playerScreenHandler.syncId;
+        mc.interactionManager.clickSlot(syncId, SlotUtils.indexToId(source.slot()), target, SlotActionType.SWAP, mc.player);
+        mc.getNetworkHandler().sendPacket(new CloseHandledScreenC2SPacket(syncId));
+
+        refillWait = refillDelay.get();
+        return true;
+    }
+
+    /** Ein leerer Hotbar-Slot - zuerst einer, in dem so ein Item lag. Nie einer, der anderen gehoert. */
+    private int emptyHotbarSlot(boolean[] preferred) {
+        int fallback = -1;
+        for (int i = 0; i < 9; i++) {
+            if (!mc.player.getInventory().getStack(i).isEmpty()) continue;
+            if (preferred[i]) return i;
+            // Leere Slots, die einmal Lore/Schiene waren, sind fuer die andere Sorte reserviert
+            if (fallback == -1 && !cartSlots[i] && !railSlots[i]) fallback = i;
+        }
+        return fallback;
+    }
+
+    private int count(Item item) {
+        int n = 0;
+        for (int i = 0; i < 9; i++) if (mc.player.getInventory().getStack(i).isOf(item)) n++;
+        return n;
+    }
+
+    private static boolean isRailItem(ItemStack stack) {
+        return stack.isOf(Items.RAIL) || stack.isOf(Items.DETECTOR_RAIL) || stack.isOf(Items.ACTIVATOR_RAIL) || stack.isOf(Items.POWERED_RAIL);
+    }
+
+    // ------------------------------------------------------------------ Setzen
+
+    /**
+     * Schiene (falls noetig) und Lore im selben Tick - mit festen Trefferpunkten. {@code after}
+     * laeuft direkt danach; mit {@code rotate} kommt beides erst mit der Drehung.
+     */
+    private void place(Spot spot, Runnable after) {
+        FindItemResult cart = InvUtils.findInHotbar(Items.TNT_MINECART);
+        if (!cart.found()) {
+            warning("Keine TNT-Lore in der Hotbar.");
+            return;
+        }
+
+        FindItemResult rail = spot.needsRail() ? findRail() : null;
+        if (rail != null && !rail.found()) {
+            warning("Keine Schiene in der Hotbar.");
+            return;
+        }
+
+        BlockPos pos = spot.pos();
+        BlockHitResult railHit = new BlockHitResult(new Vec3d(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5), Direction.UP, pos.down(), false);
+        BlockHitResult cartHit = new BlockHitResult(new Vec3d(pos.getX() + 0.5, pos.getY() + CART_BOTTOM, pos.getZ() + 0.5), Direction.UP, pos, false);
+
+        Runnable action = () -> {
+            if (rail != null) {
+                InvUtils.swap(rail.slot(), false);
+                BlockUtils.interact(railHit, Hand.MAIN_HAND, true);
+            }
+            InvUtils.swap(cart.slot(), false);
+            BlockUtils.interact(cartHit, Hand.MAIN_HAND, true);
+            after.run();
+        };
+
+        if (rotate.get()) {
+            Vec3d at = railHit.getPos();
+            Rotations.rotate(Rotations.getYaw(at), Rotations.getPitch(at), ROTATION_PRIORITY, action);
+        } else {
+            action.run();
+        }
+
+        cooldown = COOLDOWN;
+    }
+
+    // ------------------------------------------------------------------ Stellen finden
+
+    /** Die Stelle im Fadenkreuz: auf einer Schiene nur die Lore, sonst Schiene obendrauf. */
+    private Spot crosshairSpot() {
+        if (!(mc.crosshairTarget instanceof BlockHitResult hit) || hit.getType() != HitResult.Type.BLOCK) return null;
+
+        BlockPos looked = hit.getBlockPos();
+        if (mc.world.getBlockState(looked).isIn(BlockTags.RAILS)) {
+            return inReach(looked) && !hasCart(looked) ? new Spot(looked, false, 0) : null;
+        }
+
+        // Oben drauf, oder - schaut man seitlich auf einen Block - davor
+        BlockPos pos = hit.getSide() == Direction.UP ? looked.up() : looked.offset(hit.getSide());
+        return canHostCart(pos) ? new Spot(pos, !isRail(pos), 0) : null;
+    }
+
+    /**
+     * Den Pfeil Tick fuer Tick nachrechnen und die erste Stelle suchen, an der eine Lore in
+     * seiner Bahn stuende - in Reichweite, mit Abstand zu einem selbst.
+     */
+    private Plan plan(float pull) {
+        if (pull < 0.1F) return null;   // so schwach gespannt geht kein Pfeil raus
+
+        Vec3d pos = new Vec3d(mc.player.getX(), mc.player.getEyeY() - 0.1, mc.player.getZ());
+        Vec3d v = arrowVelocity(pull);
+        Vec3d eyes = mc.player.getEyePos();
+        double reach = mc.player.getBlockInteractionRange();
+
+        List<Vec3d> path = new ArrayList<>();
+        Set<BlockPos> checked = new HashSet<>();
+        path.add(pos);
+
+        for (int tick = 0; tick < MAX_TICKS; tick++) {
+            Vec3d next = pos.add(v);
+            BlockHitResult block = mc.world.raycast(new RaycastContext(pos, next,
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, mc.player));
+            boolean blocked = block.getType() != HitResult.Type.MISS;
+            Vec3d end = blocked ? block.getPos() : next;
+
+            Spot spot = spotOnSegment(pos, end, tick, eyes, reach, checked);
+            path.add(end);
+            if (spot != null) return new Plan(path, spot);
+
+            // Hinter der Reichweite kommt keine Stelle mehr in Frage, im Wasser erlischt der Pfeil
+            if (blocked || end.distanceTo(eyes) > reach + 2.0) break;
+            if (mc.world.getFluidState(BlockPos.ofFloored(end)).isIn(FluidTags.WATER)) break;
+
+            pos = next;
+            v = v.multiply(DRAG_AIR).add(0.0, -GRAVITY, 0.0);
+        }
+
+        return new Plan(path, null);
+    }
+
+    /** Die erste Stelle auf dieser Strecke, an der eine Lore vom Pfeil getroffen wuerde. */
+    private Spot spotOnSegment(Vec3d from, Vec3d to, int tick, Vec3d eyes, double reach, Set<BlockPos> checked) {
+        double length = from.distanceTo(to);
+        int steps = Math.max(1, (int) Math.ceil(length / 0.25));
+
+        for (int i = 0; i <= steps; i++) {
+            Vec3d at = from.lerp(to, (double) i / steps);
+            BlockPos inside = BlockPos.ofFloored(at);
+
+            for (BlockPos pos : new BlockPos[] {inside, inside.down()}) {
+                if (!checked.add(pos)) continue;
+
+                Vec3d center = Vec3d.ofCenter(pos);
+                if (center.distanceTo(eyes) > reach) continue;
+                if (center.distanceTo(mc.player.getEntityPos()) < minDistance.get()) continue;
+                if (!canHostCart(pos)) continue;
+                if (!cartBox(pos).raycast(from, to).isPresent() && !cartBox(pos).contains(from)) continue;
+
+                return new Spot(pos, !isRail(pos), tick);
+            }
+        }
+
+        return null;
+    }
+
+    /** Kann hier eine Lore stehen - auf einer vorhandenen Schiene oder auf einer, die man legen kann? */
+    private boolean canHostCart(BlockPos pos) {
+        if (!inReach(pos) || hasCart(pos)) return false;
+        if (isRail(pos)) return true;
+
+        BlockState state = mc.world.getBlockState(pos);
+        return state.isReplaceable() && state.getFluidState().isEmpty() && Block.hasTopRim(mc.world, pos.down());
+    }
+
+    private boolean isRail(BlockPos pos) {
+        return mc.world.getBlockState(pos).isIn(BlockTags.RAILS);
+    }
+
+    private boolean inReach(BlockPos pos) {
+        return mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) <= mc.player.getBlockInteractionRange();
+    }
+
+    private boolean hasCart(BlockPos pos) {
+        return !mc.world.getEntitiesByClass(AbstractMinecartEntity.class, new Box(pos), entity -> true).isEmpty();
+    }
+
+    private static Box cartBox(BlockPos pos) {
+        double x = pos.getX() + 0.5;
+        double z = pos.getZ() + 0.5;
+        double w = CART_HALF_WIDTH + HIT_MARGIN;
+        return new Box(x - w, pos.getY() + CART_BOTTOM - HIT_MARGIN, z - w,
+            x + w, pos.getY() + CART_BOTTOM + CART_HEIGHT + HIT_MARGIN, z + w);
+    }
+
+    /** Wie der Server den Pfeil losschickt - Blickrichtung mal Tempo, dazu die eigene Bewegung. */
+    private Vec3d arrowVelocity(float pull) {
+        float yaw = mc.player.getYaw();
+        float pitch = mc.player.getPitch();
+        double rad = Math.PI / 180.0;
+        Vec3d look = new Vec3d(
+            -MathHelper.sin((float) (yaw * rad)) * MathHelper.cos((float) (pitch * rad)),
+            -MathHelper.sin((float) (pitch * rad)),
+            MathHelper.cos((float) (yaw * rad)) * MathHelper.cos((float) (pitch * rad)));
+
+        Vec3d movement = mc.player.getEntityPos().subtract(mc.player.lastX, mc.player.lastY, mc.player.lastZ);
+        return look.normalize().multiply(pull * ARROW_SPEED)
+            .add(movement.x, mc.player.isOnGround() ? 0.0 : movement.y, movement.z);
+    }
+
+    // ------------------------------------------------------------------ Gegenstaende
+
+    private boolean drawingBow() {
+        return mc.player.isUsingItem() && mc.player.getActiveItem().isOf(Items.BOW);
+    }
+
+    /** Ein Bogen in der Hotbar - einer mit Flame zuerst. */
+    private FindItemResult findBow() {
+        FindItemResult flame = InvUtils.findInHotbar(stack -> stack.isOf(Items.BOW) && Utils.hasEnchantment(stack, Enchantments.FLAME));
+        return flame.found() ? flame : InvUtils.findInHotbar(Items.BOW);
+    }
+
+    /** Eine Schiene - die normale zuerst, die anderen tun es auch. */
+    private FindItemResult findRail() {
+        for (Item item : new Item[] {Items.RAIL, Items.DETECTOR_RAIL, Items.ACTIVATOR_RAIL, Items.POWERED_RAIL}) {
+            FindItemResult found = InvUtils.findInHotbar(item);
+            if (found.found()) return found;
+        }
+        return InvUtils.findInHotbar(Items.RAIL);   // nicht gefunden
+    }
+
+    // ------------------------------------------------------------------ Vorschau
+
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (!onBow.get() || !preview.get() || mc.player == null || mc.world == null || !drawingBow()) return;
+        if (onlyFlame.get() && !Utils.hasEnchantment(mc.player.getActiveItem(), Enchantments.FLAME)) return;
+
+        Plan plan = plan(BowItem.getPullProgress(mc.player.getItemUseTime()));
+        if (plan == null) return;
+
+        List<Vec3d> path = plan.path();
+        for (int i = 1; i < path.size(); i++) {
+            Vec3d a = path.get(i - 1);
+            Vec3d b = path.get(i);
+            event.renderer.line(a.x, a.y, a.z, b.x, b.y, b.z, PATH_COLOR);
+        }
+
+        if (plan.spot() != null) {
+            BlockPos p = plan.spot().pos();
+            event.renderer.box(p.getX(), p.getY(), p.getZ(), p.getX() + 1, p.getY() + CART_BOTTOM + CART_HEIGHT, p.getZ() + 1,
+                SPOT_SIDES, SPOT_LINES, ShapeMode.Both, 0);
+        }
+    }
+
+    @Override
+    public String getInfoString() {
+        return bowWait >= 0 ? "Bogen" : null;
+    }
+}

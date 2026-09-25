@@ -1,0 +1,11 @@
+.gradle/
+build/
+run/
+*.log
+
+# Lizenz-Zugangsdaten bleiben lokal
+license.properties
+cryptolens.properties
+
+# IDE
+.idea/

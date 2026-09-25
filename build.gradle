@@ -1,0 +1,70 @@
+plugins {
+	id 'fabric-loom' version '1.17.19'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+repositories {
+	maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+	mavenCentral()
+}
+
+loom {
+	accessWidenerPath = file("src/main/resources/coconut.accesswidener")
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+	// Lizenzpruefung. 'include' legt die Bibliothek als Jar-in-Jar ins Mod-Jar, sonst fehlt
+	// sie im Spiel. Gson bringt Minecraft schon mit, darum ohne transitive Abhaengigkeiten.
+	implementation("io.cryptolens:cryptolens:${project.cryptolens_version}") { transitive = false }
+	include("io.cryptolens:cryptolens:${project.cryptolens_version}") { transitive = false }
+
+	// Der Maschinencode der Bibliothek liest Hardware-Merkmale und braucht dafuer oshi.
+	implementation "com.github.oshi:oshi-core:${project.oshi_version}"
+	include "com.github.oshi:oshi-core:${project.oshi_version}"
+
+	testImplementation "org.junit.jupiter:junit-jupiter:5.11.3"
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+test {
+	useJUnitPlatform()
+}
+
+// Der Access Token gehoert nicht ins Repo. Er kommt aus einer lokalen Gradle-Eigenschaft
+// (~/.gradle/gradle.properties) oder aus der Umgebung und wird beim Bauen in die Resource
+// geschrieben. Fehlt er, bleibt das Feld leer - der Client sagt das dann verstaendlich.
+def cryptolensToken = project.findProperty('cryptolens_token') ?: System.getenv('CRYPTOLENS_TOKEN') ?: ''
+
+processResources {
+	inputs.property "version", project.version
+	inputs.property "cryptolens_token", cryptolensToken
+
+	filesMatching("fabric.mod.json") {
+		expand "version": project.version
+	}
+	filesMatching("coconut-license.properties") {
+		expand "cryptolens_token": cryptolensToken
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 21
+	it.options.encoding = 'UTF-8'
+	it.options.compilerArgs << '-Xmaxerrs' << '3000'
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
