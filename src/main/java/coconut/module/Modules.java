@@ -61,6 +61,7 @@ public class Modules {
         register(new coconut.modules.combat.CobwebCrit(), "Cave");
         register(new coconut.modules.combat.LeverProtect(), "Cave");
         register(new coconut.modules.combat.WebLever(), "Cave");
+        register(new coconut.modules.combat.AntiTrap(), "General");
         register(new coconut.modules.combat.AutoCart(), "General");
         register(new coconut.modules.combat.AutoMace(), "General");
         register(new coconut.modules.combat.AutoPull(), "General");
