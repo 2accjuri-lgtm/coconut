@@ -44,6 +44,7 @@ import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
@@ -110,6 +111,12 @@ public class AutoCart extends Module {
     private final Setting<Keybind> placeKey = sgGeneral.add(new KeybindSetting.Builder()
         .name("place-key")
         .description("Taste: Schiene und TNT-Lore auf den Block, den du ansiehst - danach den Bogen in die Hand.")
+        .defaultValue(Keybind.none())
+        .build());
+
+    private final Setting<Keybind> doubleKey = sgGeneral.add(new KeybindSetting.Builder()
+        .name("double-key")
+        .description("Taste: Double Cart - Schiene und ZWEI TNT-Loren auf dieselbe Stelle, ein Flame-Pfeil zuendet beide. Steht schon eine Lore dort (Lore oder Schiene ansehen), kommt eine dazu. Braucht zwei Loren-Slots in der Hotbar.")
         .defaultValue(Keybind.none())
         .build());
 
@@ -250,12 +257,16 @@ public class AutoCart extends Module {
 
     @EventHandler
     private void onKey(KeyEvent event) {
-        if (event.action == KeyAction.Press && mc.currentScreen == null && placeKey.get().matches(event.input)) placeOnCrosshair();
+        if (event.action != KeyAction.Press || mc.currentScreen != null) return;
+        if (placeKey.get().matches(event.input)) placeOnCrosshair();
+        else if (doubleKey.get().matches(event.input)) placeDouble();
     }
 
     @EventHandler
     private void onMouse(MouseClickEvent event) {
-        if (event.action == KeyAction.Press && mc.currentScreen == null && placeKey.get().matches(event.input)) placeOnCrosshair();
+        if (event.action != KeyAction.Press || mc.currentScreen != null) return;
+        if (placeKey.get().matches(event.input)) placeOnCrosshair();
+        else if (doubleKey.get().matches(event.input)) placeDouble();
     }
 
     /**
@@ -323,8 +334,34 @@ public class AutoCart extends Module {
             return;
         }
 
+        placeThenBow(spot, 1);
+    }
+
+    /**
+     * Double Cart: zwei TNT-Loren auf dieselbe Schiene, im selben Tick. Schaut man auf eine
+     * Schiene mit einer Lore (oder auf die Lore selbst), kommt nur die zweite dazu.
+     */
+    private void placeDouble() {
+        if (mc.player == null || mc.world == null || cooldown > 0) return;
+
+        Spot spot = doubleSpot();
+        if (spot == null) {
+            warning("Dafuer auf einen Block, eine Schiene oder eine Lore schauen (in Reichweite).");
+            return;
+        }
+
+        int missing = 2 - cartsAt(spot.pos());
+        if (missing <= 0) {
+            warning("Da stehen schon zwei Loren.");
+            return;
+        }
+        placeThenBow(spot, missing);
+    }
+
+    /** Setzen, danach den Bogen in die Hand (oder zurueck auf den alten Slot). */
+    private void placeThenBow(Spot spot, int carts) {
         int before = mc.player.getInventory().getSelectedSlot();
-        place(spot, () -> {
+        place(spot, carts, () -> {
             if (originalSlot == -1) originalSlot = before;
 
             FindItemResult bow = findBow();
@@ -474,11 +511,25 @@ public class AutoCart extends Module {
      * laeuft direkt danach; mit {@code rotate} kommt beides erst mit der Drehung.
      */
     private void place(Spot spot, Runnable after) {
-        FindItemResult cart = InvUtils.findInHotbar(Items.TNT_MINECART);
-        if (!cart.found()) {
+        place(spot, 1, after);
+    }
+
+    /**
+     * Wie {@link #place(Spot, Runnable)}, aber mit {@code carts} Loren auf dieselbe Schiene.
+     * Loren stapeln nicht - jede kommt aus einem eigenen Hotbar-Slot. Der Server prueft beim
+     * Setzen nur, ob dort eine Schiene liegt, nicht ob schon eine Lore darauf steht.
+     */
+    private void place(Spot spot, int carts, Runnable after) {
+        List<Integer> cartSlots = new ArrayList<>();
+        for (int i = 0; i < 9 && cartSlots.size() < carts; i++) {
+            if (mc.player.getInventory().getStack(i).isOf(Items.TNT_MINECART)) cartSlots.add(i);
+        }
+        if (cartSlots.isEmpty()) {
             warning("Keine TNT-Lore in der Hotbar.");
             return;
         }
+        if (cartSlots.size() < carts) warning("Nur %d Lore%s in der Hotbar - fuer Double Cart zwei Slots mit Loren belegen.",
+            cartSlots.size(), cartSlots.size() == 1 ? "" : "n");
 
         FindItemResult rail = spot.needsRail() ? findRail() : null;
         if (rail != null && !rail.found()) {
@@ -495,8 +546,10 @@ public class AutoCart extends Module {
                 InvUtils.swap(rail.slot(), false);
                 BlockUtils.interact(railHit, Hand.MAIN_HAND, true);
             }
-            InvUtils.swap(cart.slot(), false);
-            BlockUtils.interact(cartHit, Hand.MAIN_HAND, true);
+            for (int slot : cartSlots) {
+                InvUtils.swap(slot, false);
+                BlockUtils.interact(cartHit, Hand.MAIN_HAND, true);
+            }
             after.run();
         };
 
@@ -524,6 +577,26 @@ public class AutoCart extends Module {
         // Oben drauf, oder - schaut man seitlich auf einen Block - davor
         BlockPos pos = hit.getSide() == Direction.UP ? looked.up() : looked.offset(hit.getSide());
         return canHostCart(pos) ? new Spot(pos, !isRail(pos), 0) : null;
+    }
+
+    /**
+     * Die Stelle fuer Double Cart: wie im Fadenkreuz, aber eine Schiene mit schon einer Lore
+     * darauf gilt auch - und schaut man die Lore selbst an, zaehlt die Schiene unter ihr.
+     */
+    private Spot doubleSpot() {
+        if (mc.crosshairTarget instanceof EntityHitResult hit && hit.getEntity() instanceof AbstractMinecartEntity cart) {
+            BlockPos pos = cart.getBlockPos();
+            return isRail(pos) && inReach(pos) ? new Spot(pos, false, 0) : null;
+        }
+        if (mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK && isRail(hit.getBlockPos())) {
+            return inReach(hit.getBlockPos()) ? new Spot(hit.getBlockPos(), false, 0) : null;
+        }
+        return crosshairSpot();
+    }
+
+    /** Wie viele Loren schon auf dieser Schiene stehen. */
+    private int cartsAt(BlockPos pos) {
+        return mc.world.getEntitiesByClass(AbstractMinecartEntity.class, new Box(pos), entity -> true).size();
     }
 
     /**
