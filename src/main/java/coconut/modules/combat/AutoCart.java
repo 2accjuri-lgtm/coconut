@@ -92,9 +92,6 @@ public class AutoCart extends Module {
     private static final double CART_BOTTOM = 0.0625;
     private static final double CART_HEIGHT = 0.7;
 
-    /** So viel Rand bekommt die Lore bei der Treffer-Pruefung - der Server rechnet mit 0,3, wir bleiben vorsichtig. */
-    private static final double HIT_MARGIN = 0.15;
-
     /** Nach dem Setzen so lange auf den Schuss warten, dann trotzdem zurueckwechseln. */
     private static final int BOW_WINDOW = 80;
 
@@ -151,8 +148,8 @@ public class AutoCart extends Module {
 
     private final Setting<Double> minDistance = sgGeneral.add(new DoubleSetting.Builder()
         .name("min-distance")
-        .description("So weit muss die Lore beim Bogenschuss mindestens weg sein - die Explosion trifft sonst dich.")
-        .defaultValue(3.0)
+        .description("So weit muss die Lore beim Bogenschuss mindestens weg sein. 0 = auch direkt vor dir - dann trifft die Explosion dich mit.")
+        .defaultValue(0.0)
         .range(0.0, 4.5)
         .sliderRange(0.0, 4.5)
         .visible(onBow::get)
@@ -326,7 +323,7 @@ public class AutoCart extends Module {
             return;
         }
 
-        Plan plan = plan(BowItem.getPullProgress(mc.player.getItemUseTime()));
+        Plan plan = plan(mc.player.getItemUseTime());
         if (plan == null || plan.spot() == null) return;
 
         // Nicht hier setzen: das Paket ist noch nicht raus. mc.execute liefe auf dem Spiel-Thread
@@ -887,31 +884,78 @@ public class AutoCart extends Module {
     }
 
     /**
-     * Den Pfeil Tick fuer Tick nachrechnen und die erste Stelle suchen, an der eine Lore in
-     * seiner Bahn stuende - in Reichweite, mit Abstand zu einem selbst.
+     * Den Pfeil Tick fuer Tick nachrechnen und die beste Stelle fuer die Lore in seiner Bahn
+     * suchen - in Reichweite, mit Abstand zu einem selbst.
+     *
+     * <p>Die Spannzeit, mit der der Server rechnet, kann um einen Tick von der eigenen abweichen;
+     * bei kurz gespanntem Bogen aendert das die Bahn deutlich. Darum wird jede Stelle auch gegen
+     * die Bahnen mit einem Tick mehr und weniger geprueft und die genommen, die am meisten davon
+     * aushaelt - bei Gleichstand die weiter entfernte.
      */
-    private Plan plan(float pull) {
+    private Plan plan(int useTicks) {
+        float pull = BowItem.getPullProgress(useTicks);
         if (pull < 0.1F) return null;   // so schwach gespannt geht kein Pfeil raus
 
+        List<Vec3d> path = arrowPath(pull);
+        List<List<Vec3d>> variants = List.of(arrowPath(BowItem.getPullProgress(Math.max(0, useTicks - 1))),
+            arrowPath(BowItem.getPullProgress(useTicks + 1)));
+
+        Vec3d eyes = mc.player.getEyePos();
+        double reach = mc.player.getBlockInteractionRange();
+        Set<BlockPos> checked = new HashSet<>();
+        Spot best = null;
+        int bestScore = -1;
+
+        for (int tick = 0; tick + 1 < path.size(); tick++) {
+            Vec3d from = path.get(tick);
+            Vec3d to = path.get(tick + 1);
+            int steps = Math.max(1, (int) Math.ceil(from.distanceTo(to) / 0.25));
+
+            for (int i = 0; i <= steps; i++) {
+                BlockPos inside = BlockPos.ofFloored(from.lerp(to, (double) i / steps));
+                for (BlockPos pos : new BlockPos[] {inside, inside.down()}) {
+                    if (!checked.add(pos)) continue;
+
+                    Vec3d center = Vec3d.ofCenter(pos);
+                    if (center.distanceTo(eyes) > reach) continue;
+                    if (center.distanceTo(mc.player.getEntityPos()) < minDistance.get()) continue;
+                    if (!canHostCart(pos)) continue;
+
+                    int hitTick = firstHit(path, pos);
+                    if (hitTick < 0) continue;
+
+                    int score = 1;
+                    for (List<Vec3d> variant : variants) if (firstHit(variant, pos) >= 0) score++;
+                    // Gleich sicher: die weiter entfernte - weniger Explosion fuer einen selbst,
+                    // und die Lore steht laenger, bevor der Pfeil kommt
+                    if (score > bestScore || score == bestScore
+                        && center.squaredDistanceTo(eyes) > Vec3d.ofCenter(best.pos()).squaredDistanceTo(eyes)) {
+                        best = new Spot(pos, !isRail(pos), hitTick);
+                        bestScore = score;
+                    }
+                }
+            }
+        }
+
+        return new Plan(path, best);
+    }
+
+    /** Die Bahn des Pfeils: bewegen, bremsen 0,99, Schwerkraft 0,05 - bis Block, Wasser oder weit hinter der Reichweite. */
+    private List<Vec3d> arrowPath(float pull) {
         Vec3d pos = new Vec3d(mc.player.getX(), mc.player.getEyeY() - 0.1, mc.player.getZ());
         Vec3d v = arrowVelocity(pull);
         Vec3d eyes = mc.player.getEyePos();
         double reach = mc.player.getBlockInteractionRange();
 
         List<Vec3d> path = new ArrayList<>();
-        Set<BlockPos> checked = new HashSet<>();
         path.add(pos);
-
         for (int tick = 0; tick < MAX_TICKS; tick++) {
             Vec3d next = pos.add(v);
             BlockHitResult block = mc.world.raycast(new RaycastContext(pos, next,
                 RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, mc.player));
             boolean blocked = block.getType() != HitResult.Type.MISS;
             Vec3d end = blocked ? block.getPos() : next;
-
-            Spot spot = spotOnSegment(pos, end, tick, eyes, reach, checked);
             path.add(end);
-            if (spot != null) return new Plan(path, spot);
 
             // Hinter der Reichweite kommt keine Stelle mehr in Frage, im Wasser erlischt der Pfeil
             if (blocked || end.distanceTo(eyes) > reach + 2.0) break;
@@ -920,33 +964,21 @@ public class AutoCart extends Module {
             pos = next;
             v = v.multiply(DRAG_AIR).add(0.0, -GRAVITY, 0.0);
         }
-
-        return new Plan(path, null);
+        return path;
     }
 
-    /** Die erste Stelle auf dieser Strecke, an der eine Lore vom Pfeil getroffen wuerde. */
-    private Spot spotOnSegment(Vec3d from, Vec3d to, int tick, Vec3d eyes, double reach, Set<BlockPos> checked) {
-        double length = from.distanceTo(to);
-        int steps = Math.max(1, (int) Math.ceil(length / 0.25));
-
-        for (int i = 0; i <= steps; i++) {
-            Vec3d at = from.lerp(to, (double) i / steps);
-            BlockPos inside = BlockPos.ofFloored(at);
-
-            for (BlockPos pos : new BlockPos[] {inside, inside.down()}) {
-                if (!checked.add(pos)) continue;
-
-                Vec3d center = Vec3d.ofCenter(pos);
-                if (center.distanceTo(eyes) > reach) continue;
-                if (center.distanceTo(mc.player.getEntityPos()) < minDistance.get()) continue;
-                if (!canHostCart(pos)) continue;
-                if (!cartBox(pos).raycast(from, to).isPresent() && !cartBox(pos).contains(from)) continue;
-
-                return new Spot(pos, !isRail(pos), tick);
-            }
+    /**
+     * In welchem Tick der Pfeil eine Lore an dieser Stelle trifft, -1 wenn nie. Der Server gibt
+     * Pfeilen mit dem Alter wachsenden Spielraum ({@code ProjectileUtil.getEntityCollision}:
+     * 0 in den ersten Ticks, dann je Tick 0,05 mehr bis 0,3) - genau so wird hier gerechnet.
+     */
+    private static int firstHit(List<Vec3d> path, BlockPos pos) {
+        for (int tick = 0; tick + 1 < path.size(); tick++) {
+            Box box = cartBox(pos, MathHelper.clamp((tick - 2) / 20.0, 0.0, 0.3));
+            Vec3d from = path.get(tick);
+            if (box.contains(from) || box.raycast(from, path.get(tick + 1)).isPresent()) return tick;
         }
-
-        return null;
+        return -1;
     }
 
     /** Kann hier eine Lore stehen - auf einer vorhandenen Schiene oder auf einer, die man legen kann? */
@@ -970,12 +1002,13 @@ public class AutoCart extends Module {
         return !mc.world.getEntitiesByClass(AbstractMinecartEntity.class, new Box(pos), entity -> true).isEmpty();
     }
 
-    private static Box cartBox(BlockPos pos) {
+    /** Hitbox einer Lore auf einer Schiene an dieser Stelle, um {@code margin} vergroessert. */
+    private static Box cartBox(BlockPos pos, double margin) {
         double x = pos.getX() + 0.5;
         double z = pos.getZ() + 0.5;
-        double w = CART_HALF_WIDTH + HIT_MARGIN;
-        return new Box(x - w, pos.getY() + CART_BOTTOM - HIT_MARGIN, z - w,
-            x + w, pos.getY() + CART_BOTTOM + CART_HEIGHT + HIT_MARGIN, z + w);
+        double w = CART_HALF_WIDTH + margin;
+        return new Box(x - w, pos.getY() + CART_BOTTOM - margin, z - w,
+            x + w, pos.getY() + CART_BOTTOM + CART_HEIGHT + margin, z + w);
     }
 
     /** Wie der Server den Pfeil losschickt - Blickrichtung mal Tempo, dazu die eigene Bewegung. */
@@ -1021,7 +1054,7 @@ public class AutoCart extends Module {
         if (!onBow.get() || !preview.get() || mc.player == null || mc.world == null || !drawingBow()) return;
         if (onlyFlame.get() && !Utils.hasEnchantment(mc.player.getActiveItem(), Enchantments.FLAME)) return;
 
-        Plan plan = plan(BowItem.getPullProgress(mc.player.getItemUseTime()));
+        Plan plan = plan(mc.player.getItemUseTime());
         if (plan == null) return;
 
         List<Vec3d> path = plan.path();
