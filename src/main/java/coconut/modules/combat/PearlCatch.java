@@ -7,6 +7,7 @@ import coconut.event.events.packet.PacketEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
+import coconut.setting.BoolSetting;
 import coconut.setting.IntSetting;
 import coconut.setting.KeybindSetting;
 import coconut.setting.Setting;
@@ -30,6 +31,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
+import org.lwjgl.glfw.GLFW;
 
 /**
  * Pearl Catch: eine Enderperle werfen und die Windkugel so hinterher, dass die Perle in
@@ -156,6 +158,12 @@ public class PearlCatch extends Module {
         .defaultValue(Keybind.none())
         .build());
 
+    private final Setting<Boolean> leftClick = sgGeneral.add(new BoolSetting.Builder()
+        .name("left-click")
+        .description("Mit einer Enderperle in der Hand: Linksklick macht den Catch, Rechtsklick wirft sie ganz normal.")
+        .defaultValue(true)
+        .build());
+
     private final Setting<Integer> switchDelay = sgGeneral.add(new IntSetting.Builder()
         .name("switch-delay")
         .description("Ticks nach der Windkugel, bis zurueck auf den alten Slot gewechselt wird.")
@@ -220,7 +228,17 @@ public class PearlCatch extends Module {
 
     @EventHandler
     private void onMouse(MouseClickEvent event) {
-        if (event.action == KeyAction.Press && mc.currentScreen == null && catchKey.get().matches(event.input)) requested = true;
+        if (event.action != KeyAction.Press || mc.currentScreen != null || mc.player == null) return;
+        if (catchKey.get().matches(event.input)) {
+            requested = true;
+            return;
+        }
+
+        // Linksklick mit Perle in der Hand: Catch statt Schlag (der Klick kommt beim Spiel nicht an)
+        if (leftClick.get() && event.button() == GLFW.GLFW_MOUSE_BUTTON_LEFT && mc.player.getMainHandStack().isOf(Items.ENDER_PEARL)) {
+            requested = true;
+            event.cancel();
+        }
     }
 
     @EventHandler
