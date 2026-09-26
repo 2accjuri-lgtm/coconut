@@ -3,6 +3,7 @@ package coconut.modules.combat;
 import coconut.event.EventHandler;
 import coconut.event.events.input.KeyEvent;
 import coconut.event.events.input.MouseClickEvent;
+import coconut.event.events.packet.PacketEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
@@ -12,13 +13,16 @@ import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.util.misc.Keybind;
 import coconut.util.misc.input.KeyAction;
+import coconut.util.entity.EntityUtils;
 import coconut.util.player.FindItemResult;
 import coconut.util.player.InvUtils;
 import coconut.util.player.Rotations;
 import java.util.ArrayList;
 import java.util.List;
+import net.minecraft.entity.EntityType;
 import net.minecraft.item.Item;
 import net.minecraft.item.Items;
+import net.minecraft.network.packet.s2c.play.EntitySpawnS2CPacket;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.HitResult;
@@ -49,20 +53,37 @@ import net.minecraft.world.RaycastContext;
  *       Die Perle ist zuerst geworfen und wird im Tick vor der Windkugel bewegt.</li>
  * </ul>
  *
- * <p>Beim Druecken wird die Perlenbahn vorausgerechnet, dann fuer eine Wartezeit von 1 bis 3
- * Ticks Richtung und Treffpunkt der Windkugel exakt geloest. Bevorzugt wird eine Loesung, die
- * auch mit einem Tick mehr oder weniger Abstand noch trifft (der Ping verschiebt die Pakete),
- * dann die fruehere - beide Wuerfe streuen leicht, und je kuerzer die Strecke, desto weniger.
- * Geworfen wird nur, wenn der Plan auch mit einem Tick Verschiebung trifft; sonst (flach
- * oder nach unten gezielt, die Perle schlaegt zu frueh auf) kommt eine Warnung und nichts geht
- * raus. Gemessen im Test (2026-09-26, Superflat, stehend und sprintend, -90 bis -5 Grad):
- * letzter Lauf 18 von 18 geworfenen Perlen gefangen (davor 17 von 19, als noch Plaene mit nur
- * 2 von 3 Verschiebungen geworfen wurden), 1,4 bis 13,8 Bloecke ueber dem Boden; -5 Grad lehnt
- * es ab.
+ * <p><b>Ablauf:</b> Beim Druecken wird die Perle geplant: ihre Bahn vorausgerechnet und fuer
+ * die Wartezeit, die der Ping vorgibt, Richtung und Treffpunkt der Windkugel exakt geloest.
+ * Geworfen wird die Perle nur in eine Richtung, fuer die es - auch mit der Perle um 0,7 Grad
+ * gestreut und auch einen Tick spaeter - noch einen sicheren Wurf der Windkugel gibt. Die
+ * Windkugel selbst geht erst raus, wenn das Spawn-Paket der Perle da ist: sofort (nicht erst im
+ * naechsten Tick), gerechnet auf die echte Startstelle und das echte Tempo der Perle. Das
+ * Wurfpaket bringt die Richtung selbst mit, es braucht kein Bewegungspaket dafuer.
  *
- * <p>Die Windkugel geht mit der berechneten Richtung raus: das Bewegungspaket davor schaut
- * dorthin ({@link Rotations}), und der Server nimmt die Wurfrichtung ohnehin aus dem Wurfpaket.
- * Die Kamera bleibt, wo sie ist. Geworfen wird direkt ({@code interactItem}) - eine Truhe im
+ * <p><b>Timing:</b> Wie viele Server-Ticks nach der Perle die Windkugel ankommt, ergibt sich
+ * aus Ping, Frame-Zeit und der Dauer des Server-Ticks (unbekannt). Gerechnet wird mit dem
+ * fruehesten Fall; der Plan muss auch einen Tick spaeter sitzen, und wer einen Tick frueher
+ * ankaeme, darf nicht direkt vor einem treffen. Vorher (Windkugel im naechsten Client-Tick)
+ * war es Zufall, ob sie einen oder zwei Ticks spaeter ankam - bei flachen Wuerfen der
+ * Unterschied zwischen Catch und Landung.
+ *
+ * <p><b>Gemessen</b> (2026-09-27, Superflat, integrierter Server, Latenz im Test simuliert):
+ * ohne Latenz 31 von 31 (stehend, Sprint, Sprung, Fallen, Decke, Wand, -90 bis 80 Grad) und
+ * 21 von 21 (seitlich laufen, Maus schwenken, beides mit Sprint oder Sprung); mit 40 ms
+ * 21 von 21 und 25 von 31 - die Fehlwuerfe flache Wuerfe im Sprint und beim Fallen. Frueher
+ * Laeufe mit 70 und 120 ms: rund 90 %. Unter einer niedrigen Decke geht ab etwa 70 ms Ping
+ * physikalisch kein Catch mehr - dann kommt eine Warnung, und nichts wird geworfen.
+ *
+ * <p><b>Jede Richtung:</b> ist die Blickrichtung nicht fangbar (flach oder nach unten - die
+ * Perle landet, bevor eine spaeter geworfene Windkugel sie einholen kann -, Decke, Wand), wird
+ * die Perle in dieselbe Richtung, aber so wenig wie moeglich steiler oder flacher geworfen, bis
+ * der Catch sicher ist. Die eigene Bewegung (Gehen, Sprinten, Springen, Fallen, Aufkommen,
+ * Elytren) wird fuer den Moment jedes Wurfs vorausgesagt.
+ *
+ * <p>Die Perle geht mit dem Bewegungspaket raus, das in ihre Richtung schaut ({@link Rotations});
+ * die Windkugel nimmt die Richtung aus ihrem eigenen Wurfpaket. Die Kamera bleibt, wo sie ist -
+ * Maus schwenken und seitlich laufen stoeren nicht. Geworfen wird direkt ({@code interactItem}) - eine Truhe im
  * Blick wird nicht geoeffnet.
  *
  * <p>Erste Vorlage war das Modul aus {@code silk-id-1.0.0.jar} (warf beides in Blickrichtung
@@ -80,8 +101,52 @@ public class PearlCatch extends Module {
     private static final double WIND_SIZE = 0.3125;
 
     private static final int MAX_TICKS = 60;
-    private static final int MAX_WAIT = 3;
+
+    /** Hoechstens so viele Server-Ticks nach der Perle kann die Windkugel ankommen (sehr hoher Ping). */
+    private static final int MAX_WAIT = 8;
+
+    /** So lange (Ticks) wird auf das Spawn-Paket der Perle gewartet, dann nach Plan geworfen. */
+    private static final int SPAWN_TIMEOUT = 10;
+
+    /** So viele Treffpunkte je Wurfrichtung werden durchgeprueft, die vielversprechendsten zuerst. */
+    private static final int MAX_CANDIDATES = 12;
+
+
+    /**
+     * Die volle Streuung der Windkugel ({@code setVelocity}: je Achse bis 0,0172 = 1 Grad).
+     * Plaene, die sie aushalten, werden bis TIGHT_RANGE Grad neben dem Blick bevorzugt.
+     */
+    private static final float WIND_SPREAD_FULL = 1.0F;
+    private static final float TIGHT_RANGE = 60.0F;
+    private static final int TIGHT_FLIGHT = 14;
+
+    /** So viele Ticks muss die Perle nach dem Treffer noch in der Luft sein koennen. */
+    private static final int AIR_TICKS = 4;
+
+    /**
+     * Wie streng ein Plan geprueft wird. STRICT: auch einen Tick frueher und spaeter weit weg
+     * gefangen, volle Streuung. TIGHT: einen Tick spaeter, volle Streuung. NORMAL: einen Tick
+     * spaeter, uebliche Streuung. MINIMAL: einen Tick spaeter, halbe Streuung. BARE: nur wie
+     * geplant, halbe Streuung - der letzte Ausweg.
+     */
+    private static final int STRICT = 3;
+    private static final int TIGHT = 2;
+    private static final int NORMAL = 1;
+    private static final int MINIMAL = 0;
+    private static final int BARE = -1;
     private static final int ROTATION_PRIORITY = 90;
+
+    /**
+     * So weit (Grad) darf jeder Wurf verzogen sein, und der Catch muss trotzdem sitzen - Perle
+     * und Windkugel gegeneinander, also bis zum Doppelten zwischen beiden.
+     */
+    private static final float SPREAD = 0.7F;
+
+    /** So weit muss der Treffpunkt mindestens weg sein - naeher ist es kein Catch, nur ein Sprung auf der Stelle. */
+    private static final double MIN_CATCH_DISTANCE = 3.0;
+
+    /** So weit (Bloecke) darf die vorausgesagte eigene Hoehe daneben liegen. */
+    private static final double POSITION_SLACK = 0.12;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -99,8 +164,14 @@ public class PearlCatch extends Module {
         .sliderRange(0, 5)
         .build());
 
-    /** Ein Treffpunkt: so viele Ticks nach der Perle die Windkugel, in diese Richtung. */
-    public record Plan(int delay, float yaw, float pitch, Vec3d meet, int meetTick, int robust) {}
+    /**
+     * Ein Catch: die Perle in Richtung {@code pearlYaw/pearlPitch}, {@code delay} Ticks spaeter die
+     * Windkugel in Richtung {@code yaw/pitch}; Treffpunkt {@code meet} im Tick {@code meetTick}.
+     */
+    public record Plan(int delay, float pearlYaw, float pearlPitch, float yaw, float pitch, Vec3d meet, int meetTick, int robust) {}
+
+    /** Wo man nach der Bewegung eines kommenden Ticks steht und wie weit man sich darin bewegt hat. */
+    private record Motion(Vec3d pos, Vec3d move, boolean onGround) {}
 
     /** Slot vor dem Wurf, -1 = nichts zurueckzustellen. */
     private int originalSlot = -1;
@@ -116,6 +187,18 @@ public class PearlCatch extends Module {
 
     /** Die Windkugel geht mit dem naechsten Bewegungspaket raus. */
     private boolean windQueued;
+
+    /** Die Perle geht mit dem naechsten Bewegungspaket raus. */
+    private boolean pearlQueued;
+
+    /** Die Perle ist geworfen, jetzt wird auf ihr Spawn-Paket gewartet. */
+    private boolean awaitingSpawn;
+    private int awaitTicks;
+
+    /** Wie der Server die Perle gespawnt hat - aus ihrem Spawn-Paket (Netzwerk-Thread). */
+    private volatile Vec3d spawnPos;
+    private volatile Vec3d spawnVelocity;
+    private volatile long spawnAt;
 
     /** Ticks bis zum Zurueckwechseln, -1 = keins geplant. */
     private int backIn = -1;
@@ -145,7 +228,7 @@ public class PearlCatch extends Module {
         if (mc.player == null || mc.world == null) {
             originalSlot = -1;
             windIn = backIn = -1;
-            windQueued = requested = false;
+            windQueued = requested = pearlQueued = awaitingSpawn = false;
             plan = null;
             return;
         }
@@ -155,6 +238,12 @@ public class PearlCatch extends Module {
             requested = false;
             if (windIn >= 0 || backIn >= 0) restore();
             return;
+        }
+
+        if (awaitingSpawn && spawnPos == null && ++awaitTicks > SPAWN_TIMEOUT) {
+            // Kein Spawn-Paket (sehr hoher Ping?): mit dem vorausberechneten Plan werfen
+            awaitingSpawn = false;
+            throwWind();
         }
 
         // Erst herunterzaehlen, dann neu starten: sonst liefe die Windkugel schon im Tick der
@@ -169,12 +258,13 @@ public class PearlCatch extends Module {
     }
 
     /**
-     * Am Anfang eines Ticks: Treffpunkt ausrechnen, Perle werfen, Windkugel einplanen.
-     * Die Perle geht vor dem Bewegungspaket dieses Ticks raus, die Windkugel nach dem
-     * Bewegungspaket {@code wait} Ticks spaeter - so passt der Abstand zur Rechnung.
+     * Am Anfang eines Ticks: den Catch planen, dann die Perle bestellen - sie geht nach dem
+     * Bewegungspaket dieses Ticks raus, das schon in ihre Richtung schaut; die Windkugel
+     * {@code delay} Ticks spaeter ebenso. Beide Wuerfe kommen so im selben Takt beim Server an,
+     * und ihr Abstand ist genau der gerechnete.
      */
     private void start() {
-        if (mc.interactionManager == null || windIn >= 0 || windQueued) return;
+        if (mc.interactionManager == null || windIn >= 0 || windQueued || pearlQueued || awaitingSpawn) return;
 
         FindItemResult pearl = InvUtils.findInHotbar(Items.ENDER_PEARL);
         if (!pearl.found()) {
@@ -192,18 +282,116 @@ public class PearlCatch extends Module {
             return;
         }
 
-        Plan found = solve(mc.player.getYaw(), mc.player.getPitch());
+        Plan found = search();
         if (found == null) {
-            warning("Kein sicherer Treffpunkt - die Perle schlaegt zu frueh auf. Etwas hoeher zielen (ab etwa 10 Grad nach oben).");
+            warning("Hier ist kein Catch moeglich - die Perle schlaegt in jede Richtung zu frueh auf (Decke oder Wand direkt vor dir?).");
             return;
         }
 
         if (originalSlot == -1) originalSlot = mc.player.getInventory().getSelectedSlot();
         backIn = -1;
-
-        use(pearl.slot());
         plan = found;
-        windIn = found.delay();
+        pearlQueued = true;
+        Rotations.rotate(found.pearlYaw(), found.pearlPitch(), ROTATION_PRIORITY, this::pearlNow);
+    }
+
+    private void pearlNow() {
+        pearlQueued = false;
+        if (mc.player == null || mc.interactionManager == null || plan == null) return;
+
+        FindItemResult pearl = InvUtils.findInHotbar(Items.ENDER_PEARL);
+        if (!pearl.found() || coolingDown(Items.ENDER_PEARL)) {
+            restore();
+            return;
+        }
+        spawnPos = null;
+        use(pearl.slot());
+        awaitingSpawn = true;
+        awaitTicks = 0;
+    }
+
+    /**
+     * Das Spawn-Paket der eigenen Perle: ihre echte Startstelle und ihr echtes Tempo, samt der
+     * Streuung, die der Server gewuerfelt hat. Die Windkugel wird darauf gerechnet.
+     */
+    @EventHandler
+    private void onReceive(PacketEvent.Receive event) {
+        if (!awaitingSpawn || spawnPos != null || mc.player == null) return;
+        if (!(event.packet instanceof EntitySpawnS2CPacket packet) || packet.getEntityType() != EntityType.ENDER_PEARL) return;
+        if (packet.getEntityData() != mc.player.getId()) return;
+
+        spawnVelocity = packet.getVelocity();
+        spawnAt = System.nanoTime();
+        spawnPos = new Vec3d(packet.getX(), packet.getY(), packet.getZ());
+
+        // Nicht auf den naechsten Tick warten: der kaeme irgendwann in den naechsten 50 ms, und
+        // ob die Windkugel dann noch vor dem naechsten Server-Tick ankommt, waere Zufall (Tests:
+        // mal einer, mal zwei Ticks nach der Perle - bei flachen Wuerfen der Unterschied zwischen
+        // Catch und Landung). Sofort geworfen ist der Abstand fest.
+        mc.execute(this::onSpawn);
+    }
+
+    /** Gleich nach dem Spawn-Paket, auf dem Spiel-Thread, noch vor dem naechsten Tick. */
+    private void onSpawn() {
+        Vec3d pos = spawnPos;
+        if (!awaitingSpawn || pos == null || mc.player == null || mc.interactionManager == null) return;
+        awaitingSpawn = false;
+        throwWindOnPearl(pos, spawnVelocity);
+    }
+
+    /**
+     * Die Windkugel auf die echte Perle rechnen und werfen. Weil erst nach dem Spawn-Paket
+     * geworfen wird, kann sie beim Server nie im selben Tick wie die Perle ankommen - vorher kam
+     * das bei Lag oder niedriger TPS vor: beide Pakete im selben Tick, die Windkugel startete
+     * direkt neben der Perle, und man wurde dorthin teleportiert, wo man schon stand.
+     *
+     * <p>Wie viele Server-Ticks nach dem Spawn sie ankommt: das Spawn-Paket brauchte eine halbe
+     * Ping-Zeit zu uns, die Windkugel braucht eine halbe zurueck, dazu die Zeit bis zum naechsten
+     * Bewegungspaket. Einen Tick mehr oder weniger haelt der Plan aus.
+     */
+    private void throwWindOnPearl(Vec3d pos, Vec3d velocity) {
+        double oneWay = EntityUtils.getPing(mc.player) / 2.0;
+        double sinceSpawn = (System.nanoTime() - spawnAt) / 1_000_000.0;
+        // Wann die Windkugel ankommt, haengt auch davon ab, wie lange der Server-Tick dauerte, in
+        // dem die Perle gespawnt ist (das Spawn-Paket geht erst an seinem Ende raus) - unbekannt,
+        // 2 bis 45 ms. Gerechnet wird mit dem fruehesten Fall; die Plaene muessen auch einen Tick
+        // spaeter noch sitzen (Tests mit 40 und 120 ms Ping: sonst fast die Haelfte daneben).
+        int expected = MathHelper.clamp((int) Math.floor((2 * oneWay + sinceSpawn + 2) / 50.0) + 1, 1, MAX_WAIT);
+
+        Plan windPlan = null;
+        for (int[] attempt : new int[][] {{expected, STRICT}, {expected, TIGHT}, {expected, NORMAL}, {expected, MINIMAL}, {expected, BARE}, {expected + 1, BARE}}) {
+            if (windPlan != null || attempt[0] < 1) continue;
+            windPlan = solveWind(pos, velocity, attempt[0], attempt[1]);
+        }
+        if (windPlan != null) plan = windPlan;
+        windImmediately();
+    }
+
+    /**
+     * Die Windkugel sofort werfen, ohne Bewegungspaket: das Wurfpaket bringt die Richtung
+     * selbst mit, und der Server dreht den Spieler danach ({@code onPlayerInteractItem}).
+     */
+    private void windImmediately() {
+        Plan p = plan;
+        plan = null;
+        if (p == null || mc.player == null || mc.interactionManager == null) {
+            restore();
+            return;
+        }
+
+        FindItemResult wind = InvUtils.findInHotbar(Items.WIND_CHARGE);
+        if (wind.found() && !coolingDown(Items.WIND_CHARGE)) {
+            float yaw = mc.player.getYaw();
+            float pitch = mc.player.getPitch();
+            mc.player.setYaw(p.yaw());
+            mc.player.setPitch(p.pitch());
+            use(wind.slot());
+            mc.player.setYaw(yaw);
+            mc.player.setPitch(pitch);
+        }
+
+        backIn = switchDelay.get();
+        if (backIn == 0) restore();
     }
 
     /** Die Windkugel bestellen: sie geht nach dem Bewegungspaket raus, das in ihre Richtung schaut. */
@@ -230,22 +418,72 @@ public class PearlCatch extends Module {
     // ------------------------------------------------------------------ Treffpunkt
 
     /**
+     * Den Catch suchen: zuerst mit der Perle genau in Blickrichtung. Geht das nicht (flach oder
+     * nach unten gezielt, Decke, zu nah an einer Wand), wird die Perle in dieselbe Richtung, aber
+     * so wenig wie moeglich steiler oder flacher geworfen, dass sie sicher gefangen wird.
+     */
+    public Plan search() {
+        float yaw = mc.player.getYaw();
+        float look = mc.player.getPitch();
+        int wait = pingWait();
+        Motion[] motion = predict(wait);
+
+        // Bis TIGHT_RANGE Grad neben dem Blick wird ein Plan gesucht, der auch die volle Streuung
+        // der Windkugel aushaelt (weite, flache Treffpunkte schaffen das oft nicht - dort
+        // verfehlte sonst jeder vierte Wurf). Gibt es keinen, der erste, der die uebliche aushaelt.
+        Plan loose = null;
+        for (int i = 0; i <= 120; i++) {
+            // 0, dann abwechselnd steiler (nach oben zuerst) und flacher, in 1,5-Grad-Schritten
+            for (int sign : i == 0 ? new int[] {0} : new int[] {-1, 1}) {
+                float pitch = look + sign * i * 1.5F;
+                if (pitch < -89.9F || pitch > 89.9F) continue;
+                boolean tryTight = i * 1.5F <= TIGHT_RANGE;
+                if (tryTight) {
+                    Plan plan = solve(yaw, pitch, motion, wait, TIGHT);
+                    if (plan != null) return plan;
+                }
+                if (loose == null) {
+                    loose = solve(yaw, pitch, motion, wait, NORMAL);
+                    if (loose != null && !tryTight) return loose;
+                }
+            }
+            if (loose != null && i * 1.5F >= TIGHT_RANGE) return loose;
+        }
+        return loose;
+    }
+
+    /**
      * Den besten Plan fuer eine Perle in diese Richtung: fuer jede Wartezeit alle Treffpunkte
-     * exakt loesen, jeden gegen einen Tick Verschiebung pruefen, den robustesten und dann
-     * fruehesten nehmen.
+     * exakt loesen, jeden gegen einen Tick Verschiebung pruefen, den robustesten nehmen.
      */
     Plan solve(float yaw, float pitch) {
-        Vec3d start = new Vec3d(mc.player.getX(), mc.player.getEyeY() - 0.1, mc.player.getZ());
-        Vec3d moved = mc.player.getEntityPos().subtract(mc.player.lastX, mc.player.lastY, mc.player.lastZ);
-        Vec3d move = new Vec3d(moved.x, mc.player.isOnGround() ? 0.0 : moved.y, moved.z);
-        List<Vec3d> pearl = pearlPath(start, look(yaw, pitch).multiply(SPEED).add(move));
+        int wait = pingWait();
+        return solve(yaw, pitch, predict(wait), wait, NORMAL);
+    }
+
+    /**
+     * So viele Server-Ticks nach der Perle kommt die Windkugel an: ihr Spawn-Paket braucht einen
+     * halben Ping zu uns, die Windkugel geht sofort zurueck und braucht noch einen halben, dazu
+     * etwas Zeit fuer den Server-Tick selbst. Die Windkugel wird spaeter auf die echte Ankunft
+     * gerechnet; der Vorplan waehlt damit nur die Wurfrichtung der Perle.
+     */
+    private int pingWait() {
+        double ping = EntityUtils.getPing(mc.player);
+        return MathHelper.clamp((int) Math.floor((ping + 7) / 50.0) + 1, 1, MAX_WAIT);
+    }
+
+    private Plan solve(float yaw, float pitch, Motion[] motion, int onlyWait, int level) {
+        double eye = mc.player.getEyeY() - mc.player.getY();
+        Vec3d start = motion[0].pos().add(0, eye - 0.1, 0);
+        List<Vec3d> pearl = pearlPath(start, look(yaw, pitch).multiply(SPEED).add(shooterMove(motion[0])));
         if (pearl.size() < 3) return null;
 
         // 1. Alle exakten Treffpunkte: fuer jede Wartezeit und jeden Tick der Perle
         List<Candidate> exact = new ArrayList<>();
-        for (int wait = 1; wait <= MAX_WAIT; wait++) {
-            // Wo die Windkugel startet: Augen nach den Bewegungen bis zu ihrem Wurf
-            Vec3d eyes = mc.player.getEyePos().add(move.multiply(wait + 1));
+        for (int wait = onlyWait; wait <= onlyWait; wait++) {
+            // Wo die Windkugel startet: Augen nach der Bewegung des Ticks, in dem sie geworfen wird
+            Vec3d eyes = motion[wait].pos().add(0, eye, 0);
+            Vec3d move = shooterMove(motion[wait]);
 
             // Mindestens zwei Ticks vor dem Aufschlag treffen: kurz ueber dem Boden entscheidet sonst
             // die kleine Streuung der Wuerfe, ob die Perle zuerst die Windkugel oder den Boden trifft
@@ -258,35 +496,158 @@ public class PearlCatch extends Module {
                 Vec3d direction = velocity.subtract(move);
                 if (direction.lengthSquared() < 1e-6) continue;
 
-                Candidate c = new Candidate(wait, m, eyes, direction.normalize(), meet);
+                Candidate c = new Candidate(wait, m, eyes, direction.normalize(), meet, move);
                 c.score = score(pearl, c.spawn, c.direction, move, wait, m);
                 exact.add(c);
             }
         }
         if (exact.isEmpty()) return null;
 
-        // 2. Die besten davon fein nachzielen: so, dass auch ein Tick mehr oder weniger Abstand
-        //    (der Ping schiebt die Pakete) noch trifft
+        // 2. Der Reihe nach, die vielversprechendsten zuerst: fein nachzielen, dann alle
+        //    Sicherheitspruefungen. Der erste, der alle besteht, wird geworfen.
         exact.sort((a, b) -> Double.compare(b.score, a.score));
-        Candidate best = null;
-        for (int i = 0; i < Math.min(4, exact.size()); i++) {
-            Candidate c = refine(pearl, exact.get(i), move);
-            if (best == null || c.score > best.score) best = c;
-        }
-        if (best == null || depth(pearl, best.spawn, best.direction.multiply(SPEED).add(move), best.wait) < 0.05) return null;
+        for (int i = 0; i < Math.min(MAX_CANDIDATES, exact.size()); i++) {
+            Candidate c = refine(pearl, exact.get(i));
+            int robust = safety(c, pearl, start, level);
+            if (robust < 0) continue;
 
+            // Die Windkugel passt sich spaeter der echten Perle an - aber prallt die gestreute Perle
+            // vorher an Decke oder Wand, ist nichts mehr zu retten. Also muss auch die verzogene
+            // Perle frei bis hinter den Treffpunkt fliegen.
+            if (!spreadClear(start, yaw, pitch, shooterMove(motion[0]), c.meetTick)) continue;
+
+            // Die Windkugel wird spaeter auf die echte, gestreute Perle neu gerechnet. Auch fuer
+            // jede um SPREAD Grad verzogene Perle muss es dann noch einen Wurf geben, der einen Tick
+            // Verspaetung aushaelt - sonst bleibt nur ein Plan, der auf den Tick genau sitzen muss
+            // (Tests mit Ping: das waren fast alle restlichen Fehlwuerfe).
+            if (level >= NORMAL && !windAdapts(start, yaw, pitch, motion, c.wait)) continue;
+
+            // Streng: auch wenn das Spawn-Paket spaet verarbeitet wird (langsamer Frame, langer
+            // Server-Tick) und die Windkugel erst einen Tick spaeter ankommen kann, muss es fuer
+            // die Perle in diese Richtung noch einen Wurf geben
+            if (level >= TIGHT && c.wait + 1 <= MAX_WAIT && !windAdapts(start, yaw, pitch, predict(c.wait + 1), c.wait + 1)) continue;
+
+            float windYaw = (float) Math.toDegrees(Math.atan2(-c.direction.x, c.direction.z));
+            float windPitch = (float) -Math.toDegrees(Math.asin(MathHelper.clamp(c.direction.y, -1.0, 1.0)));
+            float current = mc.player.getYaw();
+            return new Plan(c.wait, current + MathHelper.wrapDegrees(yaw - current), pitch,
+                current + MathHelper.wrapDegrees(windYaw - current), windPitch, c.meet, c.meetTick, robust);
+        }
+        return null;
+    }
+
+    /**
+     * Haelt dieser Wurf allem stand, was beim Server anders laufen kann? Gibt zurueck, bei wie
+     * vielen der drei Zeitverschiebungen der Catch sitzt, oder -1, wenn er nicht sicher ist.
+     */
+    private int safety(Candidate best, List<Vec3d> pearl, Vec3d start, int level) {
+        boolean strict = level >= STRICT;
+        float windSpread = level >= TIGHT ? WIND_SPREAD_FULL : level == NORMAL ? SPREAD : SPREAD / 2;
+        boolean later = level >= MINIMAL;
+
+        // Weite Treffpunkte streuen am meisten (Tests: die letzten Fehlwuerfe lagen alle ueber
+        // 25 Bloecke weit) - die strengen Stufen wollen einen kuerzeren Flug der Windkugel
+        if (level >= TIGHT && best.meetTick - best.wait > TIGHT_FLIGHT) return -1;
+        if (depth(pearl, best.spawn, best.direction.multiply(SPEED).add(best.move), best.wait) < 0.05) return -1;
+
+        // Zeitlich: wie geplant und mit einem Tick Verspaetung der Windkugel (Lag) muss der Catch
+        // sitzen, und zwar weit genug weg. Kommen beide Wuerfe dagegen im selben Server-Tick an
+        // (selten, braucht eine Schwankung ueber 50 ms), startet die Windkugel direkt neben der
+        // Perle: dann darf sie ruhig verfehlt werden - die Perle fliegt normal weiter -, aber sie
+        // darf nicht sofort hineinfliegen, sonst wird man dorthin teleportiert, wo man schon steht.
+        Vec3d windVelocity = best.direction.multiply(SPEED).add(best.move);
         int robust = 0;
         for (int shift = -1; shift <= 1; shift++) {
-            if (depth(pearl, best.spawn, best.direction.multiply(SPEED).add(move), best.wait + shift) > 0) robust++;
+            // Frueher als einen Tick nach der Perle kann die Windkugel nicht ankommen (sie wartet auf deren Spawn)
+            if (best.wait + shift < 1) continue;
+            int hit = firstHit(pearl, best.spawn, windVelocity, best.wait + shift);
+            // Ein Catch zaehlt nur weit genug weg und hoch genug in der Luft: trifft die Windkugel
+            // erst kurz vor dem Aufschlag, landet man praktisch auf dem Boden. Das passierte bei
+            // flachen Wuerfen, wenn die Windkugel einen Tick spaeter ankam als gerechnet.
+            boolean far = hit >= 0 && hit + AIR_TICKS < pearl.size() && pearl.get(hit).distanceTo(start) >= MIN_CATCH_DISTANCE;
+            if (far) robust++;
+            // Streng: auch einen Tick frueher muss es sitzen (die Ankunft kann nach beiden Seiten abweichen)
+            if ((shift == 0 || shift > 0 && later || strict) && !far) return -1;
+            // Einen Tick frueher darf die Windkugel ruhig tief treffen - nur nicht direkt vor einem
+            // (sonst Teleport auf der Stelle)
+            if (shift < 0 && hit >= 0 && pearl.get(hit).distanceTo(start) < MIN_CATCH_DISTANCE) return -1;
         }
 
-        // Nur werfen, was auch mit einem Tick Verschiebung noch trifft - sonst lieber gar nicht,
-        // statt eine Perle zu verschenken
-        if (robust < 3) return null;
+        // Der Server streut jeden Wurf ein wenig ({@code setVelocity}: je Achse bis 0,0172, also
+        // bis gut 1 Grad) - die Perle und die Windkugel, unabhaengig voneinander. Auch mit beiden
+        // um SPREAD Grad gegeneinander verzogen muss der Treffer sitzen (Tests: Treffpunkte
+        // 20 Bloecke weg verfehlten sonst jedes fuenfte Mal). Die verzogenen Perlenbahnen pruefen
+        // auch, ob die Perle vorher an Decke oder Wand kommt.
+        float windYawDeg = (float) Math.toDegrees(Math.atan2(-best.direction.x, best.direction.z));
+        float windPitchDeg = (float) -Math.toDegrees(Math.asin(MathHelper.clamp(best.direction.y, -1.0, 1.0)));
+        // Die Streuung der Perle faellt weg: die Windkugel wird auf die echte Perle gerechnet
+        // (Spawn-Paket). Bleibt die Streuung der Windkugel selbst.
+        float w = windSpread;
+        float diagonal = Math.min(w, SPREAD);
+        for (float[] d : new float[][] {{0, 0}, {w, 0}, {-w, 0}, {0, w}, {0, -w},
+            {diagonal, diagonal}, {diagonal, -diagonal}, {-diagonal, diagonal}, {-diagonal, -diagonal}}) {
+            Vec3d scattered = look(windYawDeg + d[1], windPitchDeg + d[0]).multiply(SPEED).add(best.move);
+            if (depth(pearl, best.spawn, scattered, best.wait) <= 0) return -1;
 
-        float windYaw = (float) Math.toDegrees(Math.atan2(-best.direction.x, best.direction.z));
-        float windPitch = (float) -Math.toDegrees(Math.asin(MathHelper.clamp(best.direction.y, -1.0, 1.0)));
-        return new Plan(best.wait, yaw + MathHelper.wrapDegrees(windYaw - yaw), windPitch, best.meet, best.meetTick, robust);
+            // Die Windkugel ist gut einen Drittelblock gross: mit ihrer ganzen Breite frei bis zum
+            // Treffpunkt, sonst zerplatzt sie vorher an einer Kante (Wand, Decke)
+            if (!windClear(best.spawn, scattered, best.meetTick - best.wait + 1)) return -1;
+        }
+
+        // Die eigene Position ist nur vorausgesagt - beim Springen und Fallen liegt sie leicht
+        // daneben. Auch mit der Windkugel ein Stueck hoeher oder tiefer muss es sitzen.
+        for (double dy : new double[] {POSITION_SLACK, -POSITION_SLACK}) {
+            if (level >= NORMAL && depth(pearl, best.spawn.add(0, dy, 0), windVelocity, best.wait) <= 0) return -1;
+        }
+        return robust;
+    }
+
+    /**
+     * Die Windkugel auf eine bekannte Perle rechnen: sie startet {@code wait} Server-Ticks nach
+     * ihr, von den Augen nach der Bewegung dieses Ticks. Treffpunkte wie im Vorplan, gleiche
+     * Pruefungen - nur die Streuung der Perle faellt weg, die steht ja schon fest.
+     */
+    private Plan solveWind(Vec3d pearlStart, Vec3d pearlVelocity, int wait, int level) {
+        List<Vec3d> pearl = pearlPath(pearlStart, pearlVelocity);
+        // Geworfen wird sofort, zwischen zwei Ticks: vom Stand jetzt, mit der Bewegung des
+        // letzten Ticks (die hat der Server mit dem letzten Bewegungspaket bekommen)
+        Vec3d now = mc.player.getEntityPos();
+        Motion motion = new Motion(now, now.subtract(mc.player.lastX, mc.player.lastY, mc.player.lastZ), mc.player.isOnGround());
+        Vec3d eyes = now.add(0, mc.player.getEyeY() - mc.player.getY(), 0);
+
+        Candidate c = windCandidate(pearl, pearlStart, eyes, shooterMove(motion), wait, level);
+        if (c == null) return null;
+
+        float windYaw = (float) Math.toDegrees(Math.atan2(-c.direction.x, c.direction.z));
+        float windPitch = (float) -Math.toDegrees(Math.asin(MathHelper.clamp(c.direction.y, -1.0, 1.0)));
+        float current = mc.player.getYaw();
+        return new Plan(c.wait, plan.pearlYaw(), plan.pearlPitch(), current + MathHelper.wrapDegrees(windYaw - current), windPitch,
+            c.meet, c.meetTick, c.robust);
+    }
+
+    /** Der beste Wurf der Windkugel auf diese Perlenbahn, der die Pruefungen der Stufe besteht. */
+    private Candidate windCandidate(List<Vec3d> pearl, Vec3d pearlStart, Vec3d eyes, Vec3d move, int wait, int level) {
+        List<Candidate> exact = new ArrayList<>();
+        for (int m = wait; m + 3 < pearl.size(); m++) {
+            Vec3d meet = meetOnSegment(pearl.get(m), pearl.get(m + 1), eyes, move, m - wait);
+            if (meet == null || !clearPath(eyes, meet)) continue;
+
+            Vec3d velocity = meet.subtract(0, WIND_SIZE / 2, 0).subtract(eyes).multiply(1.0 / (m - wait));
+            Vec3d direction = velocity.subtract(move);
+            if (direction.lengthSquared() < 1e-6) continue;
+
+            Candidate c = new Candidate(wait, m, eyes, direction.normalize(), meet, move);
+            c.score = score(pearl, c.spawn, c.direction, move, wait, m);
+            exact.add(c);
+        }
+
+        exact.sort((a, b) -> Double.compare(b.score, a.score));
+        for (int i = 0; i < Math.min(MAX_CANDIDATES, exact.size()); i++) {
+            Candidate c = refine(pearl, exact.get(i));
+            c.robust = safety(c, pearl, pearlStart, level);
+            if (c.robust >= 0) return c;
+        }
+        return null;
     }
 
     /** Ein moeglicher Wurf der Windkugel, noch ohne Blickwinkel. */
@@ -296,14 +657,17 @@ public class PearlCatch extends Module {
         final Vec3d spawn;
         final Vec3d direction;
         final Vec3d meet;
+        final Vec3d move;
         double score;
+        int robust;
 
-        Candidate(int wait, int meetTick, Vec3d spawn, Vec3d direction, Vec3d meet) {
+        Candidate(int wait, int meetTick, Vec3d spawn, Vec3d direction, Vec3d meet, Vec3d move) {
             this.wait = wait;
             this.meetTick = meetTick;
             this.spawn = spawn;
             this.direction = direction;
             this.meet = meet;
+            this.move = move;
         }
     }
 
@@ -322,7 +686,8 @@ public class PearlCatch extends Module {
     }
 
     /** Um den exakten Wurf herum in kleinen Schritten nachzielen und das Beste behalten. */
-    private static Candidate refine(List<Vec3d> pearl, Candidate start, Vec3d move) {
+    private static Candidate refine(List<Vec3d> pearl, Candidate start) {
+        Vec3d move = start.move;
         double yaw = Math.atan2(-start.direction.x, start.direction.z);
         double pitch = -Math.asin(MathHelper.clamp(start.direction.y, -1.0, 1.0));
         Candidate best = start;
@@ -337,7 +702,7 @@ public class PearlCatch extends Module {
 
                 double s = score(pearl, start.spawn, direction, move, start.wait, start.meetTick);
                 if (s > best.score) {
-                    Candidate c = new Candidate(start.wait, start.meetTick, start.spawn, direction, start.meet);
+                    Candidate c = new Candidate(start.wait, start.meetTick, start.spawn, direction, start.meet, move);
                     c.score = s;
                     best = c;
                 }
@@ -366,11 +731,97 @@ public class PearlCatch extends Module {
         return best;
     }
 
+    /** Kommt die Windkugel mit ihrer ganzen Breite ohne Block bis {@code ticks} Ticks weit? */
+    private boolean windClear(Vec3d spawn, Vec3d velocity, int ticks) {
+        Vec3d end = spawn.add(velocity.multiply(ticks));
+        for (double[] o : new double[][] {{0, WIND_HALF, 0}, {WIND_HALF, 0, WIND_HALF}, {-WIND_HALF, 0, WIND_HALF},
+            {WIND_HALF, 0, -WIND_HALF}, {-WIND_HALF, 0, -WIND_HALF}, {WIND_HALF, WIND_SIZE, WIND_HALF}, {-WIND_HALF, WIND_SIZE, WIND_HALF},
+            {WIND_HALF, WIND_SIZE, -WIND_HALF}, {-WIND_HALF, WIND_SIZE, -WIND_HALF}}) {
+            Vec3d offset = new Vec3d(o[0], o[1], o[2]);
+            if (!clearPath(spawn.add(offset), end.add(offset))) return false;
+        }
+        return true;
+    }
+
+    /** Findet die Windkugel auch fuer die gestreute Perle noch einen Wurf (Stufe MINIMAL)? */
+    private boolean windAdapts(Vec3d start, float yaw, float pitch, Motion[] motion, int wait) {
+        Vec3d eyes = motion[wait].pos().add(0, mc.player.getEyeY() - mc.player.getY(), 0);
+        Vec3d move = shooterMove(motion[wait]);
+        for (float[] d : new float[][] {{SPREAD, 0}, {-SPREAD, 0}, {0, SPREAD}, {0, -SPREAD}}) {
+            List<Vec3d> pearl = pearlPath(start, look(yaw + d[1], pitch + d[0]).multiply(SPEED).add(shooterMove(motion[0])));
+            if (windCandidate(pearl, start, eyes, move, wait, MINIMAL) == null) return false;
+        }
+        return true;
+    }
+
+    /** Fliegt die Perle auch um SPREAD Grad verzogen frei bis nach dem Treffpunkt? */
+    private boolean spreadClear(Vec3d start, float yaw, float pitch, Vec3d move, int meetTick) {
+        for (float[] d : new float[][] {{SPREAD, 0}, {-SPREAD, 0}, {0, SPREAD}, {0, -SPREAD}}) {
+            if (pearlPath(start, look(yaw + d[1], pitch + d[0]).multiply(SPEED).add(move)).size() < meetTick + 3) return false;
+        }
+        return true;
+    }
+
+    /** Der erste Tick, in dem die Perle die Windkugel trifft, oder -1. */
+    private static int firstHit(List<Vec3d> pearl, Vec3d spawn, Vec3d windVelocity, int wait) {
+        if (wait < 0) return -1;
+        for (int n = wait; n + 1 < pearl.size(); n++) {
+            Vec3d center = spawn.add(windVelocity.multiply(n - wait)).add(0, WIND_SIZE / 2, 0);
+            double margin = MathHelper.clamp((n - 2) / 20.0, 0.0, 0.3);
+            if (distanceToSegment(center, pearl.get(n), pearl.get(n + 1)) < WIND_HALF + margin) return n;
+        }
+        return -1;
+    }
+
     private static double distanceToSegment(Vec3d point, Vec3d a, Vec3d b) {
         Vec3d ab = b.subtract(a);
         double length = ab.lengthSquared();
         double t = length < 1e-9 ? 0 : MathHelper.clamp(point.subtract(a).dotProduct(ab) / length, 0.0, 1.0);
         return point.distanceTo(a.add(ab.multiply(t)));
+    }
+
+    /**
+     * Die eigene Bewegung der naechsten Ticks vorhersagen; Eintrag {@code k} ist der Stand nach
+     * der Bewegung von Tick {@code T+k} (T = jetzt). Waagerecht bleibt die Bewegung des letzten
+     * Ticks (Gehen, Sprinten, Rutschen aendern sich in 1-3 Ticks kaum); senkrecht zaehlt die
+     * Schwerkraft ({@code LivingEntity.travel}: -0,08, dann *0,98), ein Sprung am Boden (0,42) und
+     * das Aufkommen auf einem Block. Mit Elytren, im Kreativflug, im Wasser und an Leitern bleibt
+     * die Bewegung, wie sie ist.
+     */
+    private Motion[] predict(int ticks) {
+        Motion[] out = new Motion[ticks + 1];
+        Vec3d last = mc.player.getEntityPos().subtract(mc.player.lastX, mc.player.lastY, mc.player.lastZ);
+        boolean steady = mc.player.isGliding() || mc.player.getAbilities().flying || mc.player.isTouchingWater() || mc.player.isClimbing();
+        boolean ground = mc.player.isOnGround();
+
+        double dy;
+        if (steady) dy = last.y;
+        else if (ground) dy = mc.options.jumpKey.isPressed() ? 0.42 : 0.0;
+        else dy = mc.player.getVelocity().y;
+
+        Vec3d pos = mc.player.getEntityPos();
+        for (int k = 0; k <= ticks; k++) {
+            Vec3d offset = pos.subtract(mc.player.getEntityPos());
+            if (!steady && dy != 0 && !mc.world.isSpaceEmpty(mc.player, mc.player.getBoundingBox().offset(offset).offset(last.x, dy, last.z))) {
+                // Aufgekommen (oder an der Decke): senkrecht nichts mehr
+                if (dy < 0) ground = true;
+                dy = 0;
+            } else if (dy != 0) {
+                ground = false;
+            }
+
+            Vec3d move = new Vec3d(last.x, dy, last.z);
+            pos = pos.add(move);
+            out[k] = new Motion(pos, move, ground);
+
+            if (!steady) dy = ground ? 0 : (dy - 0.08) * 0.98;
+        }
+        return out;
+    }
+
+    /** Was der Server einem Wurf an eigener Bewegung mitgibt: die des letzten Ticks, senkrecht nur in der Luft. */
+    private static Vec3d shooterMove(Motion motion) {
+        return new Vec3d(motion.move().x, motion.onGround() ? 0.0 : motion.move().y, motion.move().z);
     }
 
     /** Die Perle Tick fuer Tick bis zum Aufschlag: Punkte ihrer Position (Unterkante). */
@@ -454,12 +905,12 @@ public class PearlCatch extends Module {
 
         originalSlot = -1;
         windIn = backIn = -1;
-        windQueued = false;
+        windQueued = pearlQueued = awaitingSpawn = false;
         plan = null;
     }
 
     @Override
     public String getInfoString() {
-        return windIn >= 0 || windQueued ? "wirft" : null;
+        return windIn >= 0 || windQueued || pearlQueued || awaitingSpawn ? "wirft" : null;
     }
 }
