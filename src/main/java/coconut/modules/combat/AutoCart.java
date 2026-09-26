@@ -33,6 +33,7 @@ import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.vehicle.AbstractMinecartEntity;
+import net.minecraft.entity.vehicle.TntMinecartEntity;
 import net.minecraft.item.BowItem;
 import net.minecraft.item.Item;
 import net.minecraft.item.Items;
@@ -116,8 +117,16 @@ public class AutoCart extends Module {
 
     private final Setting<Keybind> doubleKey = sgGeneral.add(new KeybindSetting.Builder()
         .name("double-key")
-        .description("Taste: Double Cart - Schiene und ZWEI TNT-Loren auf dieselbe Stelle, ein Flame-Pfeil zuendet beide. Steht schon eine Lore dort (Lore oder Schiene ansehen), kommt eine dazu. Braucht zwei Loren-Slots in der Hotbar.")
+        .description("Taste: Double Cart - zweimal der normale Ablauf (Schiene + Lore, Schuss), Spannen und Schiessen macht das Modul. Braucht einen Flame-Bogen und zwei Loren (oder Refill).")
         .defaultValue(Keybind.none())
+        .build());
+
+    private final Setting<Integer> drawTicks = sgGeneral.add(new IntSetting.Builder()
+        .name("draw-ticks")
+        .description("Double Cart: so viele Ticks wird der Bogen gespannt, bevor er schiesst. Weniger = schneller, der Pfeil fliegt dafuer langsamer (wird eingerechnet).")
+        .defaultValue(8)
+        .range(3, 20)
+        .sliderRange(3, 20)
         .build());
 
     private final Setting<Boolean> onBow = sgGeneral.add(new BoolSetting.Builder()
@@ -195,10 +204,10 @@ public class AutoCart extends Module {
 
     private final Setting<Integer> refillDelay = sgRefill.add(new IntSetting.Builder()
         .name("refill-delay")
-        .description("Ticks zwischen zwei Nachlege-Klicks.")
-        .defaultValue(3)
-        .range(1, 20)
-        .sliderRange(1, 10)
+        .description("Ticks zwischen zwei Nachlege-Klicks. 0 = jeden Tick.")
+        .defaultValue(0)
+        .range(0, 20)
+        .sliderRange(0, 10)
         .visible(refill::get)
         .build());
 
@@ -241,6 +250,7 @@ public class AutoCart extends Module {
 
     @Override
     public void onDeactivate() {
+        if (run != null) stopDouble(null);
         if (switchBack.get()) restore();
         reset();
     }
@@ -278,6 +288,9 @@ public class AutoCart extends Module {
     private void onSend(PacketEvent.Send event) {
         if (!(event.packet instanceof PlayerActionC2SPacket packet) || mc.player == null || mc.world == null) return;
         if (packet.getAction() != PlayerActionC2SPacket.Action.RELEASE_USE_ITEM || !drawingBow()) return;
+
+        // Der eigene Schuss beim Double Cart - der ist schon verplant
+        if (run != null) return;
 
         // Nach dem Setzen per Taste ist dies der Schuss auf die schon liegende Lore
         if (bowWait >= 0) {
@@ -337,25 +350,252 @@ public class AutoCart extends Module {
         placeThenBow(spot, 1);
     }
 
+    // ------------------------------------------------------------------ Double Cart
+
+    /** Wo der Double-Cart-Ablauf gerade steht. */
+    private enum Stage { PLACE, DRAW, RELEASING, WAIT_BOOM }
+
+    /** Ein laufender Double Cart: zweimal Schiene + Lore setzen und selbst schiessen. */
+    private static final class DoubleRun {
+        BlockPos spot;
+        int round = 1;
+        Stage stage = Stage.PLACE;
+        int ticks;
+        int bowSlot = -1;
+        int original;
+    }
+
+    /** So lange wird nach dem Schuss auf die Explosion gewartet, dann geht es trotzdem weiter. */
+    private static final int BOOM_TIMEOUT = 30;
+    private static final int AIM_PRIORITY = 95;
+
+    private DoubleRun run;
+
     /**
-     * Double Cart: zwei TNT-Loren auf dieselbe Schiene, im selben Tick. Schaut man auf eine
-     * Schiene mit einer Lore (oder auf die Lore selbst), kommt nur die zweite dazu.
+     * Double Cart: zweimal hintereinander der normale Ablauf - Schiene (falls noetig) und
+     * Lore setzen, dann schiesst das Modul selbst: Flame-Bogen spannen, unsichtbar auf die
+     * Lore zielen (die Drehung geht mit dem Bewegungspaket vor dem Loslassen raus), loslassen.
+     * Nach der ersten Explosion wird die Stelle neu gesucht - meist ist die Schiene weg und
+     * ein Krater da, dann kommt die zweite Lore einen Block tiefer.
      */
     private void placeDouble() {
-        if (mc.player == null || mc.world == null || cooldown > 0) return;
+        if (mc.player == null || mc.world == null || run != null) return;
 
         Spot spot = doubleSpot();
         if (spot == null) {
             warning("Dafuer auf einen Block, eine Schiene oder eine Lore schauen (in Reichweite).");
             return;
         }
-
-        int missing = 2 - cartsAt(spot.pos());
-        if (missing <= 0) {
-            warning("Da stehen schon zwei Loren.");
+        FindItemResult bow = findBow();
+        if (!bow.found()) {
+            warning("Kein Bogen in der Hotbar.");
             return;
         }
-        placeThenBow(spot, missing);
+        if (!Utils.hasEnchantment(mc.player.getInventory().getStack(bow.slot()), Enchantments.FLAME)) {
+            warning("Bogen ohne Flame - der Pfeil zuendet die Lore nicht.");
+            return;
+        }
+        if (!mc.player.isCreative() && mc.player.getProjectileType(mc.player.getInventory().getStack(bow.slot())).isEmpty()) {
+            warning("Keine Pfeile im Inventar.");
+            return;
+        }
+
+        run = new DoubleRun();
+        run.spot = spot.pos();
+        run.bowSlot = bow.slot();
+        run.original = mc.player.getInventory().getSelectedSlot();
+        bowWait = -1;
+        doubleTick();
+    }
+
+    /** Ein Schritt des Double Carts - am Anfang jedes Ticks. */
+    private void doubleTick() {
+        if (mc.currentScreen != null || !mc.player.isAlive()) {
+            stopDouble("Double Cart abgebrochen.");
+            return;
+        }
+
+        switch (run.stage) {
+            case PLACE -> {
+                Spot spot = run.round == 1 ? spotAt(run.spot, 0) : secondSpot();
+                if (spot == null) {
+                    stopDouble("Double Cart: fuer die " + run.round + ". Lore keine Stelle in Reichweite, die der Pfeil trifft (Krater zu tief oder zu weit weg).");
+                    return;
+                }
+                run.spot = spot.pos();
+                run.stage = Stage.DRAW;   // bis das Setzen durch ist (mit rotate kommt es erst mit der Drehung)
+                run.ticks = -1;
+                if (!place(spot, 1, this::startDraw)) stopDouble(null);
+            }
+            case DRAW -> {
+                if (run.ticks < 0) return;   // Setzen laeuft noch
+                if (!drawingBow()) {
+                    stopDouble("Double Cart: der Bogen liess sich nicht spannen.");
+                    return;
+                }
+                if (++run.ticks < drawTicks.get()) return;
+
+                float pull = BowItem.getPullProgress(mc.player.getItemUseTime());
+                float[] aim = aimAt(cartCenter(run.spot), pull);
+                if (aim == null) {
+                    stopDouble("Double Cart: kein Schusswinkel auf die Lore gefunden.");
+                    return;
+                }
+                run.stage = Stage.RELEASING;
+                Rotations.rotate(aim[0], aim[1], AIM_PRIORITY, this::release);
+            }
+            case RELEASING -> {
+                // wartet auf das Bewegungspaket mit der Drehung
+            }
+            case WAIT_BOOM -> {
+                run.ticks++;
+                boolean gone = tntCartsNear(run.spot) == 0;
+                // Explodiert (und kurz Zeit fuer die Blockupdates) - oder der Pfeil ging daneben
+                if (gone && run.ticks >= 2 || run.ticks > BOOM_TIMEOUT) {
+                    if (run.round >= 2) {
+                        stopDouble(null);
+                        return;
+                    }
+                    run.round = 2;
+                    run.stage = Stage.PLACE;
+                    run.ticks = 0;
+                }
+            }
+        }
+    }
+
+    /** Nach dem Setzen: Bogen in die Hand und spannen - die Benutzen-Taste bleibt gedrueckt, sonst laesst Vanilla sofort los. */
+    private void startDraw() {
+        if (run == null) return;
+        InvUtils.swap(run.bowSlot, false);
+        mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+        mc.options.useKey.setPressed(true);
+        run.stage = Stage.DRAW;
+        run.ticks = 0;
+    }
+
+    /** Loslassen - nach dem Bewegungspaket, das schon auf die Lore schaut. */
+    private void release() {
+        if (run == null) return;
+        mc.interactionManager.stopUsingItem(mc.player);
+        mc.options.useKey.setPressed(false);
+        run.stage = Stage.WAIT_BOOM;
+        run.ticks = 0;
+    }
+
+    private void stopDouble(String message) {
+        if (run == null) return;
+        if (mc.player != null && mc.player.isUsingItem() && mc.interactionManager != null) mc.interactionManager.stopUsingItem(mc.player);
+        mc.options.useKey.setPressed(false);
+        if (switchBack.get() && mc.player != null) InvUtils.swap(run.original, false);
+        run = null;
+        cooldown = COOLDOWN;
+        if (message != null) warning(message);
+    }
+
+    /**
+     * Stelle fuer die zweite Lore: die Schiene von vorhin, wenn sie noch liegt (auch mit einer
+     * Lore darauf - dann stehen eben zwei da). Sonst hat die Explosion sie weggesprengt:
+     * dieselbe Stelle oder ein, zwei Bloecke tiefer im Krater.
+     */
+    private Spot secondSpot() {
+        if (isRail(run.spot) && inReach(run.spot) && cartsAt(run.spot) < 2) return new Spot(run.spot, false, 0);
+
+        // Die naechste Stelle um die alte herum (2 Bloecke zur Seite, 4 tief), die in Reichweite
+        // ist und die der Pfeil mit der eingestellten Spannkraft auch trifft
+        float pull = BowItem.getPullProgress(drawTicks.get());
+        Spot best = null;
+        double bestDistance = Double.MAX_VALUE;
+        for (int dy = 1; dy >= -4; dy--) {
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    BlockPos pos = run.spot.add(dx, dy, dz);
+                    double distance = pos.getSquaredDistance(run.spot);
+                    if (distance >= bestDistance) continue;
+
+                    Spot spot = spotAt(pos, 0);
+                    if (spot == null || aimAt(cartCenter(pos), pull) == null) continue;
+                    best = spot;
+                    bestDistance = distance;
+                }
+            }
+        }
+        return best;
+    }
+
+    private Spot spotAt(BlockPos base, int down) {
+        BlockPos pos = base.down(down);
+        if (isRail(pos)) return inReach(pos) && cartsAt(pos) < 2 ? new Spot(pos, false, 0) : null;
+        return canHostCart(pos) ? new Spot(pos, true, 0) : null;
+    }
+
+    private Vec3d cartCenter(BlockPos pos) {
+        return new Vec3d(pos.getX() + 0.5, pos.getY() + CART_BOTTOM + CART_HEIGHT / 2, pos.getZ() + 0.5);
+    }
+
+    private int tntCartsNear(BlockPos pos) {
+        return mc.world.getEntitiesByClass(TntMinecartEntity.class, new Box(pos).expand(1.0), entity -> true).size();
+    }
+
+    /**
+     * Wohin schiessen, damit der Pfeil mit dieser Spannkraft durch die Mitte der Lore geht:
+     * Gierwinkel direkt auf sie, Neigung per Suche gegen die nachgerechnete Pfeilbahn
+     * (bewegen, bremsen 0,99, Schwerkraft 0,05 - wie im Spiel). {@code null}, wenn nichts
+     * nah genug vorbeikommt.
+     */
+    private float[] aimAt(Vec3d target, float pull) {
+        double dx = target.x - mc.player.getX();
+        double dz = target.z - mc.player.getZ();
+        float yaw = mc.player.getYaw() + MathHelper.wrapDegrees((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F - mc.player.getYaw());
+
+        float bestPitch = 0;
+        double best = Double.MAX_VALUE;
+        for (float pitch = -60; pitch <= 80; pitch += 1.0F) {
+            double miss = missDistance(yaw, pitch, pull, target);
+            if (miss < best) {
+                best = miss;
+                bestPitch = pitch;
+            }
+        }
+        for (float pitch = bestPitch - 1; pitch <= bestPitch + 1; pitch += 0.05F) {
+            double miss = missDistance(yaw, pitch, pull, target);
+            if (miss < best) {
+                best = miss;
+                bestPitch = pitch;
+            }
+        }
+        // Die Lore ist 0,98 breit und 0,7 hoch, der Server rechnet noch 0,3 Rand dazu
+        return best < 0.35 ? new float[] {yaw, bestPitch} : null;
+    }
+
+    /** Wie nah die Pfeilbahn an {@code target} vorbeigeht, bis sie auf einen Block trifft. */
+    private double missDistance(float yaw, float pitch, float pull, Vec3d target) {
+        double rad = Math.PI / 180.0;
+        Vec3d look = new Vec3d(
+            -MathHelper.sin((float) (yaw * rad)) * MathHelper.cos((float) (pitch * rad)),
+            -MathHelper.sin((float) (pitch * rad)),
+            MathHelper.cos((float) (yaw * rad)) * MathHelper.cos((float) (pitch * rad)));
+        Vec3d movement = mc.player.getEntityPos().subtract(mc.player.lastX, mc.player.lastY, mc.player.lastZ);
+        Vec3d v = look.normalize().multiply(pull * ARROW_SPEED).add(movement.x, mc.player.isOnGround() ? 0.0 : movement.y, movement.z);
+        Vec3d pos = new Vec3d(mc.player.getX(), mc.player.getEyeY() - 0.1, mc.player.getZ());
+
+        double best = Double.MAX_VALUE;
+        for (int tick = 0; tick < MAX_TICKS; tick++) {
+            Vec3d next = pos.add(v);
+            BlockHitResult block = mc.world.raycast(new RaycastContext(pos, next,
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, mc.player));
+            Vec3d end = block.getType() != HitResult.Type.MISS ? block.getPos() : next;
+
+            Vec3d ab = end.subtract(pos);
+            double length = ab.lengthSquared();
+            double t = length < 1e-9 ? 0 : MathHelper.clamp(target.subtract(pos).dotProduct(ab) / length, 0.0, 1.0);
+            best = Math.min(best, target.distanceTo(pos.add(ab.multiply(t))));
+
+            if (block.getType() != HitResult.Type.MISS) break;
+            pos = next;
+            v = v.multiply(DRAG_AIR).add(0.0, -GRAVITY, 0.0);
+        }
+        return best;
     }
 
     /** Setzen, danach den Bogen in die Hand (oder zurueck auf den alten Slot). */
@@ -385,6 +625,11 @@ public class AutoCart extends Module {
         }
         if (cooldown > 0) cooldown--;
         refillTick();
+
+        if (run != null) {
+            doubleTick();
+            return;
+        }
 
         if (backNextTick) {
             backNextTick = false;
@@ -519,14 +764,14 @@ public class AutoCart extends Module {
      * Loren stapeln nicht - jede kommt aus einem eigenen Hotbar-Slot. Der Server prueft beim
      * Setzen nur, ob dort eine Schiene liegt, nicht ob schon eine Lore darauf steht.
      */
-    private void place(Spot spot, int carts, Runnable after) {
+    private boolean place(Spot spot, int carts, Runnable after) {
         List<Integer> cartSlots = new ArrayList<>();
         for (int i = 0; i < 9 && cartSlots.size() < carts; i++) {
             if (mc.player.getInventory().getStack(i).isOf(Items.TNT_MINECART)) cartSlots.add(i);
         }
         if (cartSlots.isEmpty()) {
             warning("Keine TNT-Lore in der Hotbar.");
-            return;
+            return false;
         }
         if (cartSlots.size() < carts) warning("Nur %d Lore%s in der Hotbar - fuer Double Cart zwei Slots mit Loren belegen.",
             cartSlots.size(), cartSlots.size() == 1 ? "" : "n");
@@ -534,7 +779,7 @@ public class AutoCart extends Module {
         FindItemResult rail = spot.needsRail() ? findRail() : null;
         if (rail != null && !rail.found()) {
             warning("Keine Schiene in der Hotbar.");
-            return;
+            return false;
         }
 
         BlockPos pos = spot.pos();
@@ -561,6 +806,7 @@ public class AutoCart extends Module {
         }
 
         cooldown = COOLDOWN;
+        return true;
     }
 
     // ------------------------------------------------------------------ Stellen finden
