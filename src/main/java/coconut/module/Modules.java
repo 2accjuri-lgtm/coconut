@@ -66,6 +66,7 @@ public class Modules {
         register(new coconut.modules.combat.AutoMace(), "General");
         register(new coconut.modules.combat.AutoPull(), "General");
         register(new coconut.modules.combat.AutoTotem(), "General");
+        register(new coconut.modules.combat.DoubleBed(), "General");
         register(new coconut.modules.combat.ElyProtect(), "General");
         register(new coconut.modules.combat.InventoryShield(), "General");
         register(new coconut.modules.combat.KeyPearl(), "General");
