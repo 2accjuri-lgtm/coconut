@@ -3,6 +3,7 @@
   "package": "coconut.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "RenderSystemMixin",
     "AbstractSignEditScreenAccessor",
     "CameraMixin",
     "ChunkAccessor",
