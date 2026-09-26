@@ -80,6 +80,7 @@ public class Modules {
         register(new coconut.modules.player.AutoTool());
         register(new coconut.modules.player.GuiWalk());
         register(new coconut.modules.player.HotbarRefill());
+        register(new coconut.modules.player.AutoTrident());
         register(new coconut.modules.player.NameProtect());
 
         // --- Macros

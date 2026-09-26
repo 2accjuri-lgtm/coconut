@@ -19,6 +19,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -38,6 +39,12 @@ public abstract class ClientPlayerInteractionManagerMixin implements IClientPlay
     private void onInteractBlock(ClientPlayerEntity player, Hand hand, BlockHitResult hitResult, CallbackInfoReturnable<ActionResult> cir) {
         Hand used = player.getMainHandStack().isEmpty() ? Hand.OFF_HAND : hand;
         if (Coconut.EVENTS.post(InteractBlockEvent.get(used, hitResult)).isCancelled()) cir.setReturnValue(ActionResult.FAIL);
+    }
+
+    /** Auto Trident: der Riptide-Schuss ist raus, jetzt das Wasser wieder aufnehmen. */
+    @Inject(method = "stopUsingItem", at = @At("TAIL"))
+    private void onStopUsingItem(PlayerEntity player, CallbackInfo ci) {
+        coconut.modules.player.AutoTrident.afterRelease();
     }
 
     @Inject(method = "attackBlock", at = @At("HEAD"), cancellable = true)
