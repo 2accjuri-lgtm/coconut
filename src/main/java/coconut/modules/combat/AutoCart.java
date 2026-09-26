@@ -192,6 +192,24 @@ public class AutoCart extends Module {
         .defaultValue(2)
         .range(1, 9)
         .sliderRange(1, 5)
+        .visible(() -> refill.get() && this.cartSlot.get() == 0 && this.cartSlot2.get() == 0)
+        .build());
+
+    private final Setting<Integer> cartSlot = sgRefill.add(new IntSetting.Builder()
+        .name("cart-slot")
+        .description("Fester Hotbar-Slot (1-9) fuer die Lore. Liegt dort etwas anderes, wird es ins Inventar getauscht und die Lore kommt hin. 0 = automatisch (carts-in-hotbar).")
+        .defaultValue(0)
+        .range(0, 9)
+        .sliderRange(0, 9)
+        .visible(refill::get)
+        .build());
+
+    private final Setting<Integer> cartSlot2 = sgRefill.add(new IntSetting.Builder()
+        .name("cart-slot-2")
+        .description("Zweiter fester Slot (1-9) fuer eine Lore - fuer Double Cart. 0 = keiner.")
+        .defaultValue(0)
+        .range(0, 9)
+        .sliderRange(0, 9)
         .visible(refill::get)
         .build());
 
@@ -684,8 +702,25 @@ public class AutoCart extends Module {
         if (mc.currentScreen != null || mc.player.isUsingItem() || cooldown > 0 || pendingShot != null) return;
         if (!mc.player.currentScreenHandler.getCursorStack().isEmpty()) return;
 
-        if (count(Items.TNT_MINECART) < refillCarts.get() && moveIntoHotbar(stack -> stack.isOf(Items.TNT_MINECART), cartSlots)) return;
+        if (hasFixedCartSlots()) {
+            // Feste Slots: dort muss eine Lore liegen - was sonst dort liegt, wird weggetauscht
+            for (int slot : new int[] {cartSlot.get(), cartSlot2.get()}) {
+                if (slot <= 0 || mc.player.getInventory().getStack(slot - 1).isOf(Items.TNT_MINECART)) continue;
+                if (swapInto(stack -> stack.isOf(Items.TNT_MINECART), slot - 1)) return;
+            }
+        } else if (count(Items.TNT_MINECART) < refillCarts.get() && moveIntoHotbar(stack -> stack.isOf(Items.TNT_MINECART), cartSlots)) {
+            return;
+        }
         if (refillRails.get() && !findRail().found()) moveIntoHotbar(AutoCart::isRailItem, railSlots);
+    }
+
+    private boolean hasFixedCartSlots() {
+        return cartSlot.get() > 0 || cartSlot2.get() > 0;
+    }
+
+    /** Ist dieser Hotbar-Slot als fester Loren-Slot eingestellt? */
+    private boolean isFixedCartSlot(int index) {
+        return cartSlot.get() == index + 1 || cartSlot2.get() == index + 1;
     }
 
     /** Merken, wo Loren und Schienen liegen - dorthin kommen sie auch wieder. */
@@ -708,11 +743,17 @@ public class AutoCart extends Module {
 
     /** Das erste passende Item aus dem Inventar (9-35) in einen leeren Hotbar-Slot; true, wenn geklickt. */
     private boolean moveIntoHotbar(java.util.function.Predicate<ItemStack> item, boolean[] preferred) {
+        int target = emptyHotbarSlot(preferred);
+        return target != -1 && swapInto(item, target);
+    }
+
+    /**
+     * Das erste passende Item aus dem Inventar (9-35) in genau diesen Hotbar-Slot tauschen;
+     * was dort lag, landet an der Stelle im Inventar, von der das Item kam. true, wenn geklickt.
+     */
+    private boolean swapInto(java.util.function.Predicate<ItemStack> item, int target) {
         FindItemResult source = InvUtils.find(item, 9, 35);
         if (!source.found()) return false;
-
-        int target = emptyHotbarSlot(preferred);
-        if (target == -1) return false;
 
         if (mc.player.isSprinting()) {
             mc.player.setSprinting(false);
@@ -731,7 +772,7 @@ public class AutoCart extends Module {
     private int emptyHotbarSlot(boolean[] preferred) {
         int fallback = -1;
         for (int i = 0; i < 9; i++) {
-            if (!mc.player.getInventory().getStack(i).isEmpty()) continue;
+            if (!mc.player.getInventory().getStack(i).isEmpty() || isFixedCartSlot(i)) continue;
             if (preferred[i]) return i;
             // Leere Slots, die einmal Lore/Schiene waren, sind fuer die andere Sorte reserviert
             if (fallback == -1 && !cartSlots[i] && !railSlots[i]) fallback = i;
