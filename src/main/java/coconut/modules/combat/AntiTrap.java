@@ -5,6 +5,7 @@ import coconut.event.events.packet.PacketEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
+import coconut.module.Modules;
 import coconut.setting.BoolSetting;
 import coconut.setting.DoubleSetting;
 import coconut.setting.Setting;
@@ -26,8 +27,11 @@ import net.minecraft.util.Hand;
  * vorhandene beim Einschalten und danach regelmaessig. Auf Wunsch werden Loren, die in einem
  * stecken, stattdessen zerschlagen - das sieht dann auch der Server; die bleiben dafuer sichtbar.
  *
- * <p><b>Nie angefasst:</b> Ruestungsstaender (Server wie HugoSMP bauen daraus Hologramme und
- * Anzeigen), TNT-Loren (die muss man sehen) und die Lore, in der man selbst sitzt.
+ * <p><b>Ruestungsstaender</b> werden nie entfernt (Server wie HugoSMP bauen daraus Hologramme und
+ * Anzeigen), aber fuer das Fadenkreuz ignoriert: sie haben dort keine Hitbox, man zielt durch sie
+ * hindurch. Steht man in einem, geht der Rechtsklick so ans Essen statt an ihn
+ * ({@code ClientPlayerEntityMixin}). <b>Nie angefasst:</b> TNT-Loren (die muss man sehen) und die
+ * Lore, in der man selbst sitzt.
  *
  * <p>Vorlagen: {@code AntiTrap} aus Glazed/Hydra (entfernt Ruestungsstaender und Truhen-Loren)
  * und aus dem Vie-Client (dazu Schlagen, wenn man drinsteckt).
@@ -37,6 +41,12 @@ import net.minecraft.util.Hand;
  */
 public class AntiTrap extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+
+    private final Setting<Boolean> armorStandsPassThrough = sgGeneral.add(new BoolSetting.Builder()
+        .name("pass-through-armor-stands")
+        .description("Ruestungsstaender haben fuer dein Fadenkreuz keine Hitbox: du zielst und klickst durch sie hindurch - stehst du in einem, kannst du trotzdem essen, schlagen und Bloecke setzen. Sichtbar bleiben sie.")
+        .defaultValue(true)
+        .build());
 
     private final Setting<Boolean> chestMinecarts = sgGeneral.add(new BoolSetting.Builder()
         .name("chest-minecarts")
@@ -83,8 +93,14 @@ public class AntiTrap extends Module {
     private int breakIn;
     private int removedSinceNotice;
 
+    /** Fuer das Fadenkreuz: sollen Ruestungsstaender gerade keine Hitbox haben? */
+    public static boolean passThroughArmorStands() {
+        AntiTrap module = Modules.get(AntiTrap.class);
+        return module != null && module.isActive() && module.armorStandsPassThrough.get();
+    }
+
     public AntiTrap() {
-        super(Categories.Combat, "anti-trap", "Entfernt Loren-Fallen um dich herum - Ruestungsstaender bleiben unberuehrt.", "trap", "falle", "minecart");
+        super(Categories.Combat, "anti-trap", "Entfernt Loren-Fallen um dich herum; durch Ruestungsstaender zielst du hindurch.", "trap", "falle", "minecart");
     }
 
     @Override
