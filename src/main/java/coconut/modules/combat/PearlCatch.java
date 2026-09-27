@@ -24,6 +24,7 @@ import net.minecraft.entity.EntityType;
 import net.minecraft.item.Item;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.s2c.play.EntitySpawnS2CPacket;
+import net.minecraft.network.packet.s2c.play.WorldTimeUpdateS2CPacket;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.HitResult;
@@ -76,6 +77,11 @@ import org.lwjgl.glfw.GLFW;
  * 21 von 21 und 25 von 31 - die Fehlwuerfe flache Wuerfe im Sprint und beim Fallen. Frueher
  * Laeufe mit 70 und 120 ms: rund 90 %. Unter einer niedrigen Decke geht ab etwa 70 ms Ping
  * physikalisch kein Catch mehr - dann kommt eine Warnung, und nichts wird geworfen.
+ *
+ * <p><b>Niedrige TPS:</b> gerechnet wird mit der gemessenen Dauer eines Server-Ticks (aus den
+ * Zeit-Paketen, alle 20 Ticks), nicht mit festen 50 ms - sonst kaeme die Windkugel in weniger
+ * Ticks an als gedacht, und der Catch saesse zu frueh. Test 2026-09-27: Server-Tick kuenstlich
+ * 80 ms (gemessen 84) 36 von 36, {@code /tick rate 10} (gemessen 100) 12 von 12.
  *
  * <p><b>Jede Richtung:</b> ist die Blickrichtung nicht fangbar (flach oder nach unten - die
  * Perle landet, bevor eine spaeter geworfene Windkugel sie einholen kann -, Decke, Wand), wird
@@ -208,6 +214,11 @@ public class PearlCatch extends Module {
     private volatile Vec3d spawnVelocity;
     private volatile long spawnAt;
 
+    /** Gemessene Dauer eines Server-Ticks (ms) und das letzte Zeit-Paket dazu. */
+    private volatile double tickMs = 50.0;
+    private long lastGameTime = -1;
+    private long lastTimeAt;
+
     /** Ticks bis zum Zurueckwechseln, -1 = keins geplant. */
     private int backIn = -1;
 
@@ -244,6 +255,8 @@ public class PearlCatch extends Module {
     @EventHandler
     private void onTick(TickEvent.Pre event) {
         if (mc.player == null || mc.world == null) {
+            tickMs = 50.0;
+            lastGameTime = -1;
             originalSlot = -1;
             windIn = backIn = -1;
             windQueued = requested = pearlQueued = awaitingSpawn = false;
@@ -334,6 +347,10 @@ public class PearlCatch extends Module {
      */
     @EventHandler
     private void onReceive(PacketEvent.Receive event) {
+        if (event.packet instanceof WorldTimeUpdateS2CPacket time) {
+            measureTick(time.time());
+            return;
+        }
         if (!awaitingSpawn || spawnPos != null || mc.player == null) return;
         if (!(event.packet instanceof EntitySpawnS2CPacket packet) || packet.getEntityType() != EntityType.ENDER_PEARL) return;
         if (packet.getEntityData() != mc.player.getId()) return;
@@ -347,6 +364,27 @@ public class PearlCatch extends Module {
         // mal einer, mal zwei Ticks nach der Perle - bei flachen Wuerfen der Unterschied zwischen
         // Catch und Landung). Sofort geworfen ist der Abstand fest.
         mc.execute(this::onSpawn);
+    }
+
+    /**
+     * Wie lange ein Server-Tick gerade wirklich dauert: der Server schickt alle 20 Ticks seine
+     * Spielzeit, die Zeit zwischen zwei solchen Paketen durch die vergangenen Ticks. Bei 20 TPS
+     * 50 ms, bei 10 TPS 100 ms. Ohne das kaeme die Windkugel auf Servern mit niedrigen TPS
+     * in weniger Ticks an als gerechnet - der Catch saesse zu frueh.
+     */
+    private void measureTick(long gameTime) {
+        long now = System.nanoTime();
+        if (lastGameTime >= 0) {
+            long ticks = gameTime - lastGameTime;
+            double ms = (now - lastTimeAt) / 1_000_000.0;
+            if (ticks > 0 && ticks <= 200 && ms > 0) {
+                double sample = MathHelper.clamp(ms / ticks, 25.0, 1000.0);
+                // Schnell folgen, aber das Zittern der Paketlaufzeit glaetten
+                tickMs += (sample - tickMs) * 0.5;
+            }
+        }
+        lastGameTime = gameTime;
+        lastTimeAt = now;
     }
 
     /** Gleich nach dem Spawn-Paket, auf dem Spiel-Thread, noch vor dem naechsten Tick. */
@@ -374,7 +412,7 @@ public class PearlCatch extends Module {
         // dem die Perle gespawnt ist (das Spawn-Paket geht erst an seinem Ende raus) - unbekannt,
         // 2 bis 45 ms. Gerechnet wird mit dem fruehesten Fall; die Plaene muessen auch einen Tick
         // spaeter noch sitzen (Tests mit 40 und 120 ms Ping: sonst fast die Haelfte daneben).
-        int expected = MathHelper.clamp((int) Math.floor((2 * oneWay + sinceSpawn + 2) / 50.0) + 1, 1, MAX_WAIT);
+        int expected = MathHelper.clamp((int) Math.floor((2 * oneWay + sinceSpawn + 2) / tickMs) + 1, 1, MAX_WAIT);
 
         Plan windPlan = null;
         for (int[] attempt : new int[][] {{expected, STRICT}, {expected, TIGHT}, {expected, NORMAL}, {expected, MINIMAL}, {expected, BARE}, {expected + 1, BARE}}) {
@@ -487,7 +525,7 @@ public class PearlCatch extends Module {
      */
     private int pingWait() {
         double ping = EntityUtils.getPing(mc.player);
-        return MathHelper.clamp((int) Math.floor((ping + 7) / 50.0) + 1, 1, MAX_WAIT);
+        return MathHelper.clamp((int) Math.floor((ping + 7) / tickMs) + 1, 1, MAX_WAIT);
     }
 
     private Plan solve(float yaw, float pitch, Motion[] motion, int onlyWait, int level) {
