@@ -8,6 +8,7 @@ import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
+import coconut.setting.DoubleSetting;
 import coconut.setting.IntSetting;
 import coconut.setting.KeybindSetting;
 import coconut.setting.Setting;
@@ -150,9 +151,6 @@ public class PearlCatch extends Module {
      */
     private static final float SPREAD = 0.7F;
 
-    /** So weit muss der Treffpunkt mindestens weg sein - naeher ist es kein Catch, nur ein Sprung auf der Stelle. */
-    private static final double MIN_CATCH_DISTANCE = 3.0;
-
     /** So weit (Bloecke) darf die vorausgesagte eigene Hoehe daneben liegen. */
     private static final double POSITION_SLACK = 0.12;
 
@@ -168,6 +166,15 @@ public class PearlCatch extends Module {
         .name("left-click")
         .description("Mit einer Enderperle in der Hand: Linksklick macht den Catch, Rechtsklick wirft sie ganz normal.")
         .defaultValue(true)
+        .build());
+
+    private final Setting<Double> minDistance = sgGeneral.add(new DoubleSetting.Builder()
+        .name("min-distance")
+        .description("So viele Bloecke fliegt die Perle mindestens, bevor sie gefangen wird. Naeher faengt es nie - auch nicht, wenn die Windkugel frueher ankommt.")
+        .defaultValue(8.0)
+        .min(3.0)
+        .max(30.0)
+        .sliderRange(3.0, 20.0)
         .build());
 
     private final Setting<Integer> switchDelay = sgGeneral.add(new IntSetting.Builder()
@@ -315,7 +322,7 @@ public class PearlCatch extends Module {
 
         Plan found = search();
         if (found == null) {
-            warning("Hier ist kein Catch moeglich - die Perle schlaegt in jede Richtung zu frueh auf (Decke oder Wand direkt vor dir?).");
+            warning("Hier ist kein Catch moeglich - die Perle schlaegt in jede Richtung vor %.0f Bloecken auf (Decke oder Wand direkt vor dir?).", minDistance.get());
             return;
         }
 
@@ -545,7 +552,7 @@ public class PearlCatch extends Module {
             // die kleine Streuung der Wuerfe, ob die Perle zuerst die Windkugel oder den Boden trifft
             for (int m = wait; m + 3 < pearl.size(); m++) {
                 Vec3d meet = meetOnSegment(pearl.get(m), pearl.get(m + 1), eyes, move, m - wait);
-                if (meet == null || !clearPath(eyes, meet)) continue;
+                if (meet == null || meet.distanceTo(start) < minDistance.get() || !clearPath(eyes, meet)) continue;
 
                 // Die Windkugel startet an der Unterkante auf Augenhoehe; ihre Mitte soll auf die Perle
                 Vec3d velocity = meet.subtract(0, WIND_SIZE / 2, 0).subtract(eyes).multiply(1.0 / (m - wait));
@@ -620,13 +627,13 @@ public class PearlCatch extends Module {
             // Ein Catch zaehlt nur weit genug weg und hoch genug in der Luft: trifft die Windkugel
             // erst kurz vor dem Aufschlag, landet man praktisch auf dem Boden. Das passierte bei
             // flachen Wuerfen, wenn die Windkugel einen Tick spaeter ankam als gerechnet.
-            boolean far = hit >= 0 && hit + AIR_TICKS < pearl.size() && pearl.get(hit).distanceTo(start) >= MIN_CATCH_DISTANCE;
+            boolean far = hit >= 0 && hit + AIR_TICKS < pearl.size() && pearl.get(hit).distanceTo(start) >= minDistance.get();
             if (far) robust++;
             // Streng: auch einen Tick frueher muss es sitzen (die Ankunft kann nach beiden Seiten abweichen)
             if ((shift == 0 || shift > 0 && later || strict) && !far) return -1;
-            // Einen Tick frueher darf die Windkugel ruhig tief treffen - nur nicht direkt vor einem
-            // (sonst Teleport auf der Stelle)
-            if (shift < 0 && hit >= 0 && pearl.get(hit).distanceTo(start) < MIN_CATCH_DISTANCE) return -1;
+            // Einen Tick frueher darf die Windkugel ruhig verfehlen oder tief treffen - aber nie
+            // naeher als die Mindestdistanz (sonst ist die Perle gefangen, bevor sie geflogen ist)
+            if (shift < 0 && hit >= 0 && pearl.get(hit).distanceTo(start) < minDistance.get()) return -1;
         }
 
         // Der Server streut jeden Wurf ein wenig ({@code setVelocity}: je Achse bis 0,0172, also
@@ -686,7 +693,8 @@ public class PearlCatch extends Module {
         List<Candidate> exact = new ArrayList<>();
         for (int m = wait; m + 3 < pearl.size(); m++) {
             Vec3d meet = meetOnSegment(pearl.get(m), pearl.get(m + 1), eyes, move, m - wait);
-            if (meet == null || !clearPath(eyes, meet)) continue;
+            // Erst fangen, wenn die Perle ein Stueck geflogen ist
+            if (meet == null || meet.distanceTo(pearlStart) < minDistance.get() || !clearPath(eyes, meet)) continue;
 
             Vec3d velocity = meet.subtract(0, WIND_SIZE / 2, 0).subtract(eyes).multiply(1.0 / (m - wait));
             Vec3d direction = velocity.subtract(move);
