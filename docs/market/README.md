@@ -41,6 +41,18 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
    Dann „Order erstellen“ → Item wählen (sonst über „Suche“) → zwei Schilder → Bestätigung
    prüfen → „Order aufgeben“ → Meldung „Order erstellt.“
 
+4. **Stornieren:** Läuft schon eine eigene Order, wird trotzdem `/order <name>` gelesen. Ist sie
+   **überboten** (eine fremde zahlt mehr – dann wird sie nicht beliefert) oder macht sie beim heutigen
+   AH-Preis **Verlust**, wird sie storniert: `/order` → „Offene Orders“ → der Klick, den der Eintrag
+   selbst nennt („Rechtsklick, um zu stornieren“ o. ä.) → Bestätigung → prüfen, ob sie weg ist →
+   Ansicht zurück auf „Alle Orders“. Im nächsten Durchgang kommt dann eine neue Order über der besten,
+   wenn es sich lohnt. Pro Item höchstens ein Storno in 10 Minuten (jeder kostet 1 % Gebühr).
+   **ANNAHME:** der Eintrag nennt den Storno-Klick – sonst storniert er nicht und sagt Bescheid.
+
+Verschluckt der Server eine Order-Suche (kommt vor), wird sie nach einer Pause wiederholt, dann mit
+den anderen Suchbegriffen – bis zu 4 Versuche. Kurz nach jedem Befehl kommt jede Server-Meldung
+(außer Spieler-Chat) ins `flip.log`.
+
 **Welches Schild Menge und welches Preis ist,** liest er vom Schild („Preis“, „Menge“/„Anzahl“).
 Steht nichts Eindeutiges drauf, rät er – und prüft in der Bestätigung „Anzahl“ und „Preis pro
 Stück“. Nur wenn beide stimmen, wird aufgegeben; sind sie vertauscht, bricht er ab (nichts

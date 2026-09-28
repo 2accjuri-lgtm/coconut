@@ -94,8 +94,15 @@ public final class FlipRun {
         COLLECT_OPEN, COLLECT_VIEW, COLLECT_WAIT,
         AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
         SELL_CLOSE, SELL_HOLD, SELL_SENT,
-        ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED
+        ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED,
+        CANCEL_OPEN, CANCEL_VIEW, CANCEL_WAIT
     }
+
+    /** So lange (ms) nach einem Storno fuer dasselbe Item nicht noch einmal - sonst Wettbieten mit Gebuehren. */
+    private static final long CANCEL_COOLDOWN_MS = 10 * 60_000;
+
+    /** So oft wird eine Order-Suche versucht, die nicht antwortet. */
+    private static final int ORDER_SEARCH_TRIES = 4;
 
     public enum Outcome { RUNNING, DONE, STOP }
 
@@ -118,6 +125,9 @@ public final class FlipRun {
 
     private final Random random = new Random();
     private final Consumer<String> say;
+
+    /** Nur ins Log, nicht in den Chat. */
+    private final Consumer<String> note;
     private final Path guiFolder;
     private final Memory memory;
 
@@ -175,10 +185,31 @@ public final class FlipRun {
     private String pendingCommand;
     private int pendingDelay;
 
+    /** Wann zuletzt ein Befehl rausging (ms) - Server-Meldungen kurz danach kommen ins Log. */
+    private long lastCommandAt;
+
+    /** Versuche fuer die Order-Suche des aktuellen Items. */
+    private int orderTry;
+
+    /** Eigene offene Orders aus "Offene Orders" (Item-Schluessel -> Order). */
+    private final Map<String, GuiParser.OwnOrder> ownOpen = new java.util.HashMap<>();
+
+    /** "Offene Orders" wurde in dieser Sitzung schon einmal aufgenommen. */
+    private boolean ownViewRecorded;
+
+    // Stornieren
+    private String cancelKey;
+    private boolean cancelClicked;
+    private boolean cancelConfirmed;
+    private boolean cancelRestore;
+    private boolean cancelChat;
+    private final Map<String, Long> cancelledAt = new java.util.HashMap<>();
+
     private int previousSlot = -1;
 
-    public FlipRun(Consumer<String> say, Path guiFolder, Memory memory) {
+    public FlipRun(Consumer<String> say, Consumer<String> note, Path guiFolder, Memory memory) {
         this.say = say;
+        this.note = note;
         this.guiFolder = guiFolder;
         this.memory = memory;
     }
@@ -208,6 +239,7 @@ public final class FlipRun {
         itemIndex = -1;
         sells.clear();
         openOrders.clear();
+        ownOpen.clear();
         ordersKnown = false;
         previousSlot = mc.player.getInventory().getSelectedSlot();
 
@@ -222,7 +254,14 @@ public final class FlipRun {
 
     /** Server-Nachricht (vom Modul, im Spiel-Thread). */
     public void onChat(String text) {
-        if (phase == Phase.CREATE_PLACED && text.toLowerCase(Locale.ROOT).contains("order erstellt")) chatOrderCreated = true;
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (phase == Phase.CREATE_PLACED && lower.contains("order erstellt")) chatOrderCreated = true;
+        if (cancelKey != null && (lower.contains("storniert") || lower.contains("abgebrochen"))) cancelChat = true;
+    }
+
+    /** Ging gerade (vor weniger als 5 s) ein Befehl raus? Dann ist die naechste Server-Meldung vermutlich die Antwort. */
+    public boolean recentlyCommanded() {
+        return running() && System.currentTimeMillis() - lastCommandAt < 5_000;
     }
 
     /** Abbrechen, weil du etwas tust - ein offenes Menue oder Schild wird geschlossen. */
@@ -333,6 +372,8 @@ public final class FlipRun {
             case ORDER_SEARCH -> orderMenu(mc, handled);
             case CREATE_PICK -> pick(mc, handled);
             case CREATE_CONFIRM -> orderConfirm(mc, handled);
+            case CANCEL_OPEN, CANCEL_VIEW -> cancelView(mc, handled);
+            case CANCEL_WAIT -> cancelAfterClick(mc, handled);
             default -> {
             }
         }
@@ -358,11 +399,24 @@ public final class FlipRun {
                 }
             }
             case ORDER_SEARCH -> {
+                // Der Server verschluckt die Order-Suche manchmal (2026-09-28 22:22: dreimal kein
+                // Menue, um 22:11 auf denselben Befehl schon). Also nach einer Pause noch einmal,
+                // dann mit den anderen Suchbegriffen.
+                if (++orderTry < ORDER_SEARCH_TRIES) {
+                    String q = orderTry == 1 ? orderQuery(0) : orderQuery(orderTry - 1);
+                    say.accept(name() + ": keine Order-Liste - neuer Versuch mit /order " + q);
+                    command(mc, "order " + q, Phase.ORDER_SEARCH, 30);
+                    return;
+                }
                 // Ohne sichtbare Order-Liste wissen wir nicht, was die anderen zahlen. Frueher galt
                 // "kein Menue = keine Konkurrenz" - am 2026-09-28 kam das Menue nur zu spaet, und die
                 // Order landete bei $707k statt ueber der besten ($850k): sie wird nie beliefert.
                 say.accept(name() + ": keine Order-Liste zu sehen - ohne Vergleich keine Order.");
                 nextItem(mc);
+            }
+            case CANCEL_OPEN, CANCEL_VIEW, CANCEL_WAIT -> {
+                say.accept(name() + ": Stornieren kam nicht weiter (" + phase + ") - Order bleibt.");
+                endCancel(mc);
             }
             case BUY_CLICKED -> stop(mc, "nach dem Klick aufs Angebot kam kein Menue und keine Ware - nichts gekauft.");
             case CREATE_PICK, CREATE_SIGN, CREATE_SEARCH_SIGN -> {
@@ -413,7 +467,18 @@ public final class FlipRun {
             GuiParser.OwnOrder o = GuiParser.parseOwnOrder(s);
             if (o != null) own.add(o);
         }
-        if (target.equals(VIEW_OPEN)) for (GuiParser.OwnOrder o : own) if (o.delivered() < o.target()) openOrders.add(o.itemKey());
+        if (target.equals(VIEW_OPEN)) {
+            for (GuiParser.OwnOrder o : own) {
+                if (o.delivered() >= o.target()) continue;
+                openOrders.add(o.itemKey());
+                ownOpen.put(o.itemKey(), o);
+            }
+            // Wie eigene Orders hier genau aussehen, ist noch nicht belegt - einmal pro Sitzung festhalten
+            if (!ownViewRecorded) {
+                ownViewRecorded = true;
+                record(handled);
+            }
+        }
 
         for (GuiParser.OwnOrder o : own) {
             if (o.toCollect() <= 0) continue;
@@ -775,13 +840,18 @@ public final class FlipRun {
             nextItem(mc);
             return;
         }
-        if (openOrders.contains(key)) {
-            say.accept(name() + ": eigene Order laeuft noch.");
-            nextItem(mc);
-            return;
-        }
+        // Auch mit laufender eigener Order suchen: nur so sieht man, ob sie ueberboten ist
         clicks = 0;
-        command(mc, "order " + queries.get(Math.min(queryIndex, queries.size() - 1)), Phase.ORDER_SEARCH);
+        orderTry = 0;
+        command(mc, "order " + orderQuery(0), Phase.ORDER_SEARCH);
+    }
+
+    /** Suchbegriffe fuer /order: zuerst der, mit dem das Auktionshaus Treffer hatte, dann die anderen. */
+    private String orderQuery(int n) {
+        List<String> order = new ArrayList<>();
+        order.add(queries.get(Math.min(queryIndex, queries.size() - 1)));
+        for (String q : queries) if (!order.contains(q)) order.add(q);
+        return order.get(Math.min(n, order.size() - 1));
     }
 
     private void orderMenu(MinecraftClient mc, HandledScreen<?> handled) {
@@ -799,11 +869,13 @@ public final class FlipRun {
             BuyOrder o = GuiParser.parseOrder(s, now);
             if (o != null) orders.add(o);
             GuiParser.OwnOrder own = GuiParser.parseOwnOrder(s);
-            if (own != null && own.itemKey().equals(key) && own.delivered() < own.target()) openOrders.add(key);
+            if (own != null && own.itemKey().equals(key) && own.delivered() < own.target()) {
+                openOrders.add(key);
+                ownOpen.putIfAbsent(key, own);
+            }
         }
         if (openOrders.contains(key)) {
-            say.accept(name() + ": eigene Order laeuft noch.");
-            nextItem(mc);
+            checkOwnOrder(mc, orders);
             return;
         }
 
@@ -968,6 +1040,181 @@ public final class FlipRun {
         stop(mc, "keine Meldung \"Order erstellt\" - pruefe /order, ob die Order entstanden ist.");
     }
 
+    // ------------------------------------------------------------------ 4. Stornieren
+
+    /** Eigene Order laeuft: behalten, oder stornieren, wenn sie ueberboten ist oder Verlust macht. */
+    private void checkOwnOrder(MinecraftClient mc, List<BuyOrder> orders) {
+        GuiParser.OwnOrder own = ownOpen.get(key);
+        if (own == null) {
+            say.accept(name() + ": eigene Order laeuft noch (Preis nicht lesbar).");
+            nextItem(mc);
+            return;
+        }
+
+        FlipPlanner.Limits l = plan.limits();
+        String why = OrderPlanner.cancelReason(own.unitPrice(), auctions, orders, key, item.getMaxCount(), l);
+        if (why == null) {
+            say.accept(String.format(Locale.ROOT, "%s: eigene Order laeuft (%s/Stk, %d/%d geliefert).",
+                name(), Money.format(own.unitPrice()), own.delivered(), own.target()));
+            nextItem(mc);
+            return;
+        }
+        if (!plan.live()) {
+            say.accept("Probelauf - wuerde stornieren: " + name() + " " + why);
+            nextItem(mc);
+            return;
+        }
+        Long last = cancelledAt.get(key);
+        if (last != null && System.currentTimeMillis() - last < CANCEL_COOLDOWN_MS) {
+            say.accept(name() + ": " + why + " - gerade erst storniert, erst spaeter wieder.");
+            nextItem(mc);
+            return;
+        }
+
+        say.accept("Storniere: " + name() + " " + why);
+        cancelKey = key;
+        cancelClicked = false;
+        cancelConfirmed = false;
+        cancelRestore = false;
+        cancelChat = false;
+        clicks = 0;
+        command(mc, "order", Phase.CANCEL_OPEN);
+    }
+
+    /**
+     * In "Offene Orders" die eigene Order stornieren - oder nachsehen, ob sie weg ist - und danach
+     * die Ansicht zurueck auf "Alle Orders" stellen (sie bleibt sonst fuer alle Suchen stehen).
+     *
+     * <p>Wie man storniert, ist nicht aufgenommen. Gelesen wird es vom Eintrag selbst: eine Zeile
+     * mit "storn" oder "abbrech" nennt die Klickart ("Rechtsklick, um zu stornieren"). Steht dort
+     * nichts, wird nicht geraten.
+     */
+    private void cancelView(MinecraftClient mc, HandledScreen<?> handled) {
+        Slot button = findButton(handled, "deine orders");
+        if (button == null) {
+            record(handled);
+            say.accept("Stornieren: Knopf \"Deine Orders\" nicht gefunden - Order bleibt.");
+            endCancel(mc);
+            return;
+        }
+
+        String target = cancelRestore ? VIEW_ALL : VIEW_OPEN;
+        String shown = GuiParser.marked(snapshot(button).lore()).toLowerCase(Locale.ROOT);
+        if (!shown.equals(target)) {
+            if (++clicks > MAX_VIEW_CLICKS) {
+                say.accept("Stornieren: Ansicht \"" + target + "\" nicht erreicht.");
+                endCancel(mc);
+                return;
+            }
+            phase = Phase.CANCEL_VIEW;
+            click(mc, handled, button, 0);
+            return;
+        }
+        clicks = 0;
+
+        if (cancelRestore) {
+            endCancel(mc);
+            return;
+        }
+
+        SlotSnapshot entry = null;
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+            GuiParser.OwnOrder o = GuiParser.parseOwnOrder(s);
+            if (o != null && o.itemKey().equals(cancelKey) && o.delivered() < o.target()) {
+                entry = s;
+                break;
+            }
+        }
+
+        if (cancelClicked) {
+            // Nachsehen: ist sie weg?
+            if (entry == null || cancelChat) {
+                say.accept(name() + ": Order storniert.");
+                openOrders.remove(cancelKey);
+                ownOpen.remove(cancelKey);
+                cancelledAt.put(cancelKey, System.currentTimeMillis());
+            } else {
+                record(handled);
+                say.accept(name() + ": Order steht nach dem Stornieren noch da - aufgenommen in coconut/market/gui.");
+            }
+            restoreView(mc, handled);
+            return;
+        }
+
+        if (entry == null) {
+            say.accept(name() + ": eigene Order nicht unter \"Offene Orders\" gefunden.");
+            restoreView(mc, handled);
+            return;
+        }
+
+        record(handled);
+        String hint = null;
+        for (String line : entry.lore()) {
+            String lower = line.toLowerCase(Locale.ROOT);
+            if (lower.contains("storn") || lower.contains("abbrech")) {
+                hint = lower;
+                break;
+            }
+        }
+        if (hint == null) {
+            say.accept(name() + ": der Order-Eintrag nennt keinen Weg zum Stornieren - bitte einmal von Hand stornieren "
+                + "(die Ansicht liegt in coconut/market/gui).");
+            restoreView(mc, handled);
+            return;
+        }
+
+        int buttonNo = 0;
+        SlotActionType action = SlotActionType.PICKUP;
+        if (hint.contains("rechts")) buttonNo = 1;
+        else if (hint.contains("shift")) action = SlotActionType.QUICK_MOVE;
+        else if (hint.contains("mittel") || hint.contains("mausrad")) {
+            buttonNo = 2;
+            action = SlotActionType.CLONE;
+        }
+
+        say.accept(String.format(Locale.ROOT, "Stornieren per \"%s\".", hint.trim()));
+        cancelClicked = true;
+        reread(Phase.CANCEL_WAIT);
+        mc.interactionManager.clickSlot(handled.getScreenHandler().syncId, entry.slot(), buttonNo, action, mc.player);
+    }
+
+    /** Nach dem Storno-Klick: Bestaetigung klicken, oder zurueck in die Ansicht zum Nachsehen. */
+    private void cancelAfterClick(MinecraftClient mc, HandledScreen<?> handled) {
+        record(handled);
+        if (findButton(handled, "deine orders") != null) {
+            phase = Phase.CANCEL_VIEW;
+            cancelView(mc, handled);
+            return;
+        }
+
+        if (!cancelConfirmed) {
+            Slot confirm = confirmButton(handled, "bestätig", "bestaetig", "stornier", "ja");
+            if (confirm != null) {
+                cancelConfirmed = true;
+                reread(Phase.CANCEL_WAIT);
+                clickRaw(mc, handled, confirm, 0);
+                return;
+            }
+        }
+
+        say.accept(name() + ": unbekanntes Menue beim Stornieren - aufgenommen in coconut/market/gui.");
+        cancelRestore = true;
+        clicks = 0;
+        command(mc, "order", Phase.CANCEL_OPEN);
+    }
+
+    private void restoreView(MinecraftClient mc, HandledScreen<?> handled) {
+        cancelRestore = true;
+        phase = Phase.CANCEL_VIEW;
+        cancelView(mc, handled);
+    }
+
+    private void endCancel(MinecraftClient mc) {
+        cancelKey = null;
+        closeAny(mc);
+        nextItem(mc);
+    }
+
     // ------------------------------------------------------------------ Helfer
 
     private String name() {
@@ -985,6 +1232,7 @@ public final class FlipRun {
         if (previousSlot >= 0 && mc.player != null) mc.player.getInventory().setSelectedSlot(previousSlot);
         previousSlot = -1;
         pendingCommand = null;
+        cancelKey = null;
         phase = Phase.IDLE;
         outcome = result;
         screen = null;
@@ -1008,13 +1256,18 @@ public final class FlipRun {
      * Befehl im selben Tick arbeitet der Server sonst womoeglich verkehrt herum ab.
      */
     private void command(MinecraftClient mc, String command, Phase next) {
+        command(mc, command, next, 0);
+    }
+
+    /** @param extraDelay zusaetzliche Ticks vor dem Absenden (fuer einen zweiten Versuch) */
+    private void command(MinecraftClient mc, String command, Phase next, int extraDelay) {
         phase = next;
         expectScreen(null);
         pendingCommand = command;
-        pendingDelay = 0;
+        pendingDelay = extraDelay;
         if (mc.currentScreen instanceof HandledScreen<?>) {
             mc.player.closeHandledScreen();
-            pendingDelay = AFTER_CLOSE;
+            pendingDelay += AFTER_CLOSE;
         }
     }
 
@@ -1024,6 +1277,8 @@ public final class FlipRun {
         if (pendingDelay-- > 0) return true;
 
         mc.getNetworkHandler().sendChatCommand(pendingCommand);
+        note.accept("/" + pendingCommand);
+        lastCommandAt = System.currentTimeMillis();
         pendingCommand = null;
         expectScreen(null);
         // Eine Suche ohne Treffer oeffnet gar nichts - darauf nicht lange warten

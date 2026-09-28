@@ -56,6 +56,10 @@ public class AhFlip extends Module {
     /** Abstand zwischen zwei Klicks (Ticks), dazu etwas Streuung. */
     private static final int CLICK_DELAY = 4;
 
+    /** Spieler-Chat: "[Clan] PREMIUM Name: Text" oder "Name » Text" - kommt nicht ins Log. */
+    private static final java.util.regex.Pattern PLAYER_CHAT =
+        java.util.regex.Pattern.compile("^(\\[[^\\]]{1,12}\\] )?((PREMIUM|MEDIA|VIP) )?[.\\w]{3,17}(: | » )");
+
     /** Erst nach so langer Ruhe (keine Taste, kein Klick) oeffnet er ein Menue (ms). */
     private static final long IDLE_BEFORE_MS = 5_000;
 
@@ -110,7 +114,7 @@ public class AhFlip extends Module {
     /** Gelernt: auf dem ersten Order-Schild steht der Preis, nicht die Menge. */
     private boolean priceSignFirst;
 
-    private final FlipRun run = new FlipRun(this::say, folder().resolve("gui"), new FlipRun.Memory() {
+    private final FlipRun run = new FlipRun(this::say, this::log, folder().resolve("gui"), new FlipRun.Memory() {
         @Override
         public Map<String, Integer> stock() {
             return stock;
@@ -216,7 +220,9 @@ public class AhFlip extends Module {
         String text = msg.content().getString();
         mc.execute(() -> {
             if (!run.running()) return;
-            if (text.contains("HugoSMP")) log("Server: " + text);
+            // Alles von HugoSMP, und kurz nach einem eigenen Befehl jede Meldung, die kein Spieler-Chat ist -
+            // so sieht man, wenn der Server einen Befehl ablehnt ("Bitte warte ...")
+            if (text.contains("HugoSMP") || run.recentlyCommanded() && !PLAYER_CHAT.matcher(text).find()) log("Server: " + text);
             run.onChat(text);
         });
     }

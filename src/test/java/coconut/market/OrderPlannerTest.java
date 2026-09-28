@@ -89,6 +89,32 @@ class OrderPlannerTest {
     }
 
     @Test
+    void cancelsTheOrderFromTheLogBecauseItIsOutbid() {
+        // 2026-09-28 22:14: eigene Order 707,386, fremde 850k, Auktionshaus 860k
+        String why = OrderPlanner.cancelReason(707_386, List.of(ah(860_000, "A"), ah(860_000, "B")),
+            List.of(order(850_000, "X", 0, 40), order(707_386, "Me", 0, 1)), CRYSTAL, 64, LIMITS);
+        assertNotNull(why);
+        assertTrue(why.contains("ueberboten"), why);
+    }
+
+    @Test
+    void cancelsWhenTheOrderWouldLoseMoney() {
+        // Auktionshaus faellt auf 600k, unsere Order zahlt 603k
+        String why = OrderPlanner.cancelReason(603_000, List.of(ah(600_000, "A"), ah(610_000, "B")),
+            List.of(order(603_000, "Me", 0, 8)), CRYSTAL, 64, LIMITS);
+        assertNotNull(why);
+        assertTrue(why.contains("Verlust"), why);
+    }
+
+    @Test
+    void keepsAGoodOrderAndOneWeCannotJudge() {
+        List<Listing> market = List.of(ah(870_000, "A"), ah(870_000, "B"));
+        assertNull(OrderPlanner.cancelReason(603_000, market, List.of(order(600_000, "X", 0, 40)), CRYSTAL, 64, LIMITS));
+        // Nur ein Angebot und keine fremde Order: nichts sicher zu sagen - behalten
+        assertNull(OrderPlanner.cancelReason(603_000, List.of(ah(870_000, "A")), List.of(), CRYSTAL, 64, LIMITS));
+    }
+
+    @Test
     void signTextIsAPlainNumber() {
         assertEquals("603000", OrderPlanner.signText(603_000));
         assertEquals("0.25", OrderPlanner.signText(0.25));

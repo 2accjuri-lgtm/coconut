@@ -90,6 +90,40 @@ public final class OrderPlanner {
         return new Result(new Plan(itemKey, price, (int) amount, resaleUnit, profit, (netUnit / cost - 1) * 100), null);
     }
 
+    /**
+     * Soll eine laufende eigene Order weg? Ja, wenn sie ueberboten ist (dann wird sie nicht
+     * beliefert) oder wenn sie beim heutigen Auktionshaus-Preis Verlust macht.
+     *
+     * @return der Grund, oder {@code null}: behalten (auch wenn der Markt gerade nicht lesbar ist)
+     */
+    public static String cancelReason(double ownUnit, List<Listing> auctions, List<BuyOrder> orders, String itemKey,
+                                      int stackSize, FlipPlanner.Limits limits) {
+        String self = limits.self();
+        List<Listing> market = auctions.stream()
+            .filter(l -> l.itemKey().equals(itemKey) && l.tradeable() && (self == null || !l.seller().equalsIgnoreCase(self)))
+            .sorted((a, b) -> Double.compare(a.unitPrice(), b.unitPrice()))
+            .toList();
+
+        if (market.size() >= limits.minOthers()) {
+            int stack = Math.max(1, stackSize);
+            double netUnit = FlipPlanner.netProceeds(market.getFirst().unitPrice() * (1 - FlipPlanner.UNDERCUT) * stack) / stack;
+            if (ownUnit * (1 + ORDER_FEE) > netUnit) {
+                return String.format(Locale.ROOT, "macht Verlust (Order %s/Stk, Wiederverkauf bringt %s/Stk)",
+                    Money.format(ownUnit), Money.format(netUnit));
+            }
+        }
+
+        double best = orders.stream()
+            .filter(o -> o.itemKey().equals(itemKey) && o.remaining() > 0 && (self == null || !o.owner().equalsIgnoreCase(self)))
+            .mapToDouble(BuyOrder::unitPrice)
+            .max().orElse(-1);
+        if (best > ownUnit + 0.001) {
+            return String.format(Locale.ROOT, "ueberboten (beste fremde %s/Stk, unsere %s/Stk) - wird nicht beliefert",
+                Money.format(best), Money.format(ownUnit));
+        }
+        return null;
+    }
+
     /** Ein kleiner Schritt ueber einem Preis: 0,5 %, mindestens $1 - bei Kleinstpreisen ein Cent. */
     static double step(double price) {
         if (price < 10) return 0.01;
