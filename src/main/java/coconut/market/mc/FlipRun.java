@@ -14,6 +14,7 @@ import coconut.util.player.InvUtils;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -71,6 +72,7 @@ import net.minecraft.screen.slot.SlotActionType;
 public final class FlipRun {
     private static final int STABLE_TICKS = 6;
     private static final int MENU_TIMEOUT = 100;
+    private static final int SEARCH_TIMEOUT = 40;
     private static final int ARRIVAL_TIMEOUT = 100;
     private static final int SELL_TIMEOUT = 80;
     private static final int COLLECT_TIMEOUT = 60;
@@ -165,6 +167,12 @@ public final class FlipRun {
     private boolean pickSearched;
     private int signIndex;
     private boolean chatOrderCreated;
+
+    /** Die Order-Suche fand nichts - es gibt keine fremden Orders auf das Item. */
+    private boolean noOrders;
+
+    /** So lange wurde schon auf den Text eines leeren Schilds gewartet (Ticks). */
+    private int signWaited;
 
     private int previousSlot = -1;
 
@@ -280,9 +288,13 @@ public final class FlipRun {
             if (sign != screen) {
                 screen = sign;
                 wait = 8;
+                signWaited = 0;
                 return;
             }
             if (--wait > 0) return;
+            // Der Hinweis des Servers kommt manchmal erst nach dem Oeffnen - bei leerem Schild noch etwas warten
+            if (Arrays.stream(((AbstractSignEditScreenAccessor) sign).coconut$getMessages()).allMatch(l -> l == null || l.isBlank())
+                && ++signWaited < 20) return;
             if (phase == Phase.CREATE_SEARCH_SIGN) searchSign(mc, sign);
             else orderSign(mc, sign);
             return;
@@ -336,13 +348,23 @@ public final class FlipRun {
                     queryIndex++;
                     command(mc, "ah " + queries.get(queryIndex), Phase.AH_SEARCH);
                 } else {
-                    say.accept(name() + ": im Auktionshaus nichts gefunden.");
-                    orderStep(mc);
+                    // Ohne Angebote kein Wiederverkaufspreis - dann auch keine Order
+                    say.accept(name() + ": kein Menue auf /ah " + String.join(", /ah ", queries)
+                        + " - vermutlich gerade keine Angebote. Uebersprungen.");
+                    nextItem(mc);
                 }
             }
             case ORDER_SEARCH -> {
-                say.accept(name() + ": keine Order-Liste - uebersprungen.");
-                nextItem(mc);
+                if (!noOrders) {
+                    // Suche ohne Treffer: niemand hat eine Order auf das Item - keine Konkurrenz.
+                    // Die Order wird dann aus dem normalen /order-Menue heraus erstellt.
+                    noOrders = true;
+                    clicks = 0;
+                    command(mc, "order", Phase.ORDER_SEARCH);
+                } else {
+                    say.accept(name() + ": auch /order oeffnet kein Menue - uebersprungen.");
+                    nextItem(mc);
+                }
             }
             case BUY_CLICKED -> stop(mc, "nach dem Klick aufs Angebot kam kein Menue und keine Ware - nichts gekauft.");
             case CREATE_PICK, CREATE_SIGN, CREATE_SEARCH_SIGN -> {
@@ -382,6 +404,8 @@ public final class FlipRun {
 
         if (target.equals(VIEW_ALL)) {
             ordersKnown = true;
+            say.accept(openOrders.isEmpty() ? "Abholen: keine eigene offene Order."
+                : "Abholen fertig - offene eigene Orders: " + String.join(", ", openOrders));
             startItems(mc);
             return;
         }
@@ -476,6 +500,12 @@ public final class FlipRun {
         Set<String> out = new LinkedHashSet<>();
         out.add(path.replace('_', ' '));
         out.add(path);
+        // Der Anzeigename, wie der Client ihn zeigt ("block of redstone")
+        out.add(item.getName().getString().toLowerCase(Locale.ROOT));
+        // Zuletzt das laengste Wort ("redstone", "repeater") - findet mehr, gefiltert wird ohnehin nach dem Item
+        String longest = "";
+        for (String word : path.split("_")) if (word.length() > longest.length()) longest = word;
+        if (longest.length() >= 4) out.add(longest);
         return new ArrayList<>(out);
     }
 
@@ -753,13 +783,14 @@ public final class FlipRun {
             return;
         }
         clicks = 0;
+        noOrders = false;
         command(mc, "order " + queries.get(Math.min(queryIndex, queries.size() - 1)), Phase.ORDER_SEARCH);
     }
 
     private void orderMenu(MinecraftClient mc, HandledScreen<?> handled) {
         Slot filter = findButton(handled, "filter");
         String sort = filter == null ? "" : GuiParser.marked(snapshot(filter).lore()).toLowerCase(Locale.ROOT);
-        if (filter != null && !sort.isEmpty() && !sort.contains("geld pro item") && clicks < MAX_FILTER_CLICKS) {
+        if (!noOrders && filter != null && !sort.isEmpty() && !sort.contains("geld pro item") && clicks < MAX_FILTER_CLICKS) {
             clicks++;
             click(mc, handled, filter, 0);
             return;
@@ -767,7 +798,8 @@ public final class FlipRun {
 
         long now = System.currentTimeMillis();
         List<BuyOrder> orders = new ArrayList<>();
-        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+        // Ohne Suchtreffer ist das hier die ungefilterte Liste: fremde Orders anderer Items zaehlen nicht
+        for (SlotSnapshot s : noOrders ? List.<SlotSnapshot>of() : ItemRecognizer.menu(handled)) {
             BuyOrder o = GuiParser.parseOrder(s, now);
             if (o != null) orders.add(o);
             GuiParser.OwnOrder own = GuiParser.parseOwnOrder(s);
@@ -964,6 +996,8 @@ public final class FlipRun {
     private void command(MinecraftClient mc, String command, Phase next) {
         phase = next;
         expectScreen(mc.currentScreen);
+        // Eine Suche ohne Treffer oeffnet gar nichts - darauf nicht lange warten
+        if (next == Phase.AH_SEARCH || next == Phase.ORDER_SEARCH) timeout = SEARCH_TIMEOUT;
         mc.getNetworkHandler().sendChatCommand(command);
     }
 
