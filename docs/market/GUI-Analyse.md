@@ -60,8 +60,20 @@ Gesamtzahlung“, 2 Zurück, 6 „Order aufgeben“) → Meldung „[HugoSMP] Or
 Ausgezahlt / Items abholen: n / Klicke, um Items abzuholen“ → Abholen = Klick auf die eigene
 Order.
 
+**Suche per Befehl (bestätigt 2026-09-25/28):** `/ah <suchbegriff>` öffnet das Auktionshaus mit den
+Treffern (`/ah cryst` → nur Endkristalle, Titel wie das normale Auktionshaus); `/order <suchbegriff>` ebenso.
+
+**In eine Order liefern (bestätigt, Aufnahme 2026-09-25 14:34):** Order anklicken → 9x1 `U+F80E U+A43B`
+(0 Zurück, 1 Steuern, 3 Item mit „Preis pro Stück / x/y Geliefert / Ausgezahlt“, 5 Schild „Bestimmte
+Menge liefern“, 6 „Ganzes Inventar liefern“, 8 Bestätigen) → 6 → Menü neu, Slot 8 zeigt „Du lieferst: 2x
+Enderkristall / Lieferwert / Steuern / Du erhältst“ → 8 → „[HugoSMP] Geliefert: 2. Auszahlung: $1,717,300“.
+**Achtung:** „Ganzes Inventar liefern“ nimmt *alle* passenden Items aus dem Inventar.
+
+**Steuer ist gestaffelt:** $1,760,000 Lieferwert → $42,700 = 1 % von 10k + 2 % von 990k + 3 % von 760k.
+
 **Noch offen:** welches Schild Menge und welches Preis ist; Text auf dem Such-Schild;
-gekaufte und abgelaufene Auktionen abholen; eigene Order abbrechen.
+**wie ein Kauf im Auktionshaus abläuft** (Bestätigungs-Menü?); gekaufte und abgelaufene Auktionen abholen;
+eigene Order abbrechen.
 
 ---
 

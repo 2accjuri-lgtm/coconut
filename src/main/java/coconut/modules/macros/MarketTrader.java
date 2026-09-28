@@ -552,7 +552,15 @@ public class MarketTrader extends Module {
         if (mc.currentScreen != null || Utils.typing() || mc.getNetworkHandler() == null) return false;
         if (now - lastInput < IDLE_BEFORE_SCAN_MS || now - lastHurt < CALM_AFTER_DAMAGE_MS) return false;
 
-        return !Modules.isActive(SellMacro.class) && !Modules.isActive(HugoAHSeller.class) && !Modules.isActive(DonutAHSeller.class);
+        if (Modules.isActive(SellMacro.class) || Modules.isActive(HugoAHSeller.class) || Modules.isActive(DonutAHSeller.class)) return false;
+
+        AhFlip flip = Modules.get(AhFlip.class);
+        return flip == null || !flip.busy();
+    }
+
+    /** Blaettert der Scan gerade selbst? Dann oeffnet der Auktions-Flip nichts. */
+    public boolean scanning() {
+        return activeScan.running();
     }
 
     private void scanEnded(long now) {

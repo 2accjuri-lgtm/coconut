@@ -34,6 +34,48 @@ aufgenommen sind – siehe [GUI-Analyse](GUI-Analyse.md), Abschnitt 0.
    Item muss `min-observed` Minuten (Standard 15) beobachtet sein. Scan standardmäßig alle 3 Minuten.
    Vor jedem echten Kauf wird der Preis später noch einmal frisch geprüft (Phase 11).
 
+## Auktions-Flip (Modul `ah-flip`, seit 2026-09-28)
+
+Eigenes Modul neben dem Market Trader, nach dem Vorbild des Corz-Reselling-Bots
+(siehe [Corz-Vergleich](Corz-Vergleich.md)): feste Item-Liste, nur Auktionshaus.
+
+**Einstellungen:** `items` (was gehandelt wird), `live` (aus = nur im Chat melden, Standard aus),
+`min-profit` (Mindestgewinn in % nach Gebühr und Steuer, Standard 15), `max-price` (höchstens so
+viel pro Angebot, Standard 1m), `budget` (höchstens so viel insgesamt, solange das Modul an ist,
+Standard 5m), `pause` (Sekunden zwischen zwei Durchgängen, Standard 60).
+
+**Ablauf je Item** (`market/mc/FlipRun`, Entscheidung in `market/FlipPlanner`):
+1. `/ah <name>` – erst mit Leerzeichen („end crystal“), ohne Treffer mit der ID („end_crystal“).
+2. Filter auf „Niedrigster Preis“ klicken (höchstens 4 Klicks).
+3. Seite lesen: das billigste Angebot (Stückpreis) wird gekauft, wenn es mit Einstellen knapp
+   (0,5 %) unter dem **nächstbilligen** mindestens `min-profit` bringt. Nötig sind mindestens
+   2 weitere Angebote. Eigene, verzauberte und beschädigte Angebote zählen nicht.
+4. Direkt vor dem Klick wird das Angebot noch einmal gelesen (Preis, Menge, Verkäufer gleich?).
+5. Angebot anklicken → Bestätigungs-Menü → Knopf mit „Kauf…“/„Bestätig…“ klicken.
+   **ANNAHME** – ein Kauf wurde noch nie aufgenommen. Kommt die Ware ohne Bestätigung, ist es auch recht.
+6. Erst wenn die Ware im Inventar liegt, gilt der Kauf. Dann schließen, Stack in die Hand,
+   `/ah sell <preis> <menge>` (**ANNAHME:** Preis gilt für das ganze Angebot; wäre er pro Stück,
+   wäre das Angebot nur zu teuer, nie zu billig). Eingestellt ist es, wenn die Ware aus dem Inventar weg ist.
+
+**Sicherheit:** läuft nur, wenn du 5 s nichts gedrückt, 15 s keinen Schaden bekommen hast, kein
+Fenster offen ist und kein anderes Markt-Makro läuft. Jede Taste und jeder Klick bricht sofort ab.
+Unbekanntes Menü, Ware kommt nicht an, Einstellen klappt nicht, höherer Preis in der
+Bestätigung → das Modul **schaltet sich ab**, statt weiterzukaufen. War das Angebot beim Klick
+schon weg, geht es mit dem nächsten Item weiter. Alles steht in `coconut/market/flip.log`.
+
+**Gebühren:** 1 % Einstellgebühr vom Angebotspreis, Verkaufssteuer **gestaffelt** (1 % auf die
+ersten $10,000, 2 % bis $1,000,000, 3 % darüber) – belegt durch eine Order-Lieferung
+($1,760,000 → $42,700 Steuer = 2.43 %). `MarketConfig` rechnet die Steuer noch pauschal nach der
+höchsten Stufe, also etwas zu vorsichtig.
+
+**Getestet** (2026-09-28) gegen ein nachgebautes Auktionshaus im Einzelspieler (Suche, Filter,
+Bestätigungs-Menü, `/ah sell`): Probelauf meldet nur; live 1 Endkristall (600k → 875,600) und
+64 Bambus (6,400 → 9,552) gekauft und eingestellt; danach nichts mehr lohnend und eigene Angebote
+ignoriert; Angebot beim Klick weg → weiter; fremdes Bestätigungs-Menü → abgeschaltet, nichts gekauft.
+
+**Beim ersten echten Kauf** am besten beim Market Trader `record-gui` anschalten – dann steht der echte
+Kaufablauf in `gui/ablauf.txt`, und die ANNAHME in Schritt 5 lässt sich bestätigen.
+
 ## Architektur
 
 Reine Logik ohne Minecraft in `coconut.market` (vollständig unit-getestet), dünne
