@@ -22,6 +22,7 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
 | `min-profit` | 15 % | Mindestgewinn nach Order-Gebühr, Einstellgebühr und Steuer |
 | `max-price` | 1m | höchstens so viel Geld pro Kauf bzw. pro Order |
 | `budget` | 5m | höchstens so viel insgesamt, solange das Modul an ist (Orders mit Einzahlung) |
+| `max-auctions` | 10 | höchstens so viele eigene Angebote gleichzeitig im Auktionshaus |
 | `pause` | 60 s | Abstand zwischen zwei Durchgängen |
 
 ## Waren mit Eigenschaften
@@ -51,6 +52,10 @@ Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strengt
    mit „Items abholen: n > 0“ klicken → dasselbe unter *Abgeschlossene Orders* → zurück auf
    *Alle Orders*. Was dabei ins Inventar kommt, wird als **Bestand** gemerkt
    (`coconut/market/flip-memory.tsv`) – nur dieser wird verkauft, nie andere eigene Items.
+   Danach zählt er einmal die eigenen **laufenden Angebote** (`/ah` → „Deine Auktionen“ →
+   „Laufende Auktionen“, bis zu 3 Seiten) und stellt die Ansicht zurück auf „Alle Auktionen anzeigen“.
+   Ist `max-auctions` erreicht, wird nichts eingestellt und nicht sofort gekauft – die Ware bleibt im
+   Inventar (Bestand gemerkt), bis wieder Platz ist. Orders laufen weiter.
 2. **Je Item – Auktionshaus:** `/ah <name>` (ohne Treffer `/ah <id>`), Filter „Niedrigster Preis“.
    Lohnt ein Sofort-Flip → kaufen. Gekauftes und Bestand werden per `/ah sell <preis> <menge>`
    0,5 % unter dem billigsten fremden Angebot eingestellt, je Stack ein Angebot.

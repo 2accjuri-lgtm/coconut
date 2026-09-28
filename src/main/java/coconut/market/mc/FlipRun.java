@@ -90,7 +90,7 @@ public final class FlipRun {
     private enum Phase {
         IDLE,
         COLLECT_OPEN, COLLECT_VIEW, COLLECT_EDIT, COLLECT_WAIT,
-        AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
+        AH_COUNT, AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
         SELL_CLOSE, SELL_HOLD, SELL_SENT,
         ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED,
         CANCEL_OPEN, CANCEL_VIEW, CANCEL_EDIT, CANCEL_WAIT
@@ -108,7 +108,8 @@ public final class FlipRun {
     public enum Outcome { RUNNING, DONE, STOP }
 
     /** Was ein Durchgang tun soll. */
-    public record Plan(List<ItemSpec> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks) {}
+    public record Plan(List<ItemSpec> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks,
+                       int maxAuctions) {}
 
     /** Ein Angebot, das eingestellt werden soll; {@code fromStock}: aus abgeholten Order-Lieferungen. */
     private record SellJob(String key, int amount, long price, boolean fromStock) {}
@@ -199,6 +200,12 @@ public final class FlipRun {
 
     /** Versuche fuer die Order-Suche des aktuellen Items. */
     private int orderTry;
+
+    /** Eigene laufende Angebote im Auktionshaus - gezaehlt am Anfang, dann mitgezaehlt. */
+    private int activeAuctions;
+    private int countPages;
+    private String lastCountPage;
+    private boolean countRestore;
 
     /** Klicks, um eine umgestellte Ansicht ("Deine Auktionen/Orders") zurueckzuschalten. */
     private int viewClicks;
@@ -386,6 +393,7 @@ public final class FlipRun {
             case CREATE_CONFIRM -> orderConfirm(mc, handled);
             case CANCEL_OPEN, CANCEL_VIEW -> cancelView(mc, handled);
             case CANCEL_WAIT -> cancelAfterClick(mc, handled);
+            case AH_COUNT -> countAuctions(mc, handled);
             case COLLECT_EDIT -> collectEdit(mc, handled);
             case CANCEL_EDIT -> cancelEdit(mc, handled);
             default -> {
@@ -437,6 +445,11 @@ public final class FlipRun {
                 // Order landete bei $707k statt ueber der besten ($850k): sie wird nie beliefert.
                 say.accept(name() + ": keine Order-Liste zu sehen - ohne Vergleich keine Order.");
                 nextItem(mc);
+            }
+            case AH_COUNT -> {
+                say.accept("Laufende Auktionen nicht zaehlbar - das Limit zaehlt nur die Angebote dieses Durchgangs.");
+                activeAuctions = 0;
+                beginItems(mc);
             }
             case CANCEL_OPEN, CANCEL_VIEW, CANCEL_EDIT, CANCEL_WAIT -> {
                 say.accept(name() + ": Stornieren kam nicht weiter (" + phase + ") - Order bleibt.");
@@ -569,7 +582,79 @@ public final class FlipRun {
 
     // ------------------------------------------------------------------ 2. Auktionshaus
 
+    /** Nach dem Abholen: erst die eigenen laufenden Angebote zaehlen (fuer max-auctions), dann die Waren. */
     private void startItems(MinecraftClient mc) {
+        activeAuctions = 0;
+        countPages = 0;
+        lastCountPage = null;
+        countRestore = false;
+        clicks = 0;
+        command(mc, "ah", Phase.AH_COUNT);
+    }
+
+    /**
+     * Auktionshaus -> "Deine Auktionen" bis "Laufende Auktionen", belegte Plaetze zaehlen (bis zu 3
+     * Seiten), dann zurueck auf "Alle Auktionen anzeigen" (belegt 2026-09-25, Knopf 52).
+     */
+    private void countAuctions(MinecraftClient mc, HandledScreen<?> handled) {
+        Slot view = findButton(handled, "deine auktionen");
+        if (view == null) {
+            say.accept("Laufende Auktionen nicht zaehlbar (Knopf fehlt) - das Limit zaehlt nur diesen Durchgang.");
+            beginItems(mc);
+            return;
+        }
+        String shown = GuiParser.marked(snapshot(view).lore()).toLowerCase(Locale.ROOT);
+
+        if (!countRestore) {
+            if (!shown.startsWith("laufende")) {
+                if (++clicks > MAX_VIEW_CLICKS) {
+                    say.accept("Ansicht \"Laufende Auktionen\" nicht erreicht - das Limit zaehlt nur diesen Durchgang.");
+                    countRestore = true;
+                    clicks = 0;
+                } else {
+                    click(mc, handled, view, 0);
+                    return;
+                }
+            } else {
+                List<SlotSnapshot> page = new ArrayList<>();
+                for (SlotSnapshot s : ItemRecognizer.menu(handled)) if (s.slot() < 45) page.add(s);
+                String signature = page.toString();
+                if (!signature.equals(lastCountPage)) {
+                    activeAuctions += page.size();
+                    lastCountPage = signature;
+                    countPages++;
+                }
+                Slot next = findButton(handled, "nächste seite");
+                if (next == null) next = findButton(handled, "naechste seite");
+                if (page.size() >= 45 && next != null && countPages < MAX_AH_PAGES) {
+                    click(mc, handled, next, 0);
+                    return;
+                }
+                note.accept("Laufende eigene Auktionen: " + activeAuctions);
+                countRestore = true;
+                clicks = 0;
+            }
+        }
+
+        if (!shown.startsWith("alle")) {
+            if (++clicks <= MAX_VIEW_CLICKS) {
+                click(mc, handled, view, 0);
+                return;
+            }
+        }
+        beginItems(mc);
+    }
+
+    /** Kein Platz mehr fuer ein weiteres eigenes Angebot? */
+    private boolean auctionsFull() {
+        return plan.maxAuctions() > 0 && activeAuctions >= plan.maxAuctions();
+    }
+
+    private void beginItems(MinecraftClient mc) {
+        if (auctionsFull()) {
+            say.accept(String.format(Locale.ROOT, "%d eigene Angebote laufen (Limit %d) - diesmal wird nichts eingestellt.",
+                activeAuctions, plan.maxAuctions()));
+        }
         itemIndex = -1;
         nextItem(mc);
     }
@@ -694,6 +779,12 @@ public final class FlipRun {
         if (again == null || !again.itemKey().equals(key) || again.count() != p.listing().count()
             || Math.abs(again.price() - p.listing().price()) > 0.5 || !again.seller().equalsIgnoreCase(p.listing().seller())) {
             say.accept(name() + ": Angebot hat sich gerade geaendert.");
+            afterAuctions(mc);
+            return;
+        }
+
+        if (auctionsFull()) {
+            say.accept(name() + ": lohnender Sofortkauf, aber das Limit von " + plan.maxAuctions() + " Angeboten ist voll.");
             afterAuctions(mc);
             return;
         }
@@ -841,6 +932,14 @@ public final class FlipRun {
     }
 
     private void sell(MinecraftClient mc) {
+        if (auctionsFull()) {
+            say.accept(String.format(Locale.ROOT, "Limit von %d Angeboten erreicht - Ware bleibt im Inventar, bis etwas verkauft ist.",
+                plan.maxAuctions()));
+            sells.clear();
+            selling = null;
+            orderStep(mc);
+            return;
+        }
         ItemStack hand = mc.player.getMainHandStack();
         if (!selling.key().equals(ItemRecognizer.key(hand))) {
             say.accept("Einstellen: Ware nicht in der Hand - uebersprungen.");
@@ -866,6 +965,7 @@ public final class FlipRun {
                 memory.stock().computeIfPresent(selling.key(), (k, v) -> v - sellAmount > 0 ? v - sellAmount : null);
                 memory.save();
             }
+            activeAuctions++;
             say.accept("Eingestellt.");
             nextSell(mc);
             return;

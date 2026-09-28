@@ -99,6 +99,14 @@ public class AhFlip extends Module {
         .defaultValue("5m")
         .build());
 
+    private final Setting<Integer> maxAuctions = sgGeneral.add(new IntSetting.Builder()
+        .name("max-auctions")
+        .description("Hoechstens so viele eigene Angebote gleichzeitig im Auktionshaus. Ist das voll, bleibt die Ware im Inventar, bis etwas verkauft ist.")
+        .defaultValue(10)
+        .range(1, 100)
+        .sliderRange(1, 45)
+        .build());
+
     private final Setting<Integer> pause = sgGeneral.add(new IntSetting.Builder()
         .name("pause")
         .description("Sekunden zwischen zwei Durchgaengen (abholen, einstellen, Orders pruefen).")
@@ -282,7 +290,7 @@ public class AhFlip extends Module {
         FlipPlanner.Limits limits = new FlipPlanner.Limits(minProfit.get(), cap, Math.max(0, total - spent), MIN_OTHERS,
             mc.player.getGameProfile().name());
         log("--- Durchgang (" + (live.get() ? "LIVE" : "Probelauf") + ")");
-        run.start(mc, new FlipRun.Plan(wares, live.get(), true, limits, CLICK_DELAY), Math.max(0, total - spent));
+        run.start(mc, new FlipRun.Plan(wares, live.get(), true, limits, CLICK_DELAY, maxAuctions.get()), Math.max(0, total - spent));
     }
 
     private void ended(long now) {
