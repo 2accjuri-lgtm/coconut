@@ -50,6 +50,7 @@ public class SettingWidgets {
         if (setting instanceof ColorSetting s) return new ColorPicker(s);
         if (setting instanceof KeybindSetting s) return new Bind(s);
         if (setting instanceof ItemScaleSetting s) return new ItemScaleButton(s);
+        if (setting instanceof coconut.setting.WareListSetting s) return new WareButton(s);
         if (isList(setting)) return new ListButton(setting);
         return new ReadOnly(setting);
     }
@@ -1006,6 +1007,26 @@ public class SettingWidgets {
         @Override
         protected void open() {
             Coconut.mc.setScreen(new ItemScaleScreen(setting, Coconut.mc.currentScreen));
+        }
+    }
+
+    /** Oeffnet den Waren-Editor (Items mit Trank-Varianten und Verzauberungen). */
+    private static class WareButton extends EditorButton {
+        private final coconut.setting.WareListSetting setting;
+
+        WareButton(coconut.setting.WareListSetting setting) {
+            super(setting);
+            this.setting = setting;
+        }
+
+        @Override
+        protected String summary() {
+            return setting.get().size() + (setting.get().size() == 1 ? " Ware" : " Waren");
+        }
+
+        @Override
+        protected void open() {
+            Coconut.mc.setScreen(new WareEditScreen(setting, Coconut.mc.currentScreen));
         }
     }
 

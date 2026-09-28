@@ -67,6 +67,101 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
     /** Ergebnis: entweder eine Ware oder warum nicht. */
     public record Parsed(ItemSpec spec, String error) {}
 
+    // ------------------------------------------------------------------ Feste Textform (Einstellungen)
+
+    /**
+     * Die Ware als Text zum Speichern: {@code minecraft:splash_potion @potion minecraft:strong_strength}
+     * oder {@code minecraft:diamond_sword @ench minecraft:sharpness 5 minecraft:unbreaking 3}.
+     */
+    public static String encode(ItemStack stack) {
+        StringBuilder sb = new StringBuilder(Registries.ITEM.getId(stack.getItem()).toString());
+        PotionContentsComponent potion = stack.get(DataComponentTypes.POTION_CONTENTS);
+        if (potion != null && potion.potion().isPresent()) {
+            sb.append(" @potion ").append(potion.potion().get().getIdAsString());
+        }
+        ItemEnchantmentsComponent enchants = stack.get(DataComponentTypes.STORED_ENCHANTMENTS);
+        if (enchants == null || enchants.isEmpty()) enchants = stack.get(DataComponentTypes.ENCHANTMENTS);
+        if (enchants != null && !enchants.isEmpty()) {
+            sb.append(" @ench");
+            for (var e : enchants.getEnchantmentEntries()) sb.append(' ').append(e.getKey().getIdAsString()).append(' ').append(e.getIntValue());
+        }
+        return sb.toString();
+    }
+
+    /** Liest die feste Textform - oder, wenn es keine ist, frei geschriebenen Text wie "splash potion staerke 2". */
+    public static Parsed decode(String text, MinecraftClient mc) {
+        String t = text.trim();
+        if (!t.contains(" @")) {
+            Identifier plain = Identifier.tryParse(t.contains(":") ? t : "minecraft:" + t);
+            if (plain != null && Registries.ITEM.containsId(plain)) return new Parsed(of(Registries.ITEM.get(plain)), null);
+            return parse(t, mc);
+        }
+
+        String[] parts = t.split("\\s+");
+        Identifier id = Identifier.tryParse(parts[0]);
+        if (id == null || !Registries.ITEM.containsId(id)) return new Parsed(null, "\"" + t + "\": Item unbekannt");
+        Item item = Registries.ITEM.get(id);
+        ItemStack stack = new ItemStack(item);
+
+        if (parts.length >= 3 && parts[1].equals("@potion")) {
+            Identifier pid = Identifier.tryParse(parts[2]);
+            var potion = pid == null ? null : Registries.POTION.getEntry(pid).orElse(null);
+            if (potion == null) return new Parsed(null, "\"" + t + "\": Trank unbekannt");
+            stack.set(DataComponentTypes.POTION_CONTENTS, new PotionContentsComponent(potion));
+        } else if (parts[1].equals("@ench")) {
+            if (mc.world == null) return new Parsed(null, "\"" + t + "\": Verzauberungen erst in einer Welt lesbar");
+            Registry<Enchantment> registry = mc.world.getRegistryManager().getOrThrow(RegistryKeys.ENCHANTMENT);
+            ItemEnchantmentsComponent.Builder builder = new ItemEnchantmentsComponent.Builder(ItemEnchantmentsComponent.DEFAULT);
+            for (int i = 2; i + 1 < parts.length; i += 2) {
+                Identifier eid = Identifier.tryParse(parts[i]);
+                var e = eid == null ? null : registry.getEntry(eid).orElse(null);
+                if (e == null) return new Parsed(null, "\"" + t + "\": Verzauberung " + parts[i] + " unbekannt");
+                builder.set(e, Integer.parseInt(parts[i + 1]));
+            }
+            stack.set(item == Items.ENCHANTED_BOOK ? DataComponentTypes.STORED_ENCHANTMENTS : DataComponentTypes.ENCHANTMENTS, builder.build());
+        }
+        return new Parsed(fromStack(t, stack), null);
+    }
+
+    /** Eine Ware aus einem fertigen Muster-Stack: Name mit allen Eigenschaften und die Suchbegriffe. */
+    public static ItemSpec fromStack(String text, ItemStack stack) {
+        Item item = stack.getItem();
+        String path = Registries.ITEM.getId(item).getPath();
+
+        PotionContentsComponent potion = stack.get(DataComponentTypes.POTION_CONTENTS);
+        if (potion != null && potion.potion().isPresent()) {
+            double factor = item == Items.LINGERING_POTION ? 0.25 : item == Items.TIPPED_ARROW ? 0.125 : 1.0;
+            List<StatusEffectInstance> effects = potion.potion().get().value().getEffects();
+            String detail = effects.isEmpty() ? "" : " (" + roman(effects.getFirst().getAmplifier() + 1)
+                + (effects.getFirst().getDuration() > 20 ? ", " + time((int) Math.round(effects.getFirst().getDuration() * factor / 20.0)) : "") + ")";
+            Set<String> q = new LinkedHashSet<>();
+            q.add(stack.getName().getString().toLowerCase(Locale.ROOT));
+            if (!effects.isEmpty()) q.add(effects.getFirst().getEffectType().value().getName().getString().toLowerCase(Locale.ROOT));
+            q.add(path.replace('_', ' '));
+            q.add(path);
+            return new ItemSpec(text, stack, ItemRecognizer.key(stack), stack.getName().getString() + detail, new ArrayList<>(q));
+        }
+
+        ItemEnchantmentsComponent enchants = stack.get(DataComponentTypes.STORED_ENCHANTMENTS);
+        if (enchants == null || enchants.isEmpty()) enchants = stack.get(DataComponentTypes.ENCHANTMENTS);
+        if (enchants != null && !enchants.isEmpty()) {
+            List<String> parts = new ArrayList<>();
+            String first = null;
+            for (var e : enchants.getEnchantmentEntries()) {
+                String n = e.getKey().value().description().getString();
+                if (first == null) first = n;
+                parts.add(n + (e.getKey().value().getMaxLevel() > 1 ? " " + roman(e.getIntValue()) : ""));
+            }
+            Set<String> q = new LinkedHashSet<>();
+            if (item == Items.ENCHANTED_BOOK && first != null) q.add(first.toLowerCase(Locale.ROOT));
+            q.add(path.replace('_', ' '));
+            q.add(path);
+            return new ItemSpec(text, stack, ItemRecognizer.key(stack), item.getName().getString() + " (" + String.join(", ", parts) + ")",
+                new ArrayList<>(q));
+        }
+        return of(item);
+    }
+
     // ------------------------------------------------------------------ Deutsche Namen
 
     private static final Map<String, String> ITEM_ALIASES = Map.ofEntries(
@@ -114,7 +209,19 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
         Map.entry("köder", "lure"), Map.entry("koeder", "lure"), Map.entry("glück_des_meeres", "luck_of_the_sea"),
         Map.entry("fluch_des_verschwindens", "vanishing_curse"), Map.entry("fluch_der_bindung", "binding_curse"));
 
-    private static final Pattern DURATION = Pattern.compile("^(\\d{1,2})[:.](\\d{2})(min)?$");
+    /** Die deutschen Namen zu einer Wirkungs- oder Verzauberungs-ID ("strength" -> "staerke staerke") - fuer Suchfelder. */
+    public static String germanNames(String id) {
+        StringBuilder sb = new StringBuilder();
+        EFFECT_ALIASES.forEach((alias, target) -> {
+            if (target.equals(id)) sb.append(alias.replace('_', ' ')).append(' ');
+        });
+        ENCHANT_ALIASES.forEach((alias, target) -> {
+            if (target.equals(id)) sb.append(alias.replace('_', ' ')).append(' ');
+        });
+        return sb.toString().trim();
+    }
+
+    private static final Pattern DURATION =Pattern.compile("^(\\d{1,2})[:.](\\d{2})(min)?$");
     private static final Pattern LEVEL = Pattern.compile("^(\\d{1,2}|i{1,3}|iv|v|vi{0,3}|ix|x)$");
 
     // ------------------------------------------------------------------ Lesen
@@ -189,18 +296,7 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
 
         ItemStack stack = new ItemStack(item);
         stack.set(DataComponentTypes.POTION_CONTENTS, new PotionContentsComponent(chosen));
-        List<StatusEffectInstance> effects = chosen.value().getEffects();
-        String detail = effects.isEmpty() ? "" : " (" + roman(effects.getFirst().getAmplifier() + 1) + ", "
-            + time((int) Math.round(effects.getFirst().getDuration() * factor / 20.0)) + ")";
-        String name = stack.getName().getString() + detail;
-
-        Set<String> q = new LinkedHashSet<>();
-        q.add(stack.getName().getString().toLowerCase(Locale.ROOT));
-        if (!effects.isEmpty()) q.add(effects.getFirst().getEffectType().value().getName().getString().toLowerCase(Locale.ROOT));
-        String path = Registries.ITEM.getId(item).getPath();
-        q.add(path.replace('_', ' '));
-        q.add(path);
-        return new Parsed(new ItemSpec(text, stack, ItemRecognizer.key(stack), name, new ArrayList<>(q)), null);
+        return new Parsed(fromStack(text, stack), null);
     }
 
     /** Alle Namen, unter denen ein Trank gefunden wird: ID ohne long_/strong_, Effekt-ID, Effekt-Name. */
@@ -254,18 +350,7 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
         ItemStack stack = new ItemStack(item);
         stack.set(item == Items.ENCHANTED_BOOK ? DataComponentTypes.STORED_ENCHANTMENTS : DataComponentTypes.ENCHANTMENTS, builder.build());
 
-        List<String> parts = new ArrayList<>();
-        chosen.forEach((e, l) -> parts.add(e.value().description().getString() + (e.value().getMaxLevel() > 1 ? " " + roman(l) : "")));
-        String name = item.getName().getString() + " (" + String.join(", ", parts) + ")";
-
-        Set<String> q = new LinkedHashSet<>();
-        String path = Registries.ITEM.getId(item).getPath();
-        if (item == Items.ENCHANTED_BOOK && !chosen.isEmpty()) {
-            q.add(chosen.keySet().iterator().next().value().description().getString().toLowerCase(Locale.ROOT));
-        }
-        q.add(path.replace('_', ' '));
-        q.add(path);
-        return new Parsed(new ItemSpec(text, stack, ItemRecognizer.key(stack), name, new ArrayList<>(q)), null);
+        return new Parsed(fromStack(text, stack), null);
     }
 
     // ------------------------------------------------------------------ Kleinkram

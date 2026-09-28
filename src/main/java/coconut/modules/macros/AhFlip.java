@@ -15,7 +15,7 @@ import coconut.module.Module;
 import coconut.module.Modules;
 import coconut.setting.BoolSetting;
 import coconut.setting.IntSetting;
-import coconut.setting.ItemListSetting;
+import coconut.setting.WareListSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.setting.StringSetting;
@@ -32,7 +32,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import net.minecraft.item.Item;
 import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
 
 /**
@@ -69,16 +68,9 @@ public class AhFlip extends Module {
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
-    private final Setting<List<Item>> items = sgGeneral.add(new ItemListSetting.Builder()
+    private final Setting<List<String>> items = sgGeneral.add(new WareListSetting.Builder()
         .name("items")
-        .description("Welche Items gehandelt werden. Jedes wird per /ah <name> und /order <name> gesucht.")
-        .defaultValue(new ArrayList<>(0))
-        .build());
-
-    private final Setting<String> extra = sgGeneral.add(new StringSetting.Builder()
-        .name("extra")
-        .description("Waren mit Eigenschaften, mit ; getrennt. Z. B.: splash potion staerke 2; splash potion strength 1:30; enchanted book schaerfe 5; diamond sword sharpness 5 unbreaking 3 mending")
-        .defaultValue("")
+        .description("Welche Waren gehandelt werden. Bei Traenken und Verzaubertem waehlst du die Eigenschaften gleich mit.")
         .build());
 
     private final Setting<Boolean> live = sgGeneral.add(new BoolSetting.Builder()
@@ -147,7 +139,7 @@ public class AhFlip extends Module {
     private double expectedProfit;
     private long nextRun;
 
-    /** Zuletzt gelesener Text von "extra" - nur bei Aenderung wird neu gemeldet, was erkannt wurde. */
+    /** Zuletzt gelesene Warenliste - nur bei Aenderung wird neu gemeldet, was erkannt wurde. */
     private String lastExtra;
     private long lastInput;
     private long lastHurt;
@@ -177,7 +169,7 @@ public class AhFlip extends Module {
         lastHurt = 0;
 
         lastExtra = null;
-        if (items.get().isEmpty() && extra.get().isBlank()) info("Noch keine Ware gewaehlt - unter \"items\" oder \"extra\".");
+        if (items.get().isEmpty()) info("Noch keine Ware gewaehlt - unter \"items\".");
         else wares(true);
         info("%s - Mindestgewinn %d %%, hoechstens %s pro Kauf/Order, Budget %s.", live.get() ? "LIVE" : "Probelauf",
             minProfit.get(), Money.format(price(maxPrice.get(), 0)), Money.format(price(budget.get(), 0)));
@@ -272,7 +264,7 @@ public class AhFlip extends Module {
             return;
         }
 
-        if (now < nextRun || (items.get().isEmpty() && extra.get().isBlank()) || !ready(now)) return;
+        if (now < nextRun || items.get().isEmpty() || !ready(now)) return;
         List<ItemSpec> wares = wares(false);
         if (wares.isEmpty()) {
             nextRun = now + pause.get() * 1000L;
@@ -304,19 +296,14 @@ public class AhFlip extends Module {
         }
     }
 
-    /**
-     * Alle Waren: die Items aus der Liste und die Eintraege aus "extra". Was aus einem Eintrag
-     * gelesen wurde (oder warum nicht), wird gemeldet, sobald sich der Text aendert.
-     */
+    /** Alle Waren aus der Liste. Was nicht lesbar ist, wird gemeldet, sobald sich die Liste aendert. */
     private List<ItemSpec> wares(boolean announce) {
         List<ItemSpec> out = new ArrayList<>();
-        for (Item item : items.get()) out.add(ItemSpec.of(item));
-
-        boolean changed = !extra.get().equals(lastExtra);
-        lastExtra = extra.get();
-        for (String part : extra.get().split(";")) {
-            if (part.isBlank()) continue;
-            ItemSpec.Parsed parsed = ItemSpec.parse(part, mc);
+        String now = String.join(";", items.get());
+        boolean changed = !now.equals(lastExtra);
+        lastExtra = now;
+        for (String raw : items.get()) {
+            ItemSpec.Parsed parsed = ItemSpec.decode(raw, mc);
             if (parsed.spec() != null) {
                 out.add(parsed.spec());
                 if (announce || changed) info("Ware: %s", parsed.spec().name());
