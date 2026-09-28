@@ -174,6 +174,10 @@ public final class FlipRun {
     /** So lange wurde schon auf den Text eines leeren Schilds gewartet (Ticks). */
     private int signWaited;
 
+    /** Ein Befehl, der rausgeht, sobald das Menue ein paar Ticks zu ist. */
+    private String pendingCommand;
+    private int pendingDelay;
+
     private int previousSlot = -1;
 
     public FlipRun(Consumer<String> say, Path guiFolder, Memory memory) {
@@ -248,6 +252,8 @@ public final class FlipRun {
             abort(mc, "anderes Fenster offen");
             return;
         }
+
+        if (sendPending(mc)) return;
 
         switch (phase) {
             case BUY_CONFIRMED -> {
@@ -977,6 +983,7 @@ public final class FlipRun {
     private void finish(MinecraftClient mc, Outcome result) {
         if (previousSlot >= 0 && mc.player != null) mc.player.getInventory().setSelectedSlot(previousSlot);
         previousSlot = -1;
+        pendingCommand = null;
         phase = Phase.IDLE;
         outcome = result;
         screen = null;
@@ -993,12 +1000,34 @@ public final class FlipRun {
         else if (mc.currentScreen instanceof AbstractSignEditScreen sign) sign.close();
     }
 
+    /**
+     * Einen Befehl schicken - nie bei offenem Menue: HugoSMP fuehrt Befehle dann nicht aus (Log
+     * vom 2026-09-28: jede Suche nach dem Abholen blieb ohne Antwort, solange das Order-Menue
+     * offen war). Also erst schliessen, ein paar Ticks warten, dann schicken - Schliessen und
+     * Befehl im selben Tick arbeitet der Server sonst womoeglich verkehrt herum ab.
+     */
     private void command(MinecraftClient mc, String command, Phase next) {
         phase = next;
-        expectScreen(mc.currentScreen);
+        expectScreen(null);
+        pendingCommand = command;
+        pendingDelay = 0;
+        if (mc.currentScreen instanceof HandledScreen<?>) {
+            mc.player.closeHandledScreen();
+            pendingDelay = AFTER_CLOSE;
+        }
+    }
+
+    /** @return ob noch auf das Absenden gewartet wird */
+    private boolean sendPending(MinecraftClient mc) {
+        if (pendingCommand == null) return false;
+        if (pendingDelay-- > 0) return true;
+
+        mc.getNetworkHandler().sendChatCommand(pendingCommand);
+        pendingCommand = null;
+        expectScreen(null);
         // Eine Suche ohne Treffer oeffnet gar nichts - darauf nicht lange warten
-        if (next == Phase.AH_SEARCH || next == Phase.ORDER_SEARCH) timeout = SEARCH_TIMEOUT;
-        mc.getNetworkHandler().sendChatCommand(command);
+        if (phase == Phase.AH_SEARCH || phase == Phase.ORDER_SEARCH) timeout = SEARCH_TIMEOUT;
+        return true;
     }
 
     /** Ab jetzt zaehlt erst ein Bildschirm, der {@code old} ersetzt. */
