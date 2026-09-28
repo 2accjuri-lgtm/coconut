@@ -17,31 +17,33 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
 
 | Name | Standard | Bedeutung |
 |---|---|---|
-| `items` | – | welche Items gehandelt werden (ohne Eigenschaften) |
-| `extra` | – | Waren mit Eigenschaften, mit `;` getrennt – siehe unten |
+| `items` | – | welche Waren gehandelt werden – mit Eigenschaften, siehe unten |
 | `live` | aus | aus = nur im Chat sagen, was er täte |
 | `min-profit` | 15 % | Mindestgewinn nach Order-Gebühr, Einstellgebühr und Steuer |
 | `max-price` | 1m | höchstens so viel Geld pro Kauf bzw. pro Order |
 | `budget` | 5m | höchstens so viel insgesamt, solange das Modul an ist (Orders mit Einzahlung) |
 | `pause` | 60 s | Abstand zwischen zwei Durchgängen |
 
-## Waren mit Eigenschaften (`extra`)
+## Waren mit Eigenschaften
 
-Beispiele: `splash potion stärke 2; splash potion strength 1:30; wurftrank feuerresistenz lang;
-enchanted book schärfe 5; enchanted book reparatur; diamond sword sharpness 5 unbreaking 3 mending`
+`items` öffnet einen eigenen Editor: Item suchen wie gewohnt. Bei **Tränken** (Trank, Wurf-, Verweiltrank,
+getränkter Pfeil) steht „Eigenschaften ›“ – ein Klick zeigt alle Varianten mit Stufe und Dauer
+(„Splash Potion of Strength (II, 1:30)“), ein Klick auf eine Variante fügt sie hinzu. Bei **verzauberten
+Büchern und allem Verzauberbaren** erscheinen alle passenden Verzauberungen mit Stufen-Knöpfen (I–V);
+auswählen, dann „Hinzufügen“ (bei Ausrüstung auch „Ohne Verzauberung“). Das Suchfeld filtert auch
+deutsch („stärke“, „schärfe“).
 
-- Zuerst das Item als englische ID mit Leerzeichen (`splash potion`, `enchanted book`, `diamond sword`),
-  ein paar deutsche Wörter gehen auch (`trank`, `wurftrank`, `verweiltrank`, `buch`, `pfeil`).
-- **Tränke:** Wirkung englisch oder deutsch (`strength`/`stärke`, `speed`/`schnelligkeit` …), dazu
-  Stufe (`2`, `II`), Dauer (`1:30`, `8:00`) oder `lang`. Die Variante wird mit den Spielwerten
-  bestimmt – `strength 1:30` ist Stärke II. Passt keine, nennt er die möglichen.
-- **Verzauberungen** (Bücher und Ausrüstung): Name englisch oder deutsch, Stufe als Zahl oder römisch;
-  ohne Stufe die höchste. Mehrere hintereinander.
-- Beim Einschalten und bei jeder Änderung meldet er im Chat, was er verstanden hat.
+Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strength` oder
+`minecraft:diamond_sword @ench minecraft:sharpness 5 minecraft:unbreaking 3`; frei geschriebener Text
+(„splash potion stärke 2“) wird ebenfalls verstanden. Alte Item-Listen laden unverändert.
+
 - Verglichen wird **exakt**: Stärke I zählt nicht als Stärke II, ein Schwert mit Schärfe V + Haltbarkeit III
-  nicht als eins mit nur Schärfe V. Verzauberte, unbeschädigte Items gelten jetzt als handelbar – die
+  nicht als eins mit nur Schärfe V. Verzauberte, unbeschädigte Items gelten als handelbar – die
   Verzauberungen stehen im Item-Schlüssel.
-- Findet eine genaue Suche nichts, sucht er breiter (`splash potion`) und blättert bis zu 3 Seiten.
+- Gesucht wird zuerst mit **einem Wort ohne Leerzeichen** (`minecart`, `crystal`, bei Tränken die
+  Wirkung `strength`) – „minecart with tnt“ findet der Server nicht. Aus den Treffern nimmt er genau
+  die richtige Ware; im Auktionshaus und in der Item-Auswahl beim Order-Erstellen blättert er dafür
+  bis zu 3 Seiten. Erst danach längere Suchbegriffe.
 
 ## Ein Durchgang
 

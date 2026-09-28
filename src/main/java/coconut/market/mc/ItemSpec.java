@@ -55,12 +55,12 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
         ItemStack stack = item.getDefaultStack();
         String path = Registries.ITEM.getId(item).getPath();
         Set<String> q = new LinkedHashSet<>();
+        // Zuerst ein einzelnes Wort: "minecart with tnt" findet der Server nicht, "minecart" schon -
+        // aus den Treffern wird dann genau das richtige Item genommen
+        q.add(word(path));
         q.add(path.replace('_', ' '));
         q.add(path);
         q.add(item.getName().getString().toLowerCase(Locale.ROOT));
-        String longest = "";
-        for (String word : path.split("_")) if (word.length() > longest.length()) longest = word;
-        if (longest.length() >= 4) q.add(longest);
         return new ItemSpec(path, stack, ItemRecognizer.key(stack), item.getName().getString(), new ArrayList<>(q));
     }
 
@@ -135,6 +135,8 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
             String detail = effects.isEmpty() ? "" : " (" + roman(effects.getFirst().getAmplifier() + 1)
                 + (effects.getFirst().getDuration() > 20 ? ", " + time((int) Math.round(effects.getFirst().getDuration() * factor / 20.0)) : "") + ")";
             Set<String> q = new LinkedHashSet<>();
+            if (!effects.isEmpty()) q.add(word(effects.getFirst().getEffectType().value().getName().getString()));
+            q.add(word(path));
             q.add(stack.getName().getString().toLowerCase(Locale.ROOT));
             if (!effects.isEmpty()) q.add(effects.getFirst().getEffectType().value().getName().getString().toLowerCase(Locale.ROOT));
             q.add(path.replace('_', ' '));
@@ -153,6 +155,8 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
                 parts.add(n + (e.getKey().value().getMaxLevel() > 1 ? " " + roman(e.getIntValue()) : ""));
             }
             Set<String> q = new LinkedHashSet<>();
+            if (item == Items.ENCHANTED_BOOK && first != null) q.add(word(first));
+            q.add(word(path));
             if (item == Items.ENCHANTED_BOOK && first != null) q.add(first.toLowerCase(Locale.ROOT));
             q.add(path.replace('_', ' '));
             q.add(path);
@@ -354,6 +358,16 @@ public record ItemSpec(String text, ItemStack stack, String key, String name, Li
     }
 
     // ------------------------------------------------------------------ Kleinkram
+
+    /**
+     * Das laengste Wort, klein, ohne Leerzeichen: "tnt_minecart" -> "minecart", "Fire Resistance" ->
+     * "resistance". Bei Gleichstand das hintere - das ist meist das Hauptwort ("splash_potion" -> "potion").
+     */
+    static String word(String text) {
+        String best = "";
+        for (String w : text.toLowerCase(Locale.ROOT).split("[_\\s]+")) if (w.length() >= best.length()) best = w;
+        return best;
+    }
 
     private static int level(String t) {
         if (Character.isDigit(t.charAt(0))) return Integer.parseInt(t);

@@ -179,6 +179,11 @@ public final class FlipRun {
     // Order
     private OrderPlanner.Plan ordering;
     private boolean pickSearched;
+    private int pickPages;
+    private String lastPickPage;
+
+    /** So viele Seiten Suchtreffer in der Item-Auswahl hoechstens. */
+    private static final int MAX_PICK_PAGES = 3;
     private int signIndex;
     private boolean chatOrderCreated;
 
@@ -960,22 +965,44 @@ public final class FlipRun {
             return;
         }
 
+        // In den Suchtreffern weiterblaettern: das eine Suchwort ("minecart") findet mehrere Items
+        if (pickSearched && pickPages < MAX_PICK_PAGES) {
+            String signature = ItemRecognizer.menu(handled).toString();
+            Slot next = findButton(handled, "nächste seite");
+            if (next == null) next = findButton(handled, "naechste seite");
+            if (next != null && !signature.equals(lastPickPage)) {
+                lastPickPage = signature;
+                pickPages++;
+                click(mc, handled, next, 0);
+                return;
+            }
+        }
+
         Slot search = findButton(handled, "suche");
         if (pickSearched || search == null) {
             record(handled);
-            say.accept(name() + ": in der Item-Auswahl nicht gefunden - keine Order.");
+            say.accept(name() + ": in der Item-Auswahl nicht gefunden (Suche \"" + pickWord() + "\") - keine Order.");
             closeAny(mc);
             nextItem(mc);
             return;
         }
         pickSearched = true;
+        pickPages = 0;
+        lastPickPage = null;
         phase = Phase.CREATE_SEARCH_SIGN;
         expectScreen(handled);
         clickRaw(mc, handled, search, 0);
     }
 
+    /** Das Suchwort fuers Schild: ein Wort ohne Leerzeichen - "minecart with tnt" findet der Server nicht. */
+    private String pickWord() {
+        for (String q : queries) if (!q.contains(" ") && !q.contains("_")) return q;
+        return queries.getFirst().split("[ _]")[0];
+    }
+
     private void searchSign(MinecraftClient mc, AbstractSignEditScreen sign) {
-        write(sign, queries.getFirst());
+        note.accept("Such-Schild: " + pickWord());
+        write(sign, pickWord());
         phase = Phase.CREATE_PICK;
         expectScreen(sign);
         sign.close();
