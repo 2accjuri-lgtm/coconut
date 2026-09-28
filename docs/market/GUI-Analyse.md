@@ -73,6 +73,13 @@ Enderkristall / Lieferwert / Steuern / Du erhältst“ → 8 → „[HugoSMP] Ge
 
 **Order-Schilder (bestätigt 2026-09-28 22:14, echte Order):** Schild 1 = Zeile 2 `^^^^^^^^^^^^^^^`, Zeile 3 „Anzahl eingeben“; Schild 2 = „Preis pro Stück“; Eingabe in Zeile 1. Bestätigung 9x1 `U+A436`: 4 = Item mit „Anzahl: 1 / Preis pro Stück: $707,386 / Einzahlung / Erstellgebühr / Gesamtzahlung“, 6 „Order aufgeben“ → „[HugoSMP] Order erstellt.“ **Befehle bei offenem Menü führt HugoSMP nicht aus** – vorher schließen.
 
+**Order bearbeiten (bestätigt 2026-09-28 23:12):** Klick auf „Deine Order“ (in der Liste oder unter
+„Offene Orders“) öffnet 9x1 `U+F80E U+A43A`: 0 „Zurück“, 3 die Order („Items abholen: n“, „Nächster Verfall“,
+„Noch zu liefern“), 5 „Items abholen“, 6 „Abholseiten“ (seitenweise abholen/droppen/verkaufen),
+8 „Order abbrechen“ („Die Erstellgebühr wird beim Abbrechen nicht erstattet.“). Was nach „Order abbrechen“
+kommt (Bestätigung?), ist noch nicht aufgenommen – der Handel bestätigt einen Knopf „Bestätigen“/„Ja“,
+falls einer kommt, und prüft danach unter „Offene Orders“, ob die Order weg ist.
+
 **Noch offen:** Text auf dem Such-Schild;
 **wie ein Kauf im Auktionshaus abläuft** (Bestätigungs-Menü?); gekaufte und abgelaufene Auktionen abholen;
 eigene Order abbrechen.

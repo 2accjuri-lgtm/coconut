@@ -89,11 +89,11 @@ public final class FlipRun {
 
     private enum Phase {
         IDLE,
-        COLLECT_OPEN, COLLECT_VIEW, COLLECT_WAIT,
+        COLLECT_OPEN, COLLECT_VIEW, COLLECT_EDIT, COLLECT_WAIT,
         AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
         SELL_CLOSE, SELL_HOLD, SELL_SENT,
         ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED,
-        CANCEL_OPEN, CANCEL_VIEW, CANCEL_WAIT
+        CANCEL_OPEN, CANCEL_VIEW, CANCEL_EDIT, CANCEL_WAIT
     }
 
     /** So lange (ms) nach einem Storno fuer dasselbe Item nicht noch einmal - sonst Wettbieten mit Gebuehren. */
@@ -199,6 +199,9 @@ public final class FlipRun {
 
     /** Versuche fuer die Order-Suche des aktuellen Items. */
     private int orderTry;
+
+    /** Klicks, um eine umgestellte Ansicht ("Deine Auktionen/Orders") zurueckzuschalten. */
+    private int viewClicks;
 
     /** Eigene offene Orders aus "Offene Orders" (Item-Schluessel -> Order). */
     private final Map<String, GuiParser.OwnOrder> ownOpen = new java.util.HashMap<>();
@@ -383,6 +386,8 @@ public final class FlipRun {
             case CREATE_CONFIRM -> orderConfirm(mc, handled);
             case CANCEL_OPEN, CANCEL_VIEW -> cancelView(mc, handled);
             case CANCEL_WAIT -> cancelAfterClick(mc, handled);
+            case COLLECT_EDIT -> collectEdit(mc, handled);
+            case CANCEL_EDIT -> cancelEdit(mc, handled);
             default -> {
             }
         }
@@ -394,6 +399,15 @@ public final class FlipRun {
             case COLLECT_OPEN, COLLECT_VIEW -> {
                 say.accept("Abholen uebersprungen: kein Order-Menue.");
                 startItems(mc);
+            }
+            case COLLECT_EDIT -> {
+                // Kein "Order bearbeiten" - vielleicht kam die Ware direkt
+                if (count(mc, collectKey) > collectBefore) {
+                    collected(mc);
+                } else {
+                    say.accept("Abholen: nach dem Klick auf \"Deine Order\" kam nichts - uebersprungen.");
+                    startItems(mc);
+                }
             }
             case AH_SEARCH -> {
                 // Suche ohne Treffer: der Server oeffnet dann kein Menue
@@ -424,7 +438,7 @@ public final class FlipRun {
                 say.accept(name() + ": keine Order-Liste zu sehen - ohne Vergleich keine Order.");
                 nextItem(mc);
             }
-            case CANCEL_OPEN, CANCEL_VIEW, CANCEL_WAIT -> {
+            case CANCEL_OPEN, CANCEL_VIEW, CANCEL_EDIT, CANCEL_WAIT -> {
                 say.accept(name() + ": Stornieren kam nicht weiter (" + phase + ") - Order bleibt.");
                 endCancel(mc);
             }
@@ -497,15 +511,13 @@ public final class FlipRun {
                 say.accept("Inventar voll - Abholen spaeter.");
                 break;
             }
-            if (collectClicks == 0) record(handled);
             collectClicks++;
             collectKey = o.itemKey();
             collectBefore = count(mc, collectKey);
             collectScreen = handled;
-            phase = Phase.COLLECT_WAIT;
-            timeout = COLLECT_TIMEOUT;
-            wait = 0;
-            clickRaw(mc, handled, handled.getScreenHandler().getSlot(o.slot()), 0);
+            // Belegt 2026-09-28: der Klick oeffnet "Order bearbeiten" (Items abholen, Order abbrechen)
+            phase = Phase.COLLECT_EDIT;
+            click(mc, handled, handled.getScreenHandler().getSlot(o.slot()), 0);
             return;
         }
 
@@ -515,29 +527,44 @@ public final class FlipRun {
         collectView(mc, handled);
     }
 
-    private void waitForCollect(MinecraftClient mc) {
-        int now = count(mc, collectKey);
-        if (now > collectBefore) {
-            int got = now - collectBefore;
-            memory.stock().merge(collectKey, got, Integer::sum);
-            memory.save();
-            say.accept(String.format(Locale.ROOT, "Abgeholt: %dx %s.", got, collectKey));
-            reread(Phase.COLLECT_VIEW);
+    /** "Order bearbeiten": 0 Zurueck, 3 die Order, 5 "Items abholen", 6 "Abholseiten", 8 "Order abbrechen". */
+    private void collectEdit(MinecraftClient mc, HandledScreen<?> handled) {
+        if (count(mc, collectKey) > collectBefore) {
+            collected(mc);
             return;
         }
-
-        // Ein anderes Menue kam statt der Ware - unbekannt: aufnehmen, Abholen fuer jetzt lassen
-        if (mc.currentScreen instanceof HandledScreen<?> other && other != collectScreen && ++wait > 30) {
-            record(other);
-            say.accept("Abholen: unbekanntes Menue nach dem Klick - aufgenommen in coconut/market/gui, uebersprungen.");
+        Slot take = findButton(handled, "items abholen");
+        if (take == null) {
+            record(handled);
+            say.accept("Abholen: kein Knopf \"Items abholen\" - aufgenommen in coconut/market/gui, uebersprungen.");
             startItems(mc);
+            return;
+        }
+        phase = Phase.COLLECT_WAIT;
+        timeout = COLLECT_TIMEOUT;
+        clickRaw(mc, handled, take, 0);
+    }
+
+    private void waitForCollect(MinecraftClient mc) {
+        if (count(mc, collectKey) > collectBefore) {
+            collected(mc);
             return;
         }
         if (--timeout > 0) return;
 
         if (mc.currentScreen instanceof HandledScreen<?> h) record(h);
-        say.accept("Abholen: Klick auf \"Deine Order\" hat nichts gebracht - uebersprungen.");
+        say.accept("Abholen: \"Items abholen\" hat nichts ins Inventar gebracht (voll?) - uebersprungen.");
         startItems(mc);
+    }
+
+    /** Ware ist da: als Bestand merken, dann zurueck in die Liste - dort kann noch mehr abzuholen sein. */
+    private void collected(MinecraftClient mc) {
+        int got = count(mc, collectKey) - collectBefore;
+        memory.stock().merge(collectKey, got, Integer::sum);
+        memory.save();
+        say.accept(String.format(Locale.ROOT, "Abgeholt: %dx %s.", got, collectKey));
+        clicks = 0;
+        command(mc, "order", Phase.COLLECT_VIEW);
     }
 
     // ------------------------------------------------------------------ 2. Auktionshaus
@@ -560,6 +587,7 @@ public final class FlipRun {
         item = plan.items().get(itemIndex);
         key = item.key();
         queries = item.queries();
+        viewClicks = 0;
         resetAuctionPages();
         queryIndex = 0;
         auctions = List.of();
@@ -580,7 +608,13 @@ public final class FlipRun {
         List<SlotSnapshot> slots = ItemRecognizer.menu(handled);
         long now = System.currentTimeMillis();
         if (GuiParser.parse(slots, now).kind() == ParsedPage.Kind.OWN) {
-            stop(mc, "das Auktionshaus zeigt deine eigenen Auktionen statt des Markts (Knopf \"Deine Auktionen\").");
+            // Ansicht steht auf "Deine Auktionen" (auch von Hand umgestellt) - zurueck auf den Markt
+            Slot view = findButton(handled, "deine auktionen");
+            if (view != null && ++viewClicks <= MAX_VIEW_CLICKS) {
+                click(mc, handled, view, 0);
+                return;
+            }
+            stop(mc, "das Auktionshaus zeigt deine eigenen Auktionen und laesst sich nicht zurueckschalten.");
             return;
         }
 
@@ -885,6 +919,13 @@ public final class FlipRun {
     }
 
     private void orderMenu(MinecraftClient mc, HandledScreen<?> handled) {
+        // Die Ansicht bleibt beim Server stehen (auch von Hand oder nach einem Abbruch) - erst zurueck auf "Alle Orders"
+        Slot view = findButton(handled, "deine orders");
+        if (view != null && !GuiParser.marked(snapshot(view).lore()).toLowerCase(Locale.ROOT).equals(VIEW_ALL)
+            && ++viewClicks <= MAX_VIEW_CLICKS) {
+            click(mc, handled, view, 0);
+            return;
+        }
         Slot filter = findButton(handled, "filter");
         String sort = filter == null ? "" : GuiParser.marked(snapshot(filter).lore()).toLowerCase(Locale.ROOT);
         if (filter != null && !sort.isEmpty() && !sort.contains("geld pro item") && clicks < MAX_FILTER_CLICKS) {
@@ -1199,35 +1240,25 @@ public final class FlipRun {
             return;
         }
 
+        // Belegt 2026-09-28: Klick auf die eigene Order oeffnet "Order bearbeiten" mit "Order abbrechen"
+        phase = Phase.CANCEL_EDIT;
+        click(mc, handled, handled.getScreenHandler().getSlot(entry.slot()), 0);
+    }
+
+    /** "Order bearbeiten": auf "Order abbrechen" (Platz 8) klicken. */
+    private void cancelEdit(MinecraftClient mc, HandledScreen<?> handled) {
         record(handled);
-        String hint = null;
-        for (String line : entry.lore()) {
-            String lower = line.toLowerCase(Locale.ROOT);
-            if (lower.contains("storn") || lower.contains("abbrech")) {
-                hint = lower;
-                break;
-            }
-        }
-        if (hint == null) {
-            say.accept(name() + ": der Order-Eintrag nennt keinen Weg zum Stornieren - bitte einmal von Hand stornieren "
-                + "(die Ansicht liegt in coconut/market/gui).");
-            restoreView(mc, handled);
+        Slot abort = findButton(handled, "order abbrechen");
+        if (abort == null) {
+            say.accept(name() + ": kein Knopf \"Order abbrechen\" - aufgenommen in coconut/market/gui, Order bleibt.");
+            cancelRestore = true;
+            clicks = 0;
+            command(mc, "order", Phase.CANCEL_OPEN);
             return;
         }
-
-        int buttonNo = 0;
-        SlotActionType action = SlotActionType.PICKUP;
-        if (hint.contains("rechts")) buttonNo = 1;
-        else if (hint.contains("shift")) action = SlotActionType.QUICK_MOVE;
-        else if (hint.contains("mittel") || hint.contains("mausrad")) {
-            buttonNo = 2;
-            action = SlotActionType.CLONE;
-        }
-
-        say.accept(String.format(Locale.ROOT, "Stornieren per \"%s\".", hint.trim()));
         cancelClicked = true;
         reread(Phase.CANCEL_WAIT);
-        mc.interactionManager.clickSlot(handled.getScreenHandler().syncId, entry.slot(), buttonNo, action, mc.player);
+        clickRaw(mc, handled, abort, 0);
     }
 
     /** Nach dem Storno-Klick: Bestaetigung klicken, oder zurueck in die Ansicht zum Nachsehen. */
@@ -1249,8 +1280,7 @@ public final class FlipRun {
             }
         }
 
-        say.accept(name() + ": unbekanntes Menue beim Stornieren - aufgenommen in coconut/market/gui.");
-        cancelRestore = true;
+        // Keine Bestaetigung zu sehen (z. B. wieder "Order bearbeiten"): in "Offene Orders" nachsehen
         clicks = 0;
         command(mc, "order", Phase.CANCEL_OPEN);
     }

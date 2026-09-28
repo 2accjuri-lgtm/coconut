@@ -65,10 +65,10 @@ Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strengt
 4. **Stornieren:** Läuft schon eine eigene Order, wird trotzdem `/order <name>` gelesen. Ist sie
    **überboten** (eine fremde zahlt mehr – dann wird sie nicht beliefert) oder macht sie beim heutigen
    AH-Preis **Verlust**, wird sie storniert: `/order` → „Offene Orders“ → der Klick, den der Eintrag
-   selbst nennt („Rechtsklick, um zu stornieren“ o. ä.) → Bestätigung → prüfen, ob sie weg ist →
+   anklicken → „Order bearbeiten“ → „Order abbrechen“ → ggf. Bestätigung → prüfen, ob sie weg ist →
    Ansicht zurück auf „Alle Orders“. Im nächsten Durchgang kommt dann eine neue Order über der besten,
    wenn es sich lohnt. Pro Item höchstens ein Storno in 10 Minuten (jeder kostet 1 % Gebühr).
-   **ANNAHME:** der Eintrag nennt den Storno-Klick – sonst storniert er nicht und sagt Bescheid.
+   Abholen läuft genauso über „Order bearbeiten“ → „Items abholen“ (belegt 2026-09-28).
 
 Verschluckt der Server eine Order-Suche (kommt vor), wird sie nach einer Pause wiederholt, dann mit
 den anderen Suchbegriffen – bis zu 4 Versuche. Kurz nach jedem Befehl kommt jede Server-Meldung
@@ -94,14 +94,15 @@ aufgegeben) und schreibt beim nächsten Mal andersherum (gemerkt in `flip-memory
   Menü, Ware kommt nicht an, falscher Preis in der Bestätigung, keine Meldung „Order erstellt“).
 - Beim Abholen und Einstellen wird nur übersprungen – dort geht kein Geld weg.
 - Suche ohne Treffer (Server öffnet kein Menü) → nur dieses Item wird übersprungen.
+- Steht das Auktionshaus auf „Deine Auktionen“ oder die Orders auf einer eigenen Ansicht (von Hand oder
+  nach einem Abbruch), schaltet er selbst auf „Alle Auktionen“ bzw. „Alle Orders“ zurück.
 - Alles steht in `coconut/market/flip.log`; Menüs an den noch unbelegten Stellen (Kauf-Bestätigung,
   Abholen, Order-Bestätigung, Schilder) und bei jedem Abbruch liegen in `coconut/market/gui/`.
 
 ## Noch nicht belegt (ANNAHMEN)
 
 - Kauf im Auktionshaus: Bestätigungs-Menü mit „Kauf…“/„Bestätig…“-Knopf.
-- Klick auf „Deine Order“ gibt die gelieferten Items direkt ins Inventar.
-- Eigene Orders stehen in den Ansichten *Offene*/*Abgeschlossene* ebenfalls als „Deine Order“.
+- Was nach „Order abbrechen“ kommt (Bestätigung?).
 - `/ah sell <preis> <menge>`: der Preis gilt für das ganze Angebot.
 
 Alle vier sind so abgesichert, dass ein Irrtum nichts kostet: Er stoppt, überspringt oder stellt
