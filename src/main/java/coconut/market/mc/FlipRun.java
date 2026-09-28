@@ -72,7 +72,7 @@ import net.minecraft.screen.slot.SlotActionType;
 public final class FlipRun {
     private static final int STABLE_TICKS = 6;
     private static final int MENU_TIMEOUT = 100;
-    private static final int SEARCH_TIMEOUT = 40;
+    private static final int SEARCH_TIMEOUT = 100;
     private static final int ARRIVAL_TIMEOUT = 100;
     private static final int SELL_TIMEOUT = 80;
     private static final int COLLECT_TIMEOUT = 60;
@@ -167,9 +167,6 @@ public final class FlipRun {
     private boolean pickSearched;
     private int signIndex;
     private boolean chatOrderCreated;
-
-    /** Die Order-Suche fand nichts - es gibt keine fremden Orders auf das Item. */
-    private boolean noOrders;
 
     /** So lange wurde schon auf den Text eines leeren Schilds gewartet (Ticks). */
     private int signWaited;
@@ -361,16 +358,11 @@ public final class FlipRun {
                 }
             }
             case ORDER_SEARCH -> {
-                if (!noOrders) {
-                    // Suche ohne Treffer: niemand hat eine Order auf das Item - keine Konkurrenz.
-                    // Die Order wird dann aus dem normalen /order-Menue heraus erstellt.
-                    noOrders = true;
-                    clicks = 0;
-                    command(mc, "order", Phase.ORDER_SEARCH);
-                } else {
-                    say.accept(name() + ": auch /order oeffnet kein Menue - uebersprungen.");
-                    nextItem(mc);
-                }
+                // Ohne sichtbare Order-Liste wissen wir nicht, was die anderen zahlen. Frueher galt
+                // "kein Menue = keine Konkurrenz" - am 2026-09-28 kam das Menue nur zu spaet, und die
+                // Order landete bei $707k statt ueber der besten ($850k): sie wird nie beliefert.
+                say.accept(name() + ": keine Order-Liste zu sehen - ohne Vergleich keine Order.");
+                nextItem(mc);
             }
             case BUY_CLICKED -> stop(mc, "nach dem Klick aufs Angebot kam kein Menue und keine Ware - nichts gekauft.");
             case CREATE_PICK, CREATE_SIGN, CREATE_SEARCH_SIGN -> {
@@ -789,14 +781,13 @@ public final class FlipRun {
             return;
         }
         clicks = 0;
-        noOrders = false;
         command(mc, "order " + queries.get(Math.min(queryIndex, queries.size() - 1)), Phase.ORDER_SEARCH);
     }
 
     private void orderMenu(MinecraftClient mc, HandledScreen<?> handled) {
         Slot filter = findButton(handled, "filter");
         String sort = filter == null ? "" : GuiParser.marked(snapshot(filter).lore()).toLowerCase(Locale.ROOT);
-        if (!noOrders && filter != null && !sort.isEmpty() && !sort.contains("geld pro item") && clicks < MAX_FILTER_CLICKS) {
+        if (filter != null && !sort.isEmpty() && !sort.contains("geld pro item") && clicks < MAX_FILTER_CLICKS) {
             clicks++;
             click(mc, handled, filter, 0);
             return;
@@ -804,8 +795,7 @@ public final class FlipRun {
 
         long now = System.currentTimeMillis();
         List<BuyOrder> orders = new ArrayList<>();
-        // Ohne Suchtreffer ist das hier die ungefilterte Liste: fremde Orders anderer Items zaehlen nicht
-        for (SlotSnapshot s : noOrders ? List.<SlotSnapshot>of() : ItemRecognizer.menu(handled)) {
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
             BuyOrder o = GuiParser.parseOrder(s, now);
             if (o != null) orders.add(o);
             GuiParser.OwnOrder own = GuiParser.parseOwnOrder(s);
@@ -813,6 +803,17 @@ public final class FlipRun {
         }
         if (openOrders.contains(key)) {
             say.accept(name() + ": eigene Order laeuft noch.");
+            nextItem(mc);
+            return;
+        }
+
+        // Nur mit sichtbarer Konkurrenz: sonst koennte das hier die ungefilterte Liste sein (Suche
+        // ignoriert, Menue von vorher), und der Preis laege irgendwo mitten im Feld
+        String self = plan.limits().self();
+        boolean competitor = orders.stream().anyMatch(o -> o.itemKey().equals(key) && o.remaining() > 0
+            && (self == null || !o.owner().equalsIgnoreCase(self)));
+        if (!competitor) {
+            say.accept(name() + ": keine fremde Order auf das Item zu sehen - ohne Vergleich keine Order.");
             nextItem(mc);
             return;
         }

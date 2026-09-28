@@ -34,8 +34,9 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
    Lohnt ein Sofort-Flip → kaufen. Gekauftes und Bestand werden per `/ah sell <preis> <menge>`
    0,5 % unter dem billigsten fremden Angebot eingestellt, je Stack ein Angebot.
 3. **Je Item – Order:** Läuft schon eine eigene Order für das Item, nichts. Sonst `/order <name>`,
-   Filter „Am meisten Geld pro Item“, beste fremde Order lesen. Preis: 0,5 % (mind. $1) darüber;
-   ohne Konkurrenz der höchste Preis, bei dem `min-profit` noch sitzt. Menge: so viel, wie
+   Filter „Am meisten Geld pro Item“, beste fremde Order lesen. Preis: 0,5 % (mind. $1) darüber.
+   **Ohne sichtbare fremde Order auf das Item keine Order** (seit 2026-09-28: ein zu spät
+   gekommenes Menü ließ ihn „keine Konkurrenz“ annehmen – Order bei $707k statt über $850k). Menge: so viel, wie
    `max-price` und Budget erlauben, höchstens 27 Stacks (muss beim Abholen ins Inventar passen).
    Dann „Order erstellen“ → Item wählen (sonst über „Suche“) → zwei Schilder → Bestätigung
    prüfen → „Order aufgeben“ → Meldung „Order erstellt.“

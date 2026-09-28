@@ -71,7 +71,9 @@ Enderkristall / Lieferwert / Steuern / Du erhältst“ → 8 → „[HugoSMP] Ge
 
 **Steuer ist gestaffelt:** $1,760,000 Lieferwert → $42,700 = 1 % von 10k + 2 % von 990k + 3 % von 760k.
 
-**Noch offen:** welches Schild Menge und welches Preis ist; Text auf dem Such-Schild;
+**Order-Schilder (bestätigt 2026-09-28 22:14, echte Order):** Schild 1 = Zeile 2 `^^^^^^^^^^^^^^^`, Zeile 3 „Anzahl eingeben“; Schild 2 = „Preis pro Stück“; Eingabe in Zeile 1. Bestätigung 9x1 `U+A436`: 4 = Item mit „Anzahl: 1 / Preis pro Stück: $707,386 / Einzahlung / Erstellgebühr / Gesamtzahlung“, 6 „Order aufgeben“ → „[HugoSMP] Order erstellt.“ **Befehle bei offenem Menü führt HugoSMP nicht aus** – vorher schließen.
+
+**Noch offen:** Text auf dem Such-Schild;
 **wie ein Kauf im Auktionshaus abläuft** (Bestätigungs-Menü?); gekaufte und abgelaufene Auktionen abholen;
 eigene Order abbrechen.
 
