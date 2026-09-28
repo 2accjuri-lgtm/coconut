@@ -35,17 +35,24 @@ public final class ItemRecognizer {
         if (potion != null && potion.potion().isPresent()) return id + "#" + potion.potion().get().getIdAsString();
 
         ItemEnchantmentsComponent stored = stack.get(DataComponentTypes.STORED_ENCHANTMENTS);
-        if (stored != null && !stored.isEmpty()) {
-            List<String> parts = new ArrayList<>();
-            for (var entry : stored.getEnchantmentEntries()) parts.add(entry.getKey().getIdAsString() + "=" + entry.getIntValue());
-            Collections.sort(parts);
-            return id + "#" + String.join(",", parts);
-        }
+        if (stored != null && !stored.isEmpty()) return id + "#" + enchantments(stored);
+
+        // Verzauberte Ausruestung: die Verzauberungen gehoeren zum Schluessel - Schaerfe 5 ist eine andere Ware als ohne
+        ItemEnchantmentsComponent enchants = stack.get(DataComponentTypes.ENCHANTMENTS);
+        if (enchants != null && !enchants.isEmpty()) return id + "#" + enchantments(enchants);
         return id;
     }
 
+    private static String enchantments(ItemEnchantmentsComponent component) {
+        List<String> parts = new ArrayList<>();
+        for (var entry : component.getEnchantmentEntries()) parts.add(entry.getKey().getIdAsString() + "=" + entry.getIntValue());
+        Collections.sort(parts);
+        return String.join(",", parts);
+    }
+
+    /** Handelbar: nicht beschaedigt, kein Inhalt. Verzauberungen stehen im Schluessel und sind darum kein Hindernis. */
     public static boolean tradeable(ItemStack stack) {
-        if (stack.hasEnchantments() || stack.isDamaged()) return false;
+        if (stack.isDamaged()) return false;
 
         ContainerComponent container = stack.get(DataComponentTypes.CONTAINER);
         if (container != null && container.iterateNonEmpty().iterator().hasNext()) return false;

@@ -9,6 +9,7 @@ import coconut.event.events.world.TickEvent;
 import coconut.market.FlipPlanner;
 import coconut.market.Money;
 import coconut.market.mc.FlipRun;
+import coconut.market.mc.ItemSpec;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.module.Modules;
@@ -72,6 +73,12 @@ public class AhFlip extends Module {
         .name("items")
         .description("Welche Items gehandelt werden. Jedes wird per /ah <name> und /order <name> gesucht.")
         .defaultValue(new ArrayList<>(0))
+        .build());
+
+    private final Setting<String> extra = sgGeneral.add(new StringSetting.Builder()
+        .name("extra")
+        .description("Waren mit Eigenschaften, mit ; getrennt. Z. B.: splash potion staerke 2; splash potion strength 1:30; enchanted book schaerfe 5; diamond sword sharpness 5 unbreaking 3 mending")
+        .defaultValue("")
         .build());
 
     private final Setting<Boolean> live = sgGeneral.add(new BoolSetting.Builder()
@@ -139,6 +146,9 @@ public class AhFlip extends Module {
     private double spent;
     private double expectedProfit;
     private long nextRun;
+
+    /** Zuletzt gelesener Text von "extra" - nur bei Aenderung wird neu gemeldet, was erkannt wurde. */
+    private String lastExtra;
     private long lastInput;
     private long lastHurt;
 
@@ -166,7 +176,9 @@ public class AhFlip extends Module {
         lastInput = now;
         lastHurt = 0;
 
-        if (items.get().isEmpty()) info("Noch keine Items gewaehlt - waehle sie unter \"items\".");
+        lastExtra = null;
+        if (items.get().isEmpty() && extra.get().isBlank()) info("Noch keine Ware gewaehlt - unter \"items\" oder \"extra\".");
+        else wares(true);
         info("%s - Mindestgewinn %d %%, hoechstens %s pro Kauf/Order, Budget %s.", live.get() ? "LIVE" : "Probelauf",
             minProfit.get(), Money.format(price(maxPrice.get(), 0)), Money.format(price(budget.get(), 0)));
         if (!stock.isEmpty()) info("Noch zu verkaufen aus Orders: %s", stock);
@@ -260,7 +272,12 @@ public class AhFlip extends Module {
             return;
         }
 
-        if (now < nextRun || items.get().isEmpty() || !ready(now)) return;
+        if (now < nextRun || (items.get().isEmpty() && extra.get().isBlank()) || !ready(now)) return;
+        List<ItemSpec> wares = wares(false);
+        if (wares.isEmpty()) {
+            nextRun = now + pause.get() * 1000L;
+            return;
+        }
 
         double total = price(budget.get(), -1);
         double cap = price(maxPrice.get(), -1);
@@ -273,7 +290,7 @@ public class AhFlip extends Module {
         FlipPlanner.Limits limits = new FlipPlanner.Limits(minProfit.get(), cap, Math.max(0, total - spent), MIN_OTHERS,
             mc.player.getGameProfile().name());
         log("--- Durchgang (" + (live.get() ? "LIVE" : "Probelauf") + ")");
-        run.start(mc, new FlipRun.Plan(List.copyOf(items.get()), live.get(), true, limits, CLICK_DELAY), Math.max(0, total - spent));
+        run.start(mc, new FlipRun.Plan(wares, live.get(), true, limits, CLICK_DELAY), Math.max(0, total - spent));
     }
 
     private void ended(long now) {
@@ -285,6 +302,29 @@ public class AhFlip extends Module {
             warning("Etwas lief anders als erwartet - Handel schaltet sich ab. Details: coconut/market/flip.log");
             toggle();
         }
+    }
+
+    /**
+     * Alle Waren: die Items aus der Liste und die Eintraege aus "extra". Was aus einem Eintrag
+     * gelesen wurde (oder warum nicht), wird gemeldet, sobald sich der Text aendert.
+     */
+    private List<ItemSpec> wares(boolean announce) {
+        List<ItemSpec> out = new ArrayList<>();
+        for (Item item : items.get()) out.add(ItemSpec.of(item));
+
+        boolean changed = !extra.get().equals(lastExtra);
+        lastExtra = extra.get();
+        for (String part : extra.get().split(";")) {
+            if (part.isBlank()) continue;
+            ItemSpec.Parsed parsed = ItemSpec.parse(part, mc);
+            if (parsed.spec() != null) {
+                out.add(parsed.spec());
+                if (announce || changed) info("Ware: %s", parsed.spec().name());
+            } else if (parsed.error() != null && (announce || changed)) {
+                warning("%s", parsed.error());
+            }
+        }
+        return out;
     }
 
     /** Nur wenn du gerade nichts tust - und kein anderes Makro gerade Befehle schickt. */

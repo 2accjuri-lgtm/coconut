@@ -17,12 +17,31 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
 
 | Name | Standard | Bedeutung |
 |---|---|---|
-| `items` | – | welche Items gehandelt werden |
+| `items` | – | welche Items gehandelt werden (ohne Eigenschaften) |
+| `extra` | – | Waren mit Eigenschaften, mit `;` getrennt – siehe unten |
 | `live` | aus | aus = nur im Chat sagen, was er täte |
 | `min-profit` | 15 % | Mindestgewinn nach Order-Gebühr, Einstellgebühr und Steuer |
 | `max-price` | 1m | höchstens so viel Geld pro Kauf bzw. pro Order |
 | `budget` | 5m | höchstens so viel insgesamt, solange das Modul an ist (Orders mit Einzahlung) |
 | `pause` | 60 s | Abstand zwischen zwei Durchgängen |
+
+## Waren mit Eigenschaften (`extra`)
+
+Beispiele: `splash potion stärke 2; splash potion strength 1:30; wurftrank feuerresistenz lang;
+enchanted book schärfe 5; enchanted book reparatur; diamond sword sharpness 5 unbreaking 3 mending`
+
+- Zuerst das Item als englische ID mit Leerzeichen (`splash potion`, `enchanted book`, `diamond sword`),
+  ein paar deutsche Wörter gehen auch (`trank`, `wurftrank`, `verweiltrank`, `buch`, `pfeil`).
+- **Tränke:** Wirkung englisch oder deutsch (`strength`/`stärke`, `speed`/`schnelligkeit` …), dazu
+  Stufe (`2`, `II`), Dauer (`1:30`, `8:00`) oder `lang`. Die Variante wird mit den Spielwerten
+  bestimmt – `strength 1:30` ist Stärke II. Passt keine, nennt er die möglichen.
+- **Verzauberungen** (Bücher und Ausrüstung): Name englisch oder deutsch, Stufe als Zahl oder römisch;
+  ohne Stufe die höchste. Mehrere hintereinander.
+- Beim Einschalten und bei jeder Änderung meldet er im Chat, was er verstanden hat.
+- Verglichen wird **exakt**: Stärke I zählt nicht als Stärke II, ein Schwert mit Schärfe V + Haltbarkeit III
+  nicht als eins mit nur Schärfe V. Verzauberte, unbeschädigte Items gelten jetzt als handelbar – die
+  Verzauberungen stehen im Item-Schlüssel.
+- Findet eine genaue Suche nichts, sucht er breiter (`splash potion`) und blättert bis zu 3 Seiten.
 
 ## Ein Durchgang
 

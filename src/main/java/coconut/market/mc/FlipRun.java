@@ -31,9 +31,7 @@ import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.ingame.AbstractSignEditScreen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.entity.player.PlayerInventory;
-import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
-import net.minecraft.registry.Registries;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 
@@ -101,13 +99,16 @@ public final class FlipRun {
     /** So lange (ms) nach einem Storno fuer dasselbe Item nicht noch einmal - sonst Wettbieten mit Gebuehren. */
     private static final long CANCEL_COOLDOWN_MS = 10 * 60_000;
 
+    /** So viele Seiten Auktionshaus hoechstens, wenn auf der ersten zu wenig von der Ware liegt. */
+    private static final int MAX_AH_PAGES = 3;
+
     /** So oft wird eine Order-Suche versucht, die nicht antwortet. */
     private static final int ORDER_SEARCH_TRIES = 4;
 
     public enum Outcome { RUNNING, DONE, STOP }
 
     /** Was ein Durchgang tun soll. */
-    public record Plan(List<Item> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks) {}
+    public record Plan(List<ItemSpec> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks) {}
 
     /** Ein Angebot, das eingestellt werden soll; {@code fromStock}: aus abgeholten Order-Lieferungen. */
     private record SellJob(String key, int amount, long price, boolean fromStock) {}
@@ -158,11 +159,14 @@ public final class FlipRun {
 
     // Je Item
     private int itemIndex;
-    private Item item;
+    private ItemSpec item;
     private String key;
     private List<String> queries = List.of();
     private int queryIndex;
     private List<Listing> auctions = List.of();
+    private final List<FlipPlanner.Offer> ahOffers = new ArrayList<>();
+    private int ahPages;
+    private String lastAhPage;
     private double cheapestOther = -1;
 
     // Kaufen und Verkaufen
@@ -390,6 +394,7 @@ public final class FlipRun {
                 // Suche ohne Treffer: der Server oeffnet dann kein Menue
                 if (queryIndex + 1 < queries.size()) {
                     queryIndex++;
+                    resetAuctionPages();
                     command(mc, "ah " + queries.get(queryIndex), Phase.AH_SEARCH);
                 } else {
                     // Ohne Angebote kein Wiederverkaufspreis - dann auch keine Order
@@ -548,28 +553,14 @@ public final class FlipRun {
         }
 
         item = plan.items().get(itemIndex);
-        key = ItemRecognizer.key(item.getDefaultStack());
-        queries = queries(item);
+        key = item.key();
+        queries = item.queries();
+        resetAuctionPages();
         queryIndex = 0;
         auctions = List.of();
         cheapestOther = -1;
         clicks = 0;
         command(mc, "ah " + queries.getFirst(), Phase.AH_SEARCH);
-    }
-
-    /** Suchbegriffe fuer ein Item: Name mit Leerzeichen ("end crystal"), dann die ID ("end_crystal"). */
-    static List<String> queries(Item item) {
-        String path = Registries.ITEM.getId(item).getPath();
-        Set<String> out = new LinkedHashSet<>();
-        out.add(path.replace('_', ' '));
-        out.add(path);
-        // Der Anzeigename, wie der Client ihn zeigt ("block of redstone")
-        out.add(item.getName().getString().toLowerCase(Locale.ROOT));
-        // Zuletzt das laengste Wort ("redstone", "repeater") - findet mehr, gefiltert wird ohnehin nach dem Item
-        String longest = "";
-        for (String word : path.split("_")) if (word.length() > longest.length()) longest = word;
-        if (longest.length() >= 4) out.add(longest);
-        return new ArrayList<>(out);
     }
 
     private void ahMenu(MinecraftClient mc, HandledScreen<?> handled) {
@@ -588,25 +579,46 @@ public final class FlipRun {
             return;
         }
 
-        List<FlipPlanner.Offer> offers = new ArrayList<>();
-        List<Listing> listings = new ArrayList<>();
+        List<FlipPlanner.Offer> page = new ArrayList<>();
+        StringBuilder signatureOfPage = new StringBuilder();
         for (SlotSnapshot s : slots) {
             Listing l = GuiParser.parseListing(s, now);
             if (l == null) continue;
-            offers.add(new FlipPlanner.Offer(s.slot(), l));
-            listings.add(l);
+            page.add(new FlipPlanner.Offer(s.slot(), l));
+            signatureOfPage.append(l.itemKey()).append(l.price()).append(l.seller()).append('|');
+        }
+        // "Naechste Seite" auf der letzten Seite zeigt dieselbe Seite noch einmal - die zaehlt nicht doppelt
+        boolean samePage = signatureOfPage.toString().equals(lastAhPage);
+        lastAhPage = signatureOfPage.toString();
+        if (!samePage) {
+            ahOffers.addAll(page);
+            ahPages++;
         }
 
-        boolean any = listings.stream().anyMatch(l -> l.itemKey().equals(key));
-        if (!any && queryIndex + 1 < queries.size()) {
+        String self = plan.limits().self();
+        long matching = ahOffers.stream().filter(o -> o.listing().itemKey().equals(key) && o.listing().tradeable()
+            && (self == null || !o.listing().seller().equalsIgnoreCase(self))).count();
+
+        // Breite Suche ("splash potion"): die gesuchte Variante steht vielleicht erst weiter hinten
+        Slot next = findButton(handled, "nächste seite");
+        if (next == null) next = findButton(handled, "naechste seite");
+        if (!samePage && matching < plan.limits().minOthers() + 1 && ahPages < MAX_AH_PAGES && next != null) {
+            click(mc, handled, next, 0);
+            return;
+        }
+
+        if (matching == 0 && queryIndex + 1 < queries.size()) {
             queryIndex++;
             clicks = 0;
+            resetAuctionPages();
             command(mc, "ah " + queries.get(queryIndex), Phase.AH_SEARCH);
             return;
         }
 
+        List<FlipPlanner.Offer> offers = new ArrayList<>(ahOffers);
+        List<Listing> listings = new ArrayList<>();
+        for (FlipPlanner.Offer o : offers) listings.add(o.listing());
         auctions = listings;
-        String self = plan.limits().self();
         cheapestOther = listings.stream()
             .filter(l -> l.itemKey().equals(key) && l.tradeable() && (self == null || !l.seller().equalsIgnoreCase(self)))
             .mapToDouble(Listing::unitPrice).min().orElse(-1);
@@ -630,6 +642,13 @@ public final class FlipRun {
             return;
         }
 
+        // Das Angebot muss auf der offenen Seite liegen - Plaetze frueherer Seiten gelten hier nicht
+        if (page.stream().noneMatch(o -> o.listing() == p.listing())) {
+            say.accept(name() + ": guenstiges Angebot auf einer frueheren Seite - Sofortkauf erst im naechsten Durchgang.");
+            afterAuctions(mc);
+            return;
+        }
+
         // Kurz vor dem Klick noch einmal: liegt dort wirklich genau dieses Angebot?
         Slot slot = handled.getScreenHandler().getSlot(p.slot());
         Listing again = GuiParser.parseListing(snapshot(slot), now);
@@ -647,6 +666,12 @@ public final class FlipRun {
         click(mc, handled, slot, 0);
     }
 
+    private void resetAuctionPages() {
+        ahOffers.clear();
+        ahPages = 0;
+        lastAhPage = null;
+    }
+
     /** Abgeholten Bestand dieses Items zum Verkauf einreihen - knapp unter dem billigsten Angebot. */
     private void queueStockSales(MinecraftClient mc) {
         int stock = Math.min(memory.stock().getOrDefault(key, 0), count(mc, key));
@@ -656,7 +681,7 @@ public final class FlipRun {
             return;
         }
 
-        int max = item.getMaxCount();
+        int max = item.maxCount();
         double unit = cheapestOther * (1 - FlipPlanner.UNDERCUT);
         while (stock > 0) {
             int n = Math.min(max, stock);
@@ -891,7 +916,7 @@ public final class FlipRun {
         }
 
         FlipPlanner.Limits l = plan.limits();
-        OrderPlanner.Result result = OrderPlanner.plan(auctions, orders, key, item.getMaxCount(),
+        OrderPlanner.Result result = OrderPlanner.plan(auctions, orders, key, item.maxCount(),
             new FlipPlanner.Limits(l.minProfitPercent(), l.maxPerBuy(), budgetLeft - spent, l.minOthers(), l.self()));
         if (result.plan() == null) {
             say.accept(name() + " (Order): " + result.reason());
@@ -1052,7 +1077,7 @@ public final class FlipRun {
         }
 
         FlipPlanner.Limits l = plan.limits();
-        String why = OrderPlanner.cancelReason(own.unitPrice(), auctions, orders, key, item.getMaxCount(), l);
+        String why = OrderPlanner.cancelReason(own.unitPrice(), auctions, orders, key, item.maxCount(), l);
         if (why == null) {
             say.accept(String.format(Locale.ROOT, "%s: eigene Order laeuft (%s/Stk, %d/%d geliefert).",
                 name(), Money.format(own.unitPrice()), own.delivered(), own.target()));
@@ -1218,7 +1243,7 @@ public final class FlipRun {
     // ------------------------------------------------------------------ Helfer
 
     private String name() {
-        return item == null ? "?" : item.getName().getString();
+        return item == null ? "?" : item.name();
     }
 
     private void stop(MinecraftClient mc, String why) {
