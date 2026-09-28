@@ -129,6 +129,42 @@ public final class GuiParser {
             || slot.lore().stream().anyMatch(line -> UNIT_PRICE.matcher(line.trim()).find());
     }
 
+    /** Die eigene Order: "Deine Order" mit Preis, Lieferstand und wie viel abzuholen ist. */
+    public record OwnOrder(int slot, String itemKey, double unitPrice, long delivered, long target, long toCollect) {}
+
+    private static final Pattern TO_COLLECT = Pattern.compile("^Items abholen:\\s*" + AMOUNT, Pattern.CASE_INSENSITIVE);
+
+    /** @return die eigene Order auf diesem Platz, oder {@code null} */
+    public static OwnOrder parseOwnOrder(SlotSnapshot slot) {
+        if (slot.name() == null || !OWN_ORDER.matcher(slot.name().trim()).find() || slot.itemKey() == null) return null;
+
+        double unitPrice = -1;
+        double delivered = -1;
+        double target = -1;
+        double collect = 0;
+        for (String raw : slot.lore()) {
+            String line = raw.trim();
+            Matcher m;
+            if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = Money.parse(m.group(1));
+            else if ((m = DELIVERED.matcher(line)).find()) {
+                delivered = Money.parse(m.group(1));
+                target = Money.parse(m.group(2));
+            } else if ((m = TO_COLLECT.matcher(line)).find()) collect = Money.parse(m.group(1));
+        }
+        if (unitPrice <= 0 || delivered < 0 || target <= 0) return null;
+
+        return new OwnOrder(slot.slot(), slot.itemKey(), unitPrice, (long) delivered, (long) target, Math.max(0, (long) collect));
+    }
+
+    /** Die mit {@code >} markierte Zeile eines Umschalt-Knopfs (Filter, Ansicht), ohne das Zeichen; sonst "". */
+    public static String marked(List<String> lore) {
+        for (String raw : lore) {
+            String line = raw.trim();
+            if (line.startsWith(">")) return line.substring(1).trim();
+        }
+        return "";
+    }
+
     public static BuyOrder parseOrder(SlotSnapshot slot, long now) {
         Matcher owner = slot.name() == null ? null : ORDER_OWNER.matcher(slot.name().trim());
         if (owner == null || !owner.find()) return null;

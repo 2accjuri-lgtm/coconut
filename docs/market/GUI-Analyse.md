@@ -204,7 +204,7 @@ Der Stack-Filter wird berücksichtigt (einzelne Items fehlen bei „Nur ganze St
 
 ## 6. GUI-Recorder (klärt die offenen Punkte)
 
-Modul **Market Trader → record-gui** schreibt nach `.minecraft/coconut/market/gui/`:
+Seit 2026-09-28 gibt es den Market Trader und seinen Schalter `record-gui` nicht mehr. Der Handel (`ah-flip`) speichert Menüs an unbelegten Stellen und bei jedem Abbruch selbst nach `.minecraft/coconut/market/gui/` (nur Menü-Dateien, kein `ablauf.txt`). Früher schrieb der Recorder:
 
 - **eine Datei je Menü-Stand** (`<zeit>.txt`): Titel (auch als Zeichencodes), Menütyp,
   Sync-ID, Slotzahl und für jeden belegten Platz ID, Anzahl, Name, alle Tooltip-Zeilen und

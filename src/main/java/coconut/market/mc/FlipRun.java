@@ -1,22 +1,33 @@
 package coconut.market.mc;
 
+import coconut.market.BuyOrder;
 import coconut.market.FlipPlanner;
 import coconut.market.GuiParser;
 import coconut.market.Listing;
 import coconut.market.Money;
+import coconut.market.OrderPlanner;
 import coconut.market.ParsedPage;
 import coconut.market.SlotSnapshot;
+import coconut.mixin.AbstractSignEditScreenAccessor;
 import coconut.util.player.FindItemResult;
 import coconut.util.player.InvUtils;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.ingame.AbstractSignEditScreen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
@@ -26,56 +37,87 @@ import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 
 /**
- * Ein Durchgang des Auktions-Flips: fuer jedes Item der Liste suchen, das billigste Angebot
- * kaufen, wenn es sich lohnt, und knapp unter dem naechsten wieder einstellen.
+ * Ein Durchgang des Handels-Makros auf HugoSMP.
  *
- * <p>Ablauf je Item:
  * <ol>
- *   <li>{@code /ah <suchbegriff>} - erst der Name mit Leerzeichen, dann die ID (belegt: {@code /ah cryst}
- *       zeigt die Endkristalle).</li>
- *   <li>Sortierung per "Filter" auf "Niedrigster Preis" - dann stehen die billigsten auf Seite 1.</li>
- *   <li>Seite lesen, {@link FlipPlanner} entscheidet.</li>
- *   <li>Angebot anklicken. <b>ANNAHME:</b> es kommt ein Bestaetigungs-Menue mit einem Knopf, der
- *       "Kaufen" oder "Bestaetigen" heisst - so wie beim Einstellen und beim Liefern. Kommt
- *       stattdessen gleich die Ware, ist es auch recht.</li>
- *   <li>Pruefen, ob die Ware im Inventar liegt - erst dann ist der Kauf echt.</li>
- *   <li>Menue schliessen, Stack in die Hand, {@code /ah sell <preis> <menge>} (belegt durch den
- *       Hugo AH Seller). <b>ANNAHME:</b> der Preis gilt fuer das ganze Angebot, wie im
- *       Auktionshaus angezeigt. Wuerde er pro Stueck gelten, waere das Angebot nur zu teuer -
- *       nie zu billig.</li>
+ *   <li><b>Abholen:</b> {@code /order}, Ansicht "Offene Orders" und "Abgeschlossene Orders" -
+ *       was an die eigenen Orders geliefert wurde, abholen ("Items abholen: n", Klick auf "Deine
+ *       Order"). Die abgeholte Menge wird als Bestand gemerkt: nur sie wird spaeter verkauft,
+ *       nie andere eigene Items. Danach die Ansicht zurueck auf "Alle Orders".</li>
+ *   <li><b>Je Item, Auktionshaus:</b> {@code /ah <suche>}, Filter "Niedrigster Preis", lesen. Lohnt
+ *       ein Sofort-Flip ({@link FlipPlanner}), kaufen. Gekauftes und abgeholter Bestand werden
+ *       knapp unter dem billigsten Angebot eingestellt ({@code /ah sell <preis> <menge>}).</li>
+ *   <li><b>Je Item, Order:</b> Laeuft keine eigene Order, {@code /order <suche>}, Filter "Am meisten
+ *       Geld pro Item", lesen; lohnt es ({@link OrderPlanner}), eine Order knapp ueber der besten
+ *       aufgeben: "Order erstellen" -> Item waehlen -> zwei Schilder (Menge, Preis) -> Bestaetigung
+ *       pruefen -> "Order aufgeben".</li>
  * </ol>
  *
- * <p>Alles, was anders aussieht als erwartet - unbekanntes Menue, Ware kommt nicht an, Einstellen
- * klappt nicht -, beendet den Durchgang mit {@link Outcome#STOP}: dann soll das Modul nicht blind
- * weiterkaufen.
+ * <p>Welches Schild die Menge und welches den Preis will, steht (vermutlich) auf dem Schild; sonst
+ * wird geraten. Das ist ungefaehrlich: die Bestaetigung zeigt "Anzahl" und "Preis pro Stueck", und
+ * nur wenn beide stimmen, wird die Order aufgegeben. Sind sie vertauscht, wird abgebrochen und
+ * beim naechsten Mal andersherum geschrieben.
+ *
+ * <p>Belegt durch Aufnahmen: Suche per Befehl, Filter, Order erstellen bis zur Bestaetigung,
+ * "Deine Order" mit "Items abholen", die Ansichten von "Deine Orders", {@code /ah sell}.
+ * <b>ANNAHMEN</b> (noch nie gesehen): das Bestaetigungs-Menue beim Kauf im Auktionshaus, was ein
+ * Klick auf "Deine Order" genau tut, der Text auf den Order-Schildern. Jedes Menue an diesen
+ * Stellen wird deshalb nach {@code coconut/market/gui/} gespeichert.
+ *
+ * <p>Alles Unerwartete beim Kaufen oder Order-Aufgeben beendet den Durchgang mit
+ * {@link Outcome#STOP} - dann soll das Modul nicht blind weitermachen. Beim Abholen und Einstellen
+ * wird nur uebersprungen: dabei geht kein Geld weg.
  */
 public final class FlipRun {
-    /** So viele Ticks muss ein Menue unveraendert sein, bevor geklickt wird. */
     private static final int STABLE_TICKS = 6;
-
-    /** So lange wird auf ein Menue gewartet (Ticks). */
     private static final int MENU_TIMEOUT = 100;
-
-    /** So lange darf die gekaufte Ware brauchen (Ticks). */
     private static final int ARRIVAL_TIMEOUT = 100;
-
-    /** So lange darf das Einstellen brauchen (Ticks). */
     private static final int SELL_TIMEOUT = 80;
-
-    /** Schliessen und Befehl nie im selben Tick - der Server arbeitet sie sonst verkehrt herum ab. */
+    private static final int COLLECT_TIMEOUT = 60;
+    private static final int PLACED_TIMEOUT = 80;
     private static final int AFTER_CLOSE = 6;
+    private static final int MAX_FILTER_CLICKS = 4;
+    private static final int MAX_VIEW_CLICKS = 6;
+    private static final int MAX_COLLECT_CLICKS = 12;
 
-    private static final int MAX_SORT_CLICKS = 4;
+    private static final String VIEW_OPEN = "offene orders";
+    private static final String VIEW_DONE = "abgeschlossene orders";
+    private static final String VIEW_ALL = "alle orders";
 
-    private enum Phase { IDLE, SEARCH, SORT, READ, BUY_CLICKED, CONFIRMED, CLOSE_FOR_SELL, HOLD, SELL_SENT }
+    private static final Pattern AMOUNT_LINE = Pattern.compile("^Anzahl:\\s*([\\d.,]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern UNIT_LINE = Pattern.compile("^Preis pro St(?:ü|ue)ck:\\s*(\\$?\\s*[\\d.,]+\\s*[kKmMbB]?)", Pattern.CASE_INSENSITIVE);
+
+    private enum Phase {
+        IDLE,
+        COLLECT_OPEN, COLLECT_VIEW, COLLECT_WAIT,
+        AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
+        SELL_CLOSE, SELL_HOLD, SELL_SENT,
+        ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED
+    }
 
     public enum Outcome { RUNNING, DONE, STOP }
 
     /** Was ein Durchgang tun soll. */
-    public record Plan(List<Item> items, boolean live, FlipPlanner.Limits limits, int clickDelayTicks) {}
+    public record Plan(List<Item> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks) {}
+
+    /** Ein Angebot, das eingestellt werden soll; {@code fromStock}: aus abgeholten Order-Lieferungen. */
+    private record SellJob(String key, int amount, long price, boolean fromStock) {}
+
+    /** Was der Durchgang ueber sich hinaus merken muss: Bestand und Schild-Reihenfolge. */
+    public interface Memory {
+        Map<String, Integer> stock();
+
+        boolean priceSignFirst();
+
+        void setPriceSignFirst(boolean value);
+
+        void save();
+    }
 
     private final Random random = new Random();
     private final Consumer<String> say;
+    private final Path guiFolder;
+    private final Memory memory;
 
     private Phase phase = Phase.IDLE;
     private Outcome outcome = Outcome.DONE;
@@ -84,26 +126,52 @@ public final class FlipRun {
     private double spent;
     private double expectedProfit;
 
-    private int itemIndex;
-    private List<String> queries = List.of();
-    private int queryIndex;
-
+    // Menue-Warten
     private Screen screen;
     private Screen awaitingReplacementOf;
     private int signature;
     private int stable;
     private int wait;
     private int timeout;
-    private int sortClicks;
+    private int clicks;
 
+    // Abholen
+    private final List<String> views = new ArrayList<>();
+    private final Set<String> openOrders = new HashSet<>();
+    private boolean ordersKnown;
+    private String collectKey;
+    private int collectBefore;
+    private int collectClicks;
+    private Screen collectScreen;
+
+    // Je Item
+    private int itemIndex;
+    private Item item;
+    private String key;
+    private List<String> queries = List.of();
+    private int queryIndex;
+    private List<Listing> auctions = List.of();
+    private double cheapestOther = -1;
+
+    // Kaufen und Verkaufen
     private FlipPlanner.Plan buying;
     private int countBefore;
+    private final Deque<SellJob> sells = new ArrayDeque<>();
+    private SellJob selling;
     private int sellAmount;
-    private long sellPrice;
+
+    // Order
+    private OrderPlanner.Plan ordering;
+    private boolean pickSearched;
+    private int signIndex;
+    private boolean chatOrderCreated;
+
     private int previousSlot = -1;
 
-    public FlipRun(Consumer<String> say) {
+    public FlipRun(Consumer<String> say, Path guiFolder, Memory memory) {
         this.say = say;
+        this.guiFolder = guiFolder;
+        this.memory = memory;
     }
 
     public boolean running() {
@@ -114,7 +182,6 @@ public final class FlipRun {
         return outcome;
     }
 
-    /** Was der Durchgang ausgegeben hat - fuer das Budget des Moduls. */
     public double spent() {
         return spent;
     }
@@ -128,44 +195,66 @@ public final class FlipRun {
         this.budgetLeft = budgetLeft;
         spent = 0;
         expectedProfit = 0;
-        itemIndex = -1;
         outcome = Outcome.RUNNING;
+        itemIndex = -1;
+        sells.clear();
+        openOrders.clear();
+        ordersKnown = false;
         previousSlot = mc.player.getInventory().getSelectedSlot();
-        nextItem(mc);
+
+        views.clear();
+        views.add(VIEW_OPEN);
+        views.add(VIEW_DONE);
+        views.add(VIEW_ALL);
+        collectClicks = 0;
+        clicks = 0;
+        command(mc, "order", Phase.COLLECT_OPEN);
     }
 
-    /** Abbrechen, weil du etwas tust - ein offenes Menue wird geschlossen. */
+    /** Server-Nachricht (vom Modul, im Spiel-Thread). */
+    public void onChat(String text) {
+        if (phase == Phase.CREATE_PLACED && text.toLowerCase(Locale.ROOT).contains("order erstellt")) chatOrderCreated = true;
+    }
+
+    /** Abbrechen, weil du etwas tust - ein offenes Menue oder Schild wird geschlossen. */
     public void abort(MinecraftClient mc, String why) {
         if (phase == Phase.IDLE) return;
 
-        if (buying != null && (phase == Phase.CONFIRMED || phase == Phase.CLOSE_FOR_SELL || phase == Phase.HOLD || phase == Phase.SELL_SENT)) {
-            say.accept("Abgebrochen (" + why + ") - gekaufte Ware liegt noch im Inventar, eingestellt ist sie nicht.");
+        if (!sells.isEmpty() || selling != null || phase == Phase.BUY_CONFIRMED) {
+            say.accept("Abgebrochen (" + why + ") - gekaufte oder abgeholte Ware liegt noch im Inventar.");
         } else {
             say.accept("Abgebrochen: " + why);
         }
-        if (mc.player != null && mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+        closeAny(mc);
         finish(mc, Outcome.DONE);
     }
+
+    // ------------------------------------------------------------------ Takt
 
     public void tick(MinecraftClient mc) {
         if (phase == Phase.IDLE || mc.player == null || mc.interactionManager == null || mc.getNetworkHandler() == null) return;
 
         Screen current = mc.currentScreen;
-        if (current != null && !(current instanceof HandledScreen<?>)) {
+        boolean signPhase = phase == Phase.CREATE_SIGN || phase == Phase.CREATE_SEARCH_SIGN;
+        if (current != null && !(current instanceof HandledScreen<?>) && !(signPhase && current instanceof AbstractSignEditScreen)) {
             abort(mc, "anderes Fenster offen");
             return;
         }
 
         switch (phase) {
-            case CONFIRMED -> {
+            case BUY_CONFIRMED -> {
                 waitForArrival(mc);
                 return;
             }
-            case CLOSE_FOR_SELL -> {
+            case COLLECT_WAIT -> {
+                waitForCollect(mc);
+                return;
+            }
+            case SELL_CLOSE -> {
                 if (--wait <= 0) hold(mc);
                 return;
             }
-            case HOLD -> {
+            case SELL_HOLD -> {
                 if (--wait <= 0) sell(mc);
                 return;
             }
@@ -173,24 +262,35 @@ public final class FlipRun {
                 waitForSale(mc);
                 return;
             }
+            case CREATE_PLACED -> {
+                waitForPlaced(mc);
+                return;
+            }
             default -> {
             }
         }
 
-        // Kauf angeklickt: die Ware kann auch ohne Bestaetigung direkt kommen
         if (phase == Phase.BUY_CLICKED && arrived(mc)) {
             bought(mc);
             return;
         }
 
-        // Auf ein (neues) Menue warten
+        // Schild: kurz stehen lassen (der Server schreibt seinen Hinweis drauf), dann ausfuellen
+        if (signPhase && current instanceof AbstractSignEditScreen sign) {
+            if (sign != screen) {
+                screen = sign;
+                wait = 8;
+                return;
+            }
+            if (--wait > 0) return;
+            if (phase == Phase.CREATE_SEARCH_SIGN) searchSign(mc, sign);
+            else orderSign(mc, sign);
+            return;
+        }
+
         if (!(current instanceof HandledScreen<?> handled) || current == awaitingReplacementOf) {
             if (--timeout > 0) return;
-            if (phase == Phase.BUY_CLICKED) {
-                stop(mc, "nach dem Klick aufs Angebot kam kein Menue und keine Ware - nichts gekauft.");
-            } else {
-                stop(mc, "der Server hat kein Menue geoeffnet.");
-            }
+            timedOut(mc);
             return;
         }
 
@@ -203,7 +303,7 @@ public final class FlipRun {
             return;
         }
 
-        int now = MarketScanner.read(handled).hashCode();
+        int now = ItemRecognizer.menu(handled).hashCode();
         if (now != signature) {
             signature = now;
             stable = 0;
@@ -212,27 +312,162 @@ public final class FlipRun {
         if (++stable < STABLE_TICKS || --wait > 0) return;
 
         switch (phase) {
-            case SEARCH, SORT -> sortThenRead(mc, handled);
-            case READ -> read(mc, handled);
-            case BUY_CLICKED -> confirm(mc, handled);
+            case COLLECT_OPEN, COLLECT_VIEW -> collectView(mc, handled);
+            case AH_SEARCH -> ahMenu(mc, handled);
+            case BUY_CLICKED -> buyConfirm(mc, handled);
+            case ORDER_SEARCH -> orderMenu(mc, handled);
+            case CREATE_PICK -> pick(mc, handled);
+            case CREATE_CONFIRM -> orderConfirm(mc, handled);
             default -> {
             }
         }
     }
 
-    // ------------------------------------------------------------------ Suchen und lesen
+    /** Kein (neues) Menue in der erwarteten Zeit. */
+    private void timedOut(MinecraftClient mc) {
+        switch (phase) {
+            case COLLECT_OPEN, COLLECT_VIEW -> {
+                say.accept("Abholen uebersprungen: kein Order-Menue.");
+                startItems(mc);
+            }
+            case AH_SEARCH -> {
+                // Suche ohne Treffer: der Server oeffnet dann kein Menue
+                if (queryIndex + 1 < queries.size()) {
+                    queryIndex++;
+                    command(mc, "ah " + queries.get(queryIndex), Phase.AH_SEARCH);
+                } else {
+                    say.accept(name() + ": im Auktionshaus nichts gefunden.");
+                    orderStep(mc);
+                }
+            }
+            case ORDER_SEARCH -> {
+                say.accept(name() + ": keine Order-Liste - uebersprungen.");
+                nextItem(mc);
+            }
+            case BUY_CLICKED -> stop(mc, "nach dem Klick aufs Angebot kam kein Menue und keine Ware - nichts gekauft.");
+            case CREATE_PICK, CREATE_SIGN, CREATE_SEARCH_SIGN -> {
+                say.accept(name() + ": Order-Erstellen kam nicht weiter (" + phase + ") - abgebrochen, nichts aufgegeben.");
+                closeAny(mc);
+                nextItem(mc);
+            }
+            case CREATE_CONFIRM -> stop(mc, "nach den Schildern kam keine Bestaetigung - pruefe /order, ob eine Order entstanden ist.");
+            default -> stop(mc, "der Server hat kein Menue geoeffnet (" + phase + ").");
+        }
+    }
+
+    // ------------------------------------------------------------------ 1. Abholen
+
+    private void collectView(MinecraftClient mc, HandledScreen<?> handled) {
+        String target = views.getFirst();
+        Slot button = findButton(handled, "deine orders");
+        if (button == null) {
+            record(handled);
+            say.accept("Abholen uebersprungen: Knopf \"Deine Orders\" nicht gefunden.");
+            startItems(mc);
+            return;
+        }
+
+        String shown = GuiParser.marked(snapshot(button).lore()).toLowerCase(Locale.ROOT);
+        if (!shown.equals(target)) {
+            if (++clicks > MAX_VIEW_CLICKS) {
+                say.accept("Abholen uebersprungen: Ansicht \"" + target + "\" nicht erreicht.");
+                startItems(mc);
+                return;
+            }
+            phase = Phase.COLLECT_VIEW;
+            click(mc, handled, button, 0);
+            return;
+        }
+        clicks = 0;
+
+        if (target.equals(VIEW_ALL)) {
+            ordersKnown = true;
+            startItems(mc);
+            return;
+        }
+
+        List<GuiParser.OwnOrder> own = new ArrayList<>();
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+            GuiParser.OwnOrder o = GuiParser.parseOwnOrder(s);
+            if (o != null) own.add(o);
+        }
+        if (target.equals(VIEW_OPEN)) for (GuiParser.OwnOrder o : own) if (o.delivered() < o.target()) openOrders.add(o.itemKey());
+
+        for (GuiParser.OwnOrder o : own) {
+            if (o.toCollect() <= 0) continue;
+            if (collectClicks >= MAX_COLLECT_CLICKS) break;
+            if (freeSlots(mc) < 1) {
+                say.accept("Inventar voll - Abholen spaeter.");
+                break;
+            }
+            if (collectClicks == 0) record(handled);
+            collectClicks++;
+            collectKey = o.itemKey();
+            collectBefore = count(mc, collectKey);
+            collectScreen = handled;
+            phase = Phase.COLLECT_WAIT;
+            timeout = COLLECT_TIMEOUT;
+            wait = 0;
+            clickRaw(mc, handled, handled.getScreenHandler().getSlot(o.slot()), 0);
+            return;
+        }
+
+        // Diese Ansicht ist fertig - weiter zur naechsten
+        views.removeFirst();
+        phase = Phase.COLLECT_VIEW;
+        collectView(mc, handled);
+    }
+
+    private void waitForCollect(MinecraftClient mc) {
+        int now = count(mc, collectKey);
+        if (now > collectBefore) {
+            int got = now - collectBefore;
+            memory.stock().merge(collectKey, got, Integer::sum);
+            memory.save();
+            say.accept(String.format(Locale.ROOT, "Abgeholt: %dx %s.", got, collectKey));
+            reread(Phase.COLLECT_VIEW);
+            return;
+        }
+
+        // Ein anderes Menue kam statt der Ware - unbekannt: aufnehmen, Abholen fuer jetzt lassen
+        if (mc.currentScreen instanceof HandledScreen<?> other && other != collectScreen && ++wait > 30) {
+            record(other);
+            say.accept("Abholen: unbekanntes Menue nach dem Klick - aufgenommen in coconut/market/gui, uebersprungen.");
+            startItems(mc);
+            return;
+        }
+        if (--timeout > 0) return;
+
+        if (mc.currentScreen instanceof HandledScreen<?> h) record(h);
+        say.accept("Abholen: Klick auf \"Deine Order\" hat nichts gebracht - uebersprungen.");
+        startItems(mc);
+    }
+
+    // ------------------------------------------------------------------ 2. Auktionshaus
+
+    private void startItems(MinecraftClient mc) {
+        itemIndex = -1;
+        nextItem(mc);
+    }
 
     private void nextItem(MinecraftClient mc) {
         itemIndex++;
+        buying = null;
+        ordering = null;
         if (itemIndex >= plan.items().size()) {
-            if (mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+            closeAny(mc);
             finish(mc, Outcome.DONE);
             return;
         }
 
-        queries = queries(plan.items().get(itemIndex));
+        item = plan.items().get(itemIndex);
+        key = ItemRecognizer.key(item.getDefaultStack());
+        queries = queries(item);
         queryIndex = 0;
-        search(mc);
+        auctions = List.of();
+        cheapestOther = -1;
+        clicks = 0;
+        command(mc, "ah " + queries.getFirst(), Phase.AH_SEARCH);
     }
 
     /** Suchbegriffe fuer ein Item: Name mit Leerzeichen ("end crystal"), dann die ID ("end_crystal"). */
@@ -244,76 +479,71 @@ public final class FlipRun {
         return new ArrayList<>(out);
     }
 
-    private void search(MinecraftClient mc) {
-        sortClicks = 0;
-        // /ah ersetzt ein offenes Auktionshaus von selbst - nicht erst schliessen (siehe ActiveScan)
-        command(mc, "ah " + queries.get(queryIndex), Phase.SEARCH);
-    }
-
-    private void sortThenRead(MinecraftClient mc, HandledScreen<?> handled) {
+    private void ahMenu(MinecraftClient mc, HandledScreen<?> handled) {
         Slot filter = findButton(handled, "filter");
-        ParsedPage.Sort sort = filter == null ? ParsedPage.Sort.UNKNOWN : GuiParser.readSort(ItemRecognizer.snapshot(filter.id, filter.getStack()).lore());
-
-        if (filter != null && sort != ParsedPage.Sort.UNKNOWN && sort != ParsedPage.Sort.LOWEST_PRICE && sortClicks < MAX_SORT_CLICKS) {
-            sortClicks++;
-            phase = Phase.SORT;
-            click(mc, handled, filter);
+        ParsedPage.Sort sort = filter == null ? ParsedPage.Sort.UNKNOWN : GuiParser.readSort(snapshot(filter).lore());
+        if (filter != null && sort != ParsedPage.Sort.UNKNOWN && sort != ParsedPage.Sort.LOWEST_PRICE && clicks < MAX_FILTER_CLICKS) {
+            clicks++;
+            click(mc, handled, filter, 0);
             return;
         }
 
-        phase = Phase.READ;
-        read(mc, handled);
-    }
-
-    private void read(MinecraftClient mc, HandledScreen<?> handled) {
-        Item item = plan.items().get(itemIndex);
-        String key = ItemRecognizer.key(item.getDefaultStack());
-        List<SlotSnapshot> slots = MarketScanner.read(handled);
+        List<SlotSnapshot> slots = ItemRecognizer.menu(handled);
         long now = System.currentTimeMillis();
-
         if (GuiParser.parse(slots, now).kind() == ParsedPage.Kind.OWN) {
             stop(mc, "das Auktionshaus zeigt deine eigenen Auktionen statt des Markts (Knopf \"Deine Auktionen\").");
             return;
         }
 
         List<FlipPlanner.Offer> offers = new ArrayList<>();
+        List<Listing> listings = new ArrayList<>();
         for (SlotSnapshot s : slots) {
             Listing l = GuiParser.parseListing(s, now);
-            if (l != null) offers.add(new FlipPlanner.Offer(s.slot(), l));
+            if (l == null) continue;
+            offers.add(new FlipPlanner.Offer(s.slot(), l));
+            listings.add(l);
         }
 
-        boolean any = offers.stream().anyMatch(o -> o.listing().itemKey().equals(key));
+        boolean any = listings.stream().anyMatch(l -> l.itemKey().equals(key));
         if (!any && queryIndex + 1 < queries.size()) {
             queryIndex++;
-            search(mc);
+            clicks = 0;
+            command(mc, "ah " + queries.get(queryIndex), Phase.AH_SEARCH);
             return;
         }
 
+        auctions = listings;
+        String self = plan.limits().self();
+        cheapestOther = listings.stream()
+            .filter(l -> l.itemKey().equals(key) && l.tradeable() && (self == null || !l.seller().equalsIgnoreCase(self)))
+            .mapToDouble(Listing::unitPrice).min().orElse(-1);
+
+        queueStockSales(mc);
+
         FlipPlanner.Limits l = plan.limits();
         FlipPlanner.Result result = FlipPlanner.plan(offers, key, new FlipPlanner.Limits(l.minProfitPercent(), l.maxPerBuy(),
-            budgetLeft - spent, l.minOthers(), l.self()));
-        String name = item.getName().getString();
+            budgetLeft - spent, l.minOthers(), self));
 
         if (result.plan() == null) {
-            say.accept(name + ": " + result.reason());
-            nextItem(mc);
+            say.accept(name() + " (Auktionshaus): " + result.reason());
+            afterAuctions(mc);
             return;
         }
 
         FlipPlanner.Plan p = result.plan();
         if (!plan.live()) {
             say.accept("Probelauf - wuerde " + p.describe());
-            nextItem(mc);
+            afterAuctions(mc);
             return;
         }
 
         // Kurz vor dem Klick noch einmal: liegt dort wirklich genau dieses Angebot?
         Slot slot = handled.getScreenHandler().getSlot(p.slot());
-        Listing now2 = GuiParser.parseListing(ItemRecognizer.snapshot(slot.id, slot.getStack()), now);
-        if (now2 == null || !now2.itemKey().equals(key) || now2.count() != p.listing().count()
-            || Math.abs(now2.price() - p.listing().price()) > 0.5 || !now2.seller().equalsIgnoreCase(p.listing().seller())) {
-            say.accept(name + ": Angebot hat sich gerade geaendert - naechster Versuch im naechsten Durchgang.");
-            nextItem(mc);
+        Listing again = GuiParser.parseListing(snapshot(slot), now);
+        if (again == null || !again.itemKey().equals(key) || again.count() != p.listing().count()
+            || Math.abs(again.price() - p.listing().price()) > 0.5 || !again.seller().equalsIgnoreCase(p.listing().seller())) {
+            say.accept(name() + ": Angebot hat sich gerade geaendert.");
+            afterAuctions(mc);
             return;
         }
 
@@ -321,48 +551,72 @@ public final class FlipRun {
         countBefore = count(mc, key);
         say.accept("Kaufe: " + p.describe());
         phase = Phase.BUY_CLICKED;
-        click(mc, handled, slot);
+        click(mc, handled, slot, 0);
     }
 
-    // ------------------------------------------------------------------ Kaufen
+    /** Abgeholten Bestand dieses Items zum Verkauf einreihen - knapp unter dem billigsten Angebot. */
+    private void queueStockSales(MinecraftClient mc) {
+        int stock = Math.min(memory.stock().getOrDefault(key, 0), count(mc, key));
+        if (stock <= 0) return;
+        if (cheapestOther <= 0) {
+            say.accept(name() + ": " + stock + " Stueck auf Lager, aber kein Vergleichsangebot - bleibt liegen.");
+            return;
+        }
 
-    /** Das Menue nach dem Klick aufs Angebot: Bestaetigung suchen - oder erkennen, dass es weg ist. */
-    private void confirm(MinecraftClient mc, HandledScreen<?> handled) {
-        List<SlotSnapshot> slots = MarketScanner.read(handled);
+        int max = item.getMaxCount();
+        double unit = cheapestOther * (1 - FlipPlanner.UNDERCUT);
+        while (stock > 0) {
+            int n = Math.min(max, stock);
+            long price = (long) Math.floor(unit * n);
+            if (price < 1) break;
+            sells.add(new SellJob(key, n, price, true));
+            stock -= n;
+        }
+    }
 
-        // Wieder eine Auktionsseite: das Angebot war schon weg (oder der Klick hat nichts ausgeloest)
+    /** Nach dem Auktionshaus: erst einstellen, was ansteht, dann die Order. */
+    private void afterAuctions(MinecraftClient mc) {
+        if (!sells.isEmpty()) {
+            startSelling(mc);
+            return;
+        }
+        orderStep(mc);
+    }
+
+    private void buyConfirm(MinecraftClient mc, HandledScreen<?> handled) {
+        List<SlotSnapshot> slots = ItemRecognizer.menu(handled);
+        record(handled);
+
         ParsedPage page = GuiParser.parse(slots, System.currentTimeMillis());
         if (page.kind() == ParsedPage.Kind.AUCTIONS && page.listings().size() > 1) {
             say.accept("Angebot war schon weg - nichts gekauft.");
             buying = null;
-            nextItem(mc);
+            afterAuctions(mc);
             return;
         }
 
-        String key = buying.listing().itemKey();
         boolean showsItem = slots.stream().anyMatch(s -> key.equals(s.itemKey()) && s.count() == buying.listing().count());
-        Slot button = confirmButton(handled);
+        Slot button = confirmButton(handled, "kauf", "bestätig", "bestaetig", "confirm");
         if (button == null || !showsItem) {
-            stop(mc, "unbekanntes Menue nach dem Klick aufs Angebot - nichts gekauft. Einmal von Hand kaufen, mit record-gui beim Market Trader an - dann laesst sich der echte Ablauf einbauen.");
+            stop(mc, "unbekanntes Menue nach dem Klick aufs Angebot - nichts gekauft. Es liegt jetzt in coconut/market/gui.");
             return;
         }
 
-        // Steht im Bestaetigungs-Menue ein Preis, muss er zum Angebot passen
         for (SlotSnapshot s : slots) {
             for (String line : s.lore()) {
                 String t = line.trim();
                 if (!t.toLowerCase(Locale.ROOT).startsWith("preis:")) continue;
                 double shown = Money.parse(t.substring(6));
                 if (shown > 0 && shown > buying.listing().price() + 0.5) {
-                    stop(mc, "Bestaetigung zeigt einen hoeheren Preis (" + Money.format(shown) + ") - abgebrochen, nichts gekauft.");
+                    stop(mc, "Bestaetigung zeigt einen hoeheren Preis (" + Money.format(shown) + ") - nichts gekauft.");
                     return;
                 }
             }
         }
 
-        phase = Phase.CONFIRMED;
+        phase = Phase.BUY_CONFIRMED;
         timeout = ARRIVAL_TIMEOUT;
-        click(mc, handled, button);
+        clickRaw(mc, handled, button, 0);
     }
 
     private void waitForArrival(MinecraftClient mc) {
@@ -371,97 +625,320 @@ public final class FlipRun {
             return;
         }
         if (--timeout > 0) return;
-
         stop(mc, "bestaetigt, aber die Ware kam nicht ins Inventar. Schau unter /ah -> \"Deine Auktionen\" -> Gekaufte nach.");
     }
 
     private boolean arrived(MinecraftClient mc) {
-        return buying != null && count(mc, buying.listing().itemKey()) >= countBefore + buying.listing().count();
+        return buying != null && count(mc, key) >= countBefore + buying.listing().count();
     }
 
     private void bought(MinecraftClient mc) {
         spent += buying.listing().price();
         expectedProfit += buying.profit();
         say.accept(String.format(Locale.ROOT, "Gekauft fuer %s.", Money.format(buying.listing().price())));
-
-        phase = Phase.CLOSE_FOR_SELL;
-        wait = AFTER_CLOSE;
-        if (mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+        sells.addFirst(new SellJob(key, buying.listing().count(), buying.resaleTotal(), false));
+        buying = null;
+        startSelling(mc);
     }
 
     // ------------------------------------------------------------------ Einstellen
 
-    /** Die gekaufte Ware in die Hand nehmen - in den aktuellen Hotbar-Platz. */
-    private void hold(MinecraftClient mc) {
-        String key = buying.listing().itemKey();
-        sellAmount = buying.listing().count();
+    private void startSelling(MinecraftClient mc) {
+        phase = Phase.SELL_CLOSE;
+        wait = AFTER_CLOSE;
+        if (mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+    }
 
-        FindItemResult found = InvUtils.find(stack -> key.equals(ItemRecognizer.key(stack)) && ItemRecognizer.tradeable(stack));
-        if (!found.found()) {
-            stop(mc, "gekaufte Ware nicht mehr im Inventar - nicht eingestellt.");
+    private void hold(MinecraftClient mc) {
+        selling = sells.poll();
+        if (selling == null) {
+            orderStep(mc);
             return;
         }
 
-        if (found.isHotbar()) {
-            mc.player.getInventory().setSelectedSlot(found.slot());
-        } else {
-            InvUtils.move().from(found.slot()).toHotbar(mc.player.getInventory().getSelectedSlot());
+        String k = selling.key();
+        sellAmount = selling.amount();
+        FindItemResult found = InvUtils.find(stack -> k.equals(ItemRecognizer.key(stack)) && ItemRecognizer.tradeable(stack));
+        if (!found.found()) {
+            say.accept("Einstellen: Ware nicht mehr im Inventar.");
+            dropSells(k);
+            nextSell(mc);
+            return;
         }
 
-        // Liegt weniger in der Hand, als gekauft wurde (auf mehrere Plaetze verteilt), einen Stapel nachlegen
+        if (found.isHotbar()) mc.player.getInventory().setSelectedSlot(found.slot());
+        else InvUtils.move().from(found.slot()).toHotbar(mc.player.getInventory().getSelectedSlot());
+
         ItemStack hand = mc.player.getMainHandStack();
-        if (key.equals(ItemRecognizer.key(hand)) && hand.getCount() < sellAmount && hand.getCount() < hand.getMaxCount()) {
+        if (k.equals(ItemRecognizer.key(hand)) && hand.getCount() < sellAmount && hand.getCount() < hand.getMaxCount()) {
             int selected = mc.player.getInventory().getSelectedSlot();
             for (int i = 0; i < 36; i++) {
-                ItemStack other = mc.player.getInventory().getStack(i);
-                if (i == selected || !key.equals(ItemRecognizer.key(other))) continue;
+                if (i == selected || !k.equals(ItemRecognizer.key(mc.player.getInventory().getStack(i)))) continue;
                 InvUtils.move().from(i).toHotbar(selected);
                 break;
             }
         }
 
-        phase = Phase.HOLD;
+        phase = Phase.SELL_HOLD;
         wait = 3;
     }
 
     private void sell(MinecraftClient mc) {
-        String key = buying.listing().itemKey();
         ItemStack hand = mc.player.getMainHandStack();
-        if (!key.equals(ItemRecognizer.key(hand))) {
-            stop(mc, "gekaufte Ware nicht in der Hand - nicht eingestellt.");
+        if (!selling.key().equals(ItemRecognizer.key(hand))) {
+            say.accept("Einstellen: Ware nicht in der Hand - uebersprungen.");
+            dropSells(selling.key());
+            nextSell(mc);
             return;
         }
 
         int amount = Math.min(sellAmount, hand.getCount());
-        // Nur ein Teil in der Hand: der Preis anteilig, damit das Stueck gleich viel kostet
-        sellPrice = amount == buying.listing().count() ? buying.resaleTotal()
-            : (long) Math.floor((double) buying.resaleTotal() * amount / buying.listing().count());
+        long price = amount == selling.amount() ? selling.price() : (long) Math.floor((double) selling.price() * amount / selling.amount());
         sellAmount = amount;
-        countBefore = count(mc, key);
+        countBefore = count(mc, selling.key());
 
-        mc.getNetworkHandler().sendChatCommand("ah sell " + sellPrice + " " + amount);
-        say.accept(String.format(Locale.ROOT, "/ah sell %d %d (%s)", sellPrice, amount, Money.format(sellPrice)));
+        mc.getNetworkHandler().sendChatCommand("ah sell " + price + " " + amount);
+        say.accept(String.format(Locale.ROOT, "/ah sell %d %d (%s)", price, amount, Money.format(price)));
         phase = Phase.SELL_SENT;
         timeout = SELL_TIMEOUT;
     }
 
     private void waitForSale(MinecraftClient mc) {
-        if (count(mc, buying.listing().itemKey()) <= countBefore - sellAmount) {
+        if (count(mc, selling.key()) <= countBefore - sellAmount) {
+            if (selling.fromStock()) {
+                memory.stock().computeIfPresent(selling.key(), (k, v) -> v - sellAmount > 0 ? v - sellAmount : null);
+                memory.save();
+            }
             say.accept("Eingestellt.");
-            buying = null;
-            nextItem(mc);
+            nextSell(mc);
             return;
         }
         if (--timeout > 0) return;
 
-        stop(mc, "Einstellen hat nicht geklappt - die Ware liegt im Inventar.");
+        say.accept("Einstellen hat nicht geklappt (Limit an Auktionen erreicht?) - Ware bleibt im Inventar.");
+        dropSells(selling.key());
+        nextSell(mc);
+    }
+
+    private void nextSell(MinecraftClient mc) {
+        selling = null;
+        phase = Phase.SELL_HOLD;
+        wait = 4;
+        if (sells.isEmpty()) {
+            orderStep(mc);
+            return;
+        }
+        hold(mc);
+    }
+
+    private void dropSells(String k) {
+        sells.removeIf(j -> j.key().equals(k));
+    }
+
+    // ------------------------------------------------------------------ 3. Order
+
+    private void orderStep(MinecraftClient mc) {
+        if (!plan.orders()) {
+            nextItem(mc);
+            return;
+        }
+        if (!ordersKnown) {
+            say.accept(name() + ": eigene Orders unbekannt (Abholen kam nicht durch) - keine neue Order.");
+            nextItem(mc);
+            return;
+        }
+        if (openOrders.contains(key)) {
+            say.accept(name() + ": eigene Order laeuft noch.");
+            nextItem(mc);
+            return;
+        }
+        clicks = 0;
+        command(mc, "order " + queries.get(Math.min(queryIndex, queries.size() - 1)), Phase.ORDER_SEARCH);
+    }
+
+    private void orderMenu(MinecraftClient mc, HandledScreen<?> handled) {
+        Slot filter = findButton(handled, "filter");
+        String sort = filter == null ? "" : GuiParser.marked(snapshot(filter).lore()).toLowerCase(Locale.ROOT);
+        if (filter != null && !sort.isEmpty() && !sort.contains("geld pro item") && clicks < MAX_FILTER_CLICKS) {
+            clicks++;
+            click(mc, handled, filter, 0);
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        List<BuyOrder> orders = new ArrayList<>();
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+            BuyOrder o = GuiParser.parseOrder(s, now);
+            if (o != null) orders.add(o);
+            GuiParser.OwnOrder own = GuiParser.parseOwnOrder(s);
+            if (own != null && own.itemKey().equals(key) && own.delivered() < own.target()) openOrders.add(key);
+        }
+        if (openOrders.contains(key)) {
+            say.accept(name() + ": eigene Order laeuft noch.");
+            nextItem(mc);
+            return;
+        }
+
+        FlipPlanner.Limits l = plan.limits();
+        OrderPlanner.Result result = OrderPlanner.plan(auctions, orders, key, item.getMaxCount(),
+            new FlipPlanner.Limits(l.minProfitPercent(), l.maxPerBuy(), budgetLeft - spent, l.minOthers(), l.self()));
+        if (result.plan() == null) {
+            say.accept(name() + " (Order): " + result.reason());
+            nextItem(mc);
+            return;
+        }
+
+        OrderPlanner.Plan p = result.plan();
+        if (!plan.live()) {
+            say.accept("Probelauf - wuerde " + p.describe(name()));
+            nextItem(mc);
+            return;
+        }
+
+        Slot create = findButton(handled, "order erstellen");
+        if (create == null) {
+            record(handled);
+            say.accept(name() + ": Knopf \"Order erstellen\" nicht gefunden.");
+            nextItem(mc);
+            return;
+        }
+
+        ordering = p;
+        pickSearched = false;
+        say.accept("Gebe auf: " + p.describe(name()));
+        phase = Phase.CREATE_PICK;
+        click(mc, handled, create, 0);
+    }
+
+    /** Item-Auswahl beim Erstellen: das Item anklicken, sonst erst suchen. */
+    private void pick(MinecraftClient mc, HandledScreen<?> handled) {
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+            if (!key.equals(s.itemKey())) continue;
+            // "Klicken, um auszuwählen" - auch als "auszuwaehlen"
+            if (s.lore().stream().noneMatch(line -> line.toLowerCase(Locale.ROOT).contains("wählen") || line.toLowerCase(Locale.ROOT).contains("waehlen"))) continue;
+
+            signIndex = 0;
+            phase = Phase.CREATE_SIGN;
+            expectScreen(handled);
+            clickRaw(mc, handled, handled.getScreenHandler().getSlot(s.slot()), 0);
+            return;
+        }
+
+        Slot search = findButton(handled, "suche");
+        if (pickSearched || search == null) {
+            record(handled);
+            say.accept(name() + ": in der Item-Auswahl nicht gefunden - keine Order.");
+            closeAny(mc);
+            nextItem(mc);
+            return;
+        }
+        pickSearched = true;
+        phase = Phase.CREATE_SEARCH_SIGN;
+        expectScreen(handled);
+        clickRaw(mc, handled, search, 0);
+    }
+
+    private void searchSign(MinecraftClient mc, AbstractSignEditScreen sign) {
+        write(sign, queries.getFirst());
+        phase = Phase.CREATE_PICK;
+        expectScreen(sign);
+        sign.close();
+    }
+
+    /** Ein Schild beim Order-Erstellen: Menge oder Preis eintragen. */
+    private void orderSign(MinecraftClient mc, AbstractSignEditScreen sign) {
+        String[] lines = ((AbstractSignEditScreenAccessor) sign).coconut$getMessages();
+        String text = String.join(" | ", lines);
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (signIndex == 0) GuiRecorder.recordOther(sign, guiFolder);
+
+        boolean price;
+        if (lower.contains("preis")) price = true;
+        else if (lower.contains("menge") || lower.contains("anzahl") || lower.contains("stück") || lower.contains("stueck")) price = false;
+        else price = signIndex == 0 == memory.priceSignFirst();
+
+        String value = price ? OrderPlanner.signText(ordering.unitPrice()) : Integer.toString(ordering.amount());
+        say.accept(String.format(Locale.ROOT, "Schild %d (\"%s\") -> %s %s", signIndex + 1, text.trim(), price ? "Preis" : "Menge", value));
+        write(sign, value);
+
+        signIndex++;
+        phase = signIndex >= 2 ? Phase.CREATE_CONFIRM : Phase.CREATE_SIGN;
+        expectScreen(sign);
+        sign.close();
+    }
+
+    /**
+     * In die erste Zeile schreiben - dort tippt man bei Schild-Eingaben; darunter stehen die
+     * Hinweise des Servers. Nicht "die erste leere Zeile": steht dort noch Text vom letzten Schild
+     * (der Server schickt den neuen Text manchmal erst nach dem Oeffnen), landete der Wert sonst
+     * in Zeile 2, und der Server liest Zeile 1.
+     */
+    private static void write(AbstractSignEditScreen sign, String value) {
+        ((AbstractSignEditScreenAccessor) sign).coconut$getMessages()[0] = value;
+    }
+
+    private void orderConfirm(MinecraftClient mc, HandledScreen<?> handled) {
+        record(handled);
+        long amount = -1;
+        double unit = -1;
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+            for (String raw : s.lore()) {
+                String line = raw.trim();
+                Matcher m;
+                if ((m = AMOUNT_LINE.matcher(line)).find()) amount = (long) Money.parse(m.group(1));
+                else if ((m = UNIT_LINE.matcher(line)).find()) unit = Money.parse(m.group(1));
+            }
+        }
+
+        Slot place = findButton(handled, "order aufgeben");
+        boolean amountOk = amount == ordering.amount();
+        boolean priceOk = Math.abs(unit - ordering.unitPrice()) < 0.011;
+
+        if (place != null && amountOk && priceOk) {
+            chatOrderCreated = false;
+            phase = Phase.CREATE_PLACED;
+            timeout = PLACED_TIMEOUT;
+            clickRaw(mc, handled, place, 0);
+            return;
+        }
+
+        // Vertauscht: nicht aufgeben, beim naechsten Mal andersherum
+        boolean swapped = amount == (long) Math.floor(ordering.unitPrice()) && Math.abs(unit - ordering.amount()) < 0.011;
+        closeAny(mc);
+        if (swapped) {
+            memory.setPriceSignFirst(!memory.priceSignFirst());
+            memory.save();
+            say.accept(name() + ": Menge und Preis waren vertauscht - nichts aufgegeben, naechstes Mal andersherum.");
+            nextItem(mc);
+            return;
+        }
+        stop(mc, String.format(Locale.ROOT, "Bestaetigung passt nicht (Anzahl %d, Preis %s statt %d zu %s) - nichts aufgegeben.",
+            amount, Money.format(unit), ordering.amount(), Money.format(ordering.unitPrice())));
+    }
+
+    private void waitForPlaced(MinecraftClient mc) {
+        if (chatOrderCreated) {
+            spent += ordering.totalCost();
+            expectedProfit += ordering.profit();
+            openOrders.add(key);
+            say.accept(String.format(Locale.ROOT, "Order aufgegeben: %dx %s zu %s.", ordering.amount(), name(), Money.format(ordering.unitPrice())));
+            nextItem(mc);
+            return;
+        }
+        if (--timeout > 0) return;
+        stop(mc, "keine Meldung \"Order erstellt\" - pruefe /order, ob die Order entstanden ist.");
     }
 
     // ------------------------------------------------------------------ Helfer
 
+    private String name() {
+        return item == null ? "?" : item.getName().getString();
+    }
+
     private void stop(MinecraftClient mc, String why) {
+        if (mc.currentScreen instanceof HandledScreen<?> h) record(h);
         say.accept("Gestoppt: " + why);
-        if (mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+        closeAny(mc);
         finish(mc, Outcome.STOP);
     }
 
@@ -473,23 +950,56 @@ public final class FlipRun {
         screen = null;
         awaitingReplacementOf = null;
         buying = null;
+        ordering = null;
+        selling = null;
+        sells.clear();
+    }
+
+    private void closeAny(MinecraftClient mc) {
+        if (mc.player == null) return;
+        if (mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+        else if (mc.currentScreen instanceof AbstractSignEditScreen sign) sign.close();
     }
 
     private void command(MinecraftClient mc, String command, Phase next) {
         phase = next;
-        screen = null;
-        awaitingReplacementOf = mc.currentScreen;
-        timeout = MENU_TIMEOUT;
+        expectScreen(mc.currentScreen);
         mc.getNetworkHandler().sendChatCommand(command);
     }
 
-    private void click(MinecraftClient mc, HandledScreen<?> handled, Slot slot) {
-        awaitingReplacementOf = handled;
+    /** Ab jetzt zaehlt erst ein Bildschirm, der {@code old} ersetzt. */
+    private void expectScreen(Screen old) {
+        screen = null;
+        awaitingReplacementOf = old;
         timeout = MENU_TIMEOUT;
-        mc.interactionManager.clickSlot(handled.getScreenHandler().syncId, slot.id, 0, SlotActionType.PICKUP, mc.player);
     }
 
-    /** Wie viel von dem Item im eigenen Inventar liegt (ohne Ruestung). */
+    /** Das aktuelle Menue neu lesen, sobald es steht - auch wenn es dasselbe bleibt. */
+    private void reread(Phase next) {
+        phase = next;
+        screen = null;
+        awaitingReplacementOf = null;
+        timeout = MENU_TIMEOUT;
+    }
+
+    /** Klick auf einen Knopf, der ein neues Menue oeffnet. */
+    private void click(MinecraftClient mc, HandledScreen<?> handled, Slot slot, int button) {
+        expectScreen(handled);
+        clickRaw(mc, handled, slot, button);
+    }
+
+    private static void clickRaw(MinecraftClient mc, HandledScreen<?> handled, Slot slot, int button) {
+        mc.interactionManager.clickSlot(handled.getScreenHandler().syncId, slot.id, button, SlotActionType.PICKUP, mc.player);
+    }
+
+    private void record(HandledScreen<?> handled) {
+        GuiRecorder.record(handled, guiFolder);
+    }
+
+    private static SlotSnapshot snapshot(Slot slot) {
+        return ItemRecognizer.snapshot(slot.id, slot.getStack());
+    }
+
     private static int count(MinecraftClient mc, String key) {
         int n = 0;
         PlayerInventory inv = mc.player.getInventory();
@@ -502,25 +1012,27 @@ public final class FlipRun {
         return n;
     }
 
-    private static Slot findButton(HandledScreen<?> handled, String... names) {
+    private static int freeSlots(MinecraftClient mc) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isEmpty()) n++;
+        return n;
+    }
+
+    private static Slot findButton(HandledScreen<?> handled, String name) {
         for (Slot slot : handled.getScreenHandler().slots) {
             if (slot.inventory instanceof PlayerInventory || slot.getStack().isEmpty()) continue;
-            String name = ItemRecognizer.plain(slot.getStack().getName()).trim().toLowerCase(Locale.ROOT);
-            for (String wanted : names) if (name.equals(wanted)) return slot;
+            if (ItemRecognizer.plain(slot.getStack().getName()).trim().toLowerCase(Locale.ROOT).equals(name)) return slot;
         }
         return null;
     }
 
-    /**
-     * Der Knopf, der den Kauf bestaetigt: Name mit "kauf" oder "bestätig"/"bestaetig" oder
-     * "confirm" - und nie einer, der abbricht oder zurueckgeht.
-     */
-    private static Slot confirmButton(HandledScreen<?> handled) {
+    /** Ein Knopf, dessen Name eines der Woerter enthaelt - nie einer, der abbricht oder zurueckgeht. */
+    private static Slot confirmButton(HandledScreen<?> handled, String... words) {
         for (Slot slot : handled.getScreenHandler().slots) {
             if (slot.inventory instanceof PlayerInventory || slot.getStack().isEmpty()) continue;
             String name = ItemRecognizer.plain(slot.getStack().getName()).trim().toLowerCase(Locale.ROOT);
             if (name.contains("abbrech") || name.contains("zurück") || name.contains("zurueck") || name.contains("cancel")) continue;
-            if (name.contains("kauf") || name.contains("bestätig") || name.contains("bestaetig") || name.contains("confirm")) return slot;
+            for (String w : words) if (name.contains(w)) return slot;
         }
         return null;
     }

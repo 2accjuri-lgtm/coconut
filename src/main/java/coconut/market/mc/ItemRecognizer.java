@@ -64,7 +64,17 @@ public final class ItemRecognizer {
             tradeable(stack), plain(stack.getName()), List.copyOf(lore));
     }
 
-    static String plain(Text text) {
+    /** Nur die Plaetze des Menues, nicht das eigene Inventar darunter. */
+    public static List<SlotSnapshot> menu(net.minecraft.client.gui.screen.ingame.HandledScreen<?> screen) {
+        List<SlotSnapshot> slots = new ArrayList<>();
+        for (net.minecraft.screen.slot.Slot slot : screen.getScreenHandler().slots) {
+            if (slot.inventory instanceof net.minecraft.entity.player.PlayerInventory || slot.getStack().isEmpty()) continue;
+            slots.add(snapshot(slot.id, slot.getStack()));
+        }
+        return slots;
+    }
+
+    public static String plain(Text text) {
         String s = Formatting.strip(text.getString());
         return s == null ? "" : s;
     }

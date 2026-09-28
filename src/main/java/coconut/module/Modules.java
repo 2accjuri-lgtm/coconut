@@ -89,7 +89,6 @@ public class Modules {
         register(new coconut.modules.macros.DonutAHSeller());
         register(new coconut.modules.macros.AutoText());
         register(new coconut.modules.macros.SellMacro());
-        register(new coconut.modules.macros.MarketTrader());
         register(new coconut.modules.macros.AhFlip());
 
         // --- Fun

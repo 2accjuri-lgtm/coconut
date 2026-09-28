@@ -61,44 +61,4 @@ final class Fixtures {
         return new ParsedPage(ParsedPage.Kind.ORDERS, List.of(), List.copyOf(orders), ParsedPage.Sort.UNKNOWN,
             ParsedPage.StackFilter.UNKNOWN, 0, 0, now);
     }
-
-    // ------------------------------------------------------------------ Ein simulierter Markt
-
-    /**
-     * Ein Item, das gleichmaessig gehandelt wird: alle {@code stepMinutes} Minuten wird geschaut
-     * (erste Seite, niedrigster Preis). Dazwischen werden die {@code soldPerStep} billigsten
-     * Stacks gekauft und durch neue zum selben Preis ersetzt; die hoechste Order bekommt
-     * {@code fillPerStep} Stueck geliefert.
-     */
-    static void simulate(MarketHistory history, String key, double stackPrice, double priceStepPerListing,
-                         int listings, int soldPerStep, double topOrderUnit, long fillPerStep,
-                         int steps, long stepMinutes) {
-        List<Listing> pool = new ArrayList<>();
-        int seller = 0;
-        for (int i = 0; i < listings; i++) {
-            pool.add(listing(key, 64, stackPrice + i * priceStepPerListing, "S" + seller++, T0 + 20 * HOUR + i * MINUTE, T0));
-        }
-
-        long delivered = 0;
-        for (int step = 0; step < steps; step++) {
-            long now = T0 + step * stepMinutes * MINUTE;
-
-            List<Listing> page = new ArrayList<>();
-            for (Listing l : pool) page.add(listing(key, l.count(), l.price(), l.seller(), l.expiresAt(), now));
-            page.sort((a, b) -> Double.compare(a.price(), b.price()));
-            history.apply(auctions(now, ParsedPage.Sort.LOWEST_PRICE, 1, page));
-
-            history.apply(orders(now, List.of(
-                order(key, "Top", topOrderUnit, delivered, 100_000, now),
-                order(key, "Low", topOrderUnit * 0.9, 0, 5_000, now))));
-            delivered += fillPerStep;
-
-            // Bis zum naechsten Blick: die billigsten Stacks gehen weg, neue kommen zum selben Preis
-            pool.sort((a, b) -> Double.compare(a.price(), b.price()));
-            for (int i = 0; i < soldPerStep && !pool.isEmpty(); i++) {
-                Listing sold = pool.remove(0);
-                pool.add(listing(key, 64, sold.price(), "S" + seller++, now + 20 * HOUR, now));
-            }
-        }
-    }
 }
