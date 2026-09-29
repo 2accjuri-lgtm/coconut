@@ -63,7 +63,7 @@ Netherit-Schwert Schärfe V, 16 Perlen (1 schon da), 64 Goldäpfel, 64 Obsidian,
 Steak ohne Preis.
 
 - Shop: Perlen (15 über `+10/+1`), Obsidian (`=64`), Totems; Goldäpfel übersprungen ($125 > $100) → AH.
-- AH: billigstes passendes Angebot (Schutz III für $9k und das eigene Angebot ignoriert, $25k zu teuer).
+- AH: billigstes passendes Angebot (Schutz III für $9k ignoriert, $25k zu teuer). Eigene Angebote werden übersprungen – im Test nicht ausgelöst.
 - Behalten: Brust angezogen, Schwert/Perlen/Äpfel auf Hotbar 1–3, Totem in der Nebenhand.
 - Shulker: eine Kiste dazugekauft ($10k), Kiste 1 = Obsidian, 2 Totems, 3 Tränke; Kiste 2 = Brust, Schwert,
   16 Perlen, 64 Äpfel, Totem. Beide abgebaut und aufgehoben – auch als die erste 3 Blöcke weit wegrutschte.
