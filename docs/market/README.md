@@ -23,6 +23,7 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
 | `max-price` | 1m | höchstens so viel Geld pro Kauf bzw. pro Order |
 | `budget` | 5m | höchstens so viel insgesamt, solange das Modul an ist (Orders mit Einzahlung) |
 | `max-auctions` | 10 | höchstens so viele eigene Angebote gleichzeitig im Auktionshaus |
+| `per-item` | 5 | so viele Angebote pro Ware und Durchgang auf einmal |
 | `pause` | 60 s | Abstand zwischen zwei Durchgängen |
 
 ## Waren mit Eigenschaften
@@ -56,6 +57,9 @@ Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strengt
    „Laufende Auktionen“, bis zu 3 Seiten) und stellt die Ansicht zurück auf „Alle Auktionen anzeigen“.
    Ist `max-auctions` erreicht, wird nichts eingestellt und nicht sofort gekauft – die Ware bleibt im
    Inventar (Bestand gemerkt), bis wieder Platz ist. Orders laufen weiter.
+   Zwischen zwei `/ah sell` liegen 2,5 s: HugoSMP verschluckt ein zweites `/ah sell` kurz nach dem ersten
+   ohne Meldung (Log 2026-09-29: 0,35 s danach – keine Antwort). Kommt trotzdem keine Antwort, versucht er
+   es nach 3 s noch einmal.
 2. **Je Item – Auktionshaus:** `/ah <name>` (ohne Treffer `/ah <id>`), Filter „Niedrigster Preis“.
    Lohnt ein Sofort-Flip → kaufen. Gekauftes und Bestand werden per `/ah sell <preis> <menge>`
    0,5 % unter dem billigsten fremden Angebot eingestellt, je Stack ein Angebot.

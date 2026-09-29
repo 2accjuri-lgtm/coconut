@@ -73,6 +73,15 @@ public final class FlipRun {
     private static final int SEARCH_TIMEOUT = 100;
     private static final int ARRIVAL_TIMEOUT = 100;
     private static final int SELL_TIMEOUT = 80;
+
+    /**
+     * Pause zwischen zwei {@code /ah sell}. HugoSMP verschluckt ein zweites /ah sell kurz nach dem
+     * ersten ohne jede Meldung (Log 2026-09-29: 0,35 s danach - keine Antwort).
+     */
+    private static final int SELL_GAP = 50;
+
+    /** Kam auf /ah sell nichts, so lange warten und es noch einmal versuchen. */
+    private static final int SELL_RETRY_WAIT = 60;
     private static final int COLLECT_TIMEOUT = 60;
     private static final int PLACED_TIMEOUT = 80;
     private static final int AFTER_CLOSE = 6;
@@ -109,7 +118,7 @@ public final class FlipRun {
 
     /** Was ein Durchgang tun soll. */
     public record Plan(List<ItemSpec> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks,
-                       int maxAuctions) {}
+                       int maxAuctions, int perItem) {}
 
     /** Ein Angebot, das eingestellt werden soll; {@code fromStock}: aus abgeholten Order-Lieferungen. */
     private record SellJob(String key, int amount, long price, boolean fromStock) {}
@@ -176,6 +185,7 @@ public final class FlipRun {
     private final Deque<SellJob> sells = new ArrayDeque<>();
     private SellJob selling;
     private int sellAmount;
+    private int sellRetries;
 
     // Order
     private OrderPlanner.Plan ordering;
@@ -813,7 +823,8 @@ public final class FlipRun {
 
         int max = item.maxCount();
         double unit = cheapestOther * (1 - FlipPlanner.UNDERCUT);
-        while (stock > 0) {
+        int jobs = 0;
+        while (stock > 0 && jobs++ < plan.perItem()) {
             int n = Math.min(max, stock);
             long price = (long) Math.floor(unit * n);
             if (price < 1) break;
@@ -966,26 +977,38 @@ public final class FlipRun {
                 memory.save();
             }
             activeAuctions++;
+            sellRetries = 0;
             say.accept("Eingestellt.");
             nextSell(mc);
             return;
         }
         if (--timeout > 0) return;
 
-        say.accept("Einstellen hat nicht geklappt (Limit an Auktionen erreicht?) - Ware bleibt im Inventar.");
+        // Keine Antwort: der Server nimmt kurz hintereinander kein zweites /ah sell - warten, nochmal
+        if (sellRetries < 1) {
+            sellRetries++;
+            note.accept("Keine Antwort auf /ah sell - neuer Versuch in 3 s.");
+            sells.addFirst(selling);
+            selling = null;
+            phase = Phase.SELL_CLOSE;
+            wait = SELL_RETRY_WAIT;
+            return;
+        }
+        sellRetries = 0;
+        say.accept("Einstellen hat auch im zweiten Versuch nicht geklappt - Ware bleibt im Inventar (Limit des Servers erreicht?).");
         dropSells(selling.key());
         nextSell(mc);
     }
 
     private void nextSell(MinecraftClient mc) {
         selling = null;
-        phase = Phase.SELL_HOLD;
-        wait = 4;
         if (sells.isEmpty()) {
             orderStep(mc);
             return;
         }
-        hold(mc);
+        // Erst nach der Pause das naechste /ah sell - SELL_CLOSE wartet und nimmt dann den naechsten Auftrag
+        phase = Phase.SELL_CLOSE;
+        wait = SELL_GAP;
     }
 
     private void dropSells(String k) {
