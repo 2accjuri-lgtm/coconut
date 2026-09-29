@@ -70,6 +70,7 @@ public class Modules {
         register(new coconut.modules.combat.ElyProtect(), "General");
         register(new coconut.modules.combat.InventoryShield(), "General");
         register(new coconut.modules.combat.KeyPearl(), "General");
+        register(new coconut.modules.combat.SpearSwap(), "General");
         register(new coconut.modules.combat.PearlCatch(), "General");
         register(new coconut.modules.combat.ShieldBreaker(), "General");
 

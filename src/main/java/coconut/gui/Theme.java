@@ -227,6 +227,15 @@ public class Theme {
         return MinecraftClient.getInstance().textRenderer;
     }
 
+    /**
+     * Die gespeicherten Text-Objekte verwerfen. Minecraft merkt sich in jedem Text-Objekt die
+     * fertig zerlegte Schrift - wer beim Zerlegen etwas ersetzt (Name Protect), muss danach
+     * neue Objekte bekommen, sonst bleibt in der GUI der alte Name stehen. Nur im Render-Thread.
+     */
+    public static void clearTextCache() {
+        textCache.clear();
+    }
+
     public static Text ui(String text) {
         Text cached = textCache.get(text);
         if (cached != null) return cached;

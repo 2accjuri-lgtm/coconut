@@ -102,12 +102,13 @@ public class NameProtect extends Module {
     }
 
     /**
-     * Der Chat zerlegt jede Nachricht beim Eintreffen einmal in fertige Zeilen. Ohne neues
-     * Zerlegen stuenden in alten Nachrichten noch die alten Namen.
+     * Der Chat zerlegt jede Nachricht beim Eintreffen einmal in fertige Zeilen, die Coconut-GUI
+     * haelt fertige Text-Objekte vor. Ohne neues Zerlegen stuenden dort noch die alten Namen.
      */
     private void refreshChat() {
         mc.execute(() -> {
             if (mc.inGameHud != null) mc.inGameHud.getChatHud().reset();
+            coconut.gui.Theme.clearTextCache();
         });
     }
 
