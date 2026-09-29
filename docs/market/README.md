@@ -56,6 +56,9 @@ Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strengt
    mit „Items abholen: n > 0“ klicken → dasselbe unter *Abgeschlossene Orders* → zurück auf
    *Alle Orders*. Was dabei ins Inventar kommt, wird als **Bestand** gemerkt
    (`coconut/market/flip-memory.tsv`) – nur dieser wird verkauft, nie andere eigene Items.
+   **Nur so viel wie gebraucht:** Liegt in der Order mehr bereit, als dieser Durchgang einstellen kann
+   (`per-item` × `per-auction`, abzüglich Bestand im Inventar), holt er über „Order bearbeiten“ →
+   „Abholseiten“ Item für Item nur diese Menge – der Rest bleibt in der Order. Sonst „Items abholen“ (alles).
    Danach zählt er einmal die eigenen **laufenden Angebote** (`/ah` → „Deine Auktionen“ →
    „Laufende Auktionen“, bis zu 3 Seiten) und stellt die Ansicht zurück auf „Alle Auktionen anzeigen“.
    Ist `max-auctions` erreicht, wird nichts eingestellt und nicht sofort gekauft – die Ware bleibt im
@@ -116,8 +119,11 @@ aufgegeben) und schreibt beim nächsten Mal andersherum (gemerkt in `flip-memory
 - Kauf im Auktionshaus: Bestätigungs-Menü mit „Kauf…“/„Bestätig…“-Knopf.
 - Was nach „Order abbrechen“ kommt (Bestätigung?).
 - `/ah sell <preis> <menge>`: der Preis gilt für das ganze Angebot.
+- Abholseiten (nur Bild vom 2026-09-29): Klick auf ein Item holt es – direkt ins Inventar oder auf den
+  Mauszeiger, beides wird abgefangen. Die Seite wird beim ersten Mal nach `gui/` aufgenommen. Holt der
+  Klick nichts, wird die Order in diesem Durchgang übersprungen.
 
-Alle vier sind so abgesichert, dass ein Irrtum nichts kostet: Er stoppt, überspringt oder stellt
+Alle sind so abgesichert, dass ein Irrtum nichts kostet: Er stoppt, überspringt oder stellt
 zu teuer statt zu billig ein. Nach dem ersten echten Durchgang die Aufnahmen in `gui/` ansehen.
 
 ## Getestet

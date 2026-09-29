@@ -98,7 +98,7 @@ public final class FlipRun {
 
     private enum Phase {
         IDLE,
-        COLLECT_OPEN, COLLECT_VIEW, COLLECT_EDIT, COLLECT_WAIT,
+        COLLECT_OPEN, COLLECT_VIEW, COLLECT_EDIT, COLLECT_WAIT, COLLECT_PAGES, COLLECT_TAKE,
         AH_COUNT, AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
         SELL_CLOSE, SELL_HOLD, SELL_SENT,
         ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED,
@@ -226,6 +226,16 @@ public final class FlipRun {
     /** "Offene Orders" wurde in dieser Sitzung schon einmal aufgenommen. */
     private boolean ownViewRecorded;
 
+    /** Abholseiten: wie viel von der Ware gebraucht wird, wie viel die Order bereithaelt. */
+    private int collectNeed;
+    private long collectAvailable;
+    private int collectTakes;
+    private int collectLast;
+    private boolean pagesRecorded;
+
+    /** In diesem Durchgang schon abgeholt (oder bewusst liegen gelassen) - nicht noch einmal. */
+    private final Set<String> collectDone = new HashSet<>();
+
     // Stornieren
     private String cancelKey;
     private boolean cancelClicked;
@@ -277,6 +287,7 @@ public final class FlipRun {
         views.add(VIEW_DONE);
         views.add(VIEW_ALL);
         collectClicks = 0;
+        collectDone.clear();
         clicks = 0;
         command(mc, "order", Phase.COLLECT_OPEN);
     }
@@ -327,6 +338,10 @@ public final class FlipRun {
             }
             case COLLECT_WAIT -> {
                 waitForCollect(mc);
+                return;
+            }
+            case COLLECT_TAKE -> {
+                waitForTake(mc);
                 return;
             }
             case SELL_CLOSE -> {
@@ -405,6 +420,7 @@ public final class FlipRun {
             case CANCEL_WAIT -> cancelAfterClick(mc, handled);
             case AH_COUNT -> countAuctions(mc, handled);
             case COLLECT_EDIT -> collectEdit(mc, handled);
+            case COLLECT_PAGES -> collectPages(mc, handled);
             case CANCEL_EDIT -> cancelEdit(mc, handled);
             default -> {
             }
@@ -417,6 +433,16 @@ public final class FlipRun {
             case COLLECT_OPEN, COLLECT_VIEW -> {
                 say.accept("Abholen uebersprungen: kein Order-Menue.");
                 startItems(mc);
+            }
+            case COLLECT_PAGES -> {
+                if (count(mc, collectKey) > collectBefore) {
+                    collected(mc);
+                } else {
+                    say.accept("Abholseiten: keine Seite geoeffnet - uebersprungen.");
+                    collectDone.add(collectKey);
+                    clicks = 0;
+                    command(mc, "order", Phase.COLLECT_VIEW);
+                }
             }
             case COLLECT_EDIT -> {
                 // Kein "Order bearbeiten" - vielleicht kam die Ware direkt
@@ -528,13 +554,21 @@ public final class FlipRun {
         }
 
         for (GuiParser.OwnOrder o : own) {
-            if (o.toCollect() <= 0) continue;
+            if (o.toCollect() <= 0 || collectDone.contains(o.itemKey())) continue;
             if (collectClicks >= MAX_COLLECT_CLICKS) break;
+            int need = collectNeed(mc, o.itemKey());
+            if (need <= 0) {
+                collectDone.add(o.itemKey());
+                note.accept("Abholen: " + o.itemKey() + " - genug im Inventar fuer diesen Durchgang, Rest bleibt in der Order.");
+                continue;
+            }
             if (freeSlots(mc) < 1) {
                 say.accept("Inventar voll - Abholen spaeter.");
                 break;
             }
             collectClicks++;
+            collectNeed = need;
+            collectAvailable = o.toCollect();
             collectKey = o.itemKey();
             collectBefore = count(mc, collectKey);
             collectScreen = handled;
@@ -554,6 +588,16 @@ public final class FlipRun {
     private void collectEdit(MinecraftClient mc, HandledScreen<?> handled) {
         if (count(mc, collectKey) > collectBefore) {
             collected(mc);
+            return;
+        }
+        // Liegt mehr bereit als gebraucht wird, nur so viel ueber die Abholseiten holen - sonst waere
+        // das Inventar voll mit einer Sorte (Nutzer 2026-09-29)
+        Slot pages = findButton(handled, "abholseiten");
+        if (pages != null && collectAvailable > collectNeed) {
+            collectTakes = 0;
+            collectLast = count(mc, collectKey);
+            phase = Phase.COLLECT_PAGES;
+            click(mc, handled, pages, 0);
             return;
         }
         Slot take = findButton(handled, "items abholen");
@@ -580,8 +624,101 @@ public final class FlipRun {
         startItems(mc);
     }
 
+    /**
+     * Abholseiten (Bild vom Nutzer 2026-09-29): oben die abholbaren Items, unten Knoepfe. Ein Klick
+     * auf ein Item holt es - so lange, bis genug da ist. Wie genau der Server den Klick behandelt
+     * (direkt ins Inventar oder erst auf den Mauszeiger), ist nicht belegt; beides wird abgefangen.
+     */
+    private void collectPages(MinecraftClient mc, HandledScreen<?> handled) {
+        if (!pagesRecorded) {
+            pagesRecorded = true;
+            record(handled);
+        }
+        int got = count(mc, collectKey) - collectBefore;
+        if (got >= collectNeed) {
+            collected(mc);
+            return;
+        }
+
+        int menuSize = handled.getScreenHandler().slots.size() - 36;
+        Slot item = null;
+        for (Slot slot : handled.getScreenHandler().slots) {
+            if (slot.inventory instanceof PlayerInventory || slot.getStack().isEmpty()) continue;
+            // Die unterste Reihe sind Knoepfe (Zurueck, Seiten, Droppen)
+            if (menuSize > 9 && slot.id >= menuSize - 9) continue;
+            if (collectKey.equals(ItemRecognizer.key(slot.getStack())) && ItemRecognizer.tradeable(slot.getStack())) {
+                item = slot;
+                break;
+            }
+        }
+        if (item == null || freeSlots(mc) < 1 || ++collectTakes > collectNeed + 5) {
+            if (item == null) note.accept("Abholseiten: keine " + collectKey + " mehr auf dieser Seite.");
+            else if (freeSlots(mc) < 1) say.accept("Inventar voll - Abholen spaeter.");
+            if (got > 0) {
+                collected(mc);
+            } else {
+                record(handled);
+                say.accept("Abholseiten: nichts geholt - uebersprungen (Seite liegt in coconut/market/gui).");
+                collectDone.add(collectKey);
+                clicks = 0;
+                command(mc, "order", Phase.COLLECT_VIEW);
+            }
+            return;
+        }
+
+        collectLast = count(mc, collectKey);
+        phase = Phase.COLLECT_TAKE;
+        timeout = COLLECT_TIMEOUT;
+        clickRaw(mc, handled, item, 0);
+    }
+
+    /** Nach dem Klick auf ein Item der Abholseite: landet es auf dem Mauszeiger, in einen freien Platz legen. */
+    private void waitForTake(MinecraftClient mc) {
+        if (mc.currentScreen instanceof HandledScreen<?> handled) {
+            ItemStack cursor = handled.getScreenHandler().getCursorStack();
+            if (!cursor.isEmpty() && collectKey.equals(ItemRecognizer.key(cursor))) {
+                for (Slot slot : handled.getScreenHandler().slots) {
+                    if (slot.inventory instanceof PlayerInventory && slot.getIndex() < 36 && slot.getStack().isEmpty()) {
+                        clickRaw(mc, handled, slot, 0);
+                        break;
+                    }
+                }
+                return;
+            }
+        }
+        if (count(mc, collectKey) > collectLast) {
+            // Seite neu lesen, dann das naechste Item
+            phase = Phase.COLLECT_PAGES;
+            screen = null;
+            awaitingReplacementOf = null;
+            timeout = MENU_TIMEOUT;
+            return;
+        }
+        if (--timeout > 0) return;
+
+        if (mc.currentScreen instanceof HandledScreen<?> h) record(h);
+        if (count(mc, collectKey) > collectBefore) {
+            collected(mc);
+            return;
+        }
+        say.accept("Abholseiten: Klick auf die Ware hat nichts ins Inventar gebracht - uebersprungen.");
+        collectDone.add(collectKey);
+        clicks = 0;
+        command(mc, "order", Phase.COLLECT_VIEW);
+    }
+
+    /** So viel von der Ware, wie dieser Durchgang einstellen kann ({@code per-item} x {@code per-auction}), abzueglich Lager im Inventar. */
+    private int collectNeed(MinecraftClient mc, String itemKey) {
+        int max = 64;
+        for (ItemSpec spec : plan.items()) if (spec.key().equals(itemKey)) max = spec.maxCount();
+        int perListing = Math.max(1, Math.min(max, plan.perAuction()));
+        int have = Math.min(memory.stock().getOrDefault(itemKey, 0), count(mc, itemKey));
+        return plan.perItem() * perListing - have;
+    }
+
     /** Ware ist da: als Bestand merken, dann zurueck in die Liste - dort kann noch mehr abzuholen sein. */
     private void collected(MinecraftClient mc) {
+        collectDone.add(collectKey);
         int got = count(mc, collectKey) - collectBefore;
         memory.stock().merge(collectKey, got, Integer::sum);
         memory.save();
