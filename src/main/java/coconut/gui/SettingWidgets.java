@@ -51,6 +51,7 @@ public class SettingWidgets {
         if (setting instanceof KeybindSetting s) return new Bind(s);
         if (setting instanceof ItemScaleSetting s) return new ItemScaleButton(s);
         if (setting instanceof coconut.setting.WareListSetting s) return new WareButton(s);
+        if (setting instanceof coconut.setting.KitSetting s) return new KitButton(s);
         if (isList(setting)) return new ListButton(setting);
         return new ReadOnly(setting);
     }
@@ -1027,6 +1028,26 @@ public class SettingWidgets {
         @Override
         protected void open() {
             Coconut.mc.setScreen(new WareEditScreen(setting, Coconut.mc.currentScreen));
+        }
+    }
+
+    /** Oeffnet den Kit-Editor (Platz, Menge, Hoechstpreis je Teil). */
+    private static class KitButton extends EditorButton {
+        private final coconut.setting.KitSetting setting;
+
+        KitButton(coconut.setting.KitSetting setting) {
+            super(setting);
+            this.setting = setting;
+        }
+
+        @Override
+        protected String summary() {
+            return setting.get().size() + (setting.get().size() == 1 ? " Teil" : " Teile");
+        }
+
+        @Override
+        protected void open() {
+            Coconut.mc.setScreen(new KitEditScreen(setting, Coconut.mc.currentScreen));
         }
     }
 

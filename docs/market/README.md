@@ -6,6 +6,8 @@ Parser (`GuiParser`), Angebote/Orders (`Listing`, `BuyOrder`), Geld (`Money`), d
 Entscheider (`FlipPlanner`, `OrderPlanner`) und der Ablauf im Spiel (`market/mc/FlipRun`).
 Menüaufbau und Belege: [GUI-Analyse](GUI-Analyse.md). Vorbild: [Corz-Vergleich](Corz-Vergleich.md).
 
+Kit zusammenkaufen (Shop + Auktionshaus, behalten oder in Shulker): siehe [Kit.md](Kit.md).
+
 ## Idee
 
 Im Auktionshaus liegen die Preise eng beieinander (Endkristall am 2026-09-28: alle 870k) – ein

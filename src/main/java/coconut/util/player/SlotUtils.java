@@ -108,7 +108,8 @@ public class SlotUtils {
         if (isHotbar(i)) {
             return 36 + i;
         } else if (isArmor(i)) {
-            return 5 + (i - 36);
+            // 36 Fuesse .. 39 Kopf; im Spielerinventar-Menue liegt Kopf auf 5, Fuesse auf 8
+            return 8 - (i - 36);
         } else {
             return i == 40 ? 45 : i;
         }

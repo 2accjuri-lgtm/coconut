@@ -334,7 +334,8 @@ public class AhFlip extends Module {
     private boolean ready(long now) {
         if (mc.currentScreen != null || Utils.typing() || mc.getNetworkHandler() == null) return false;
         if (now - lastInput < IDLE_BEFORE_MS || now - lastHurt < CALM_AFTER_DAMAGE_MS) return false;
-        return !Modules.isActive(SellMacro.class) && !Modules.isActive(HugoAHSeller.class) && !Modules.isActive(DonutAHSeller.class);
+        return !Modules.isActive(SellMacro.class) && !Modules.isActive(HugoAHSeller.class) && !Modules.isActive(DonutAHSeller.class)
+            && !Modules.isActive(KitBuyer.class);
     }
 
     private void say(String line) {
