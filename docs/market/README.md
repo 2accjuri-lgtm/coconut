@@ -119,6 +119,11 @@ aufgegeben) und schreibt beim nächsten Mal andersherum (gemerkt in `flip-memory
 - Kauf im Auktionshaus: Bestätigungs-Menü mit „Kauf…“/„Bestätig…“-Knopf.
 - Was nach „Order abbrechen“ kommt (Bestätigung?).
 - `/ah sell <preis> <menge>`: der Preis gilt für das ganze Angebot.
+- Verzauberte Items beim Order-Erstellen (nur Bild vom 2026-09-29): in der Item-Auswahl Rechtsklick
+  („Anpassungen bearbeiten“) → jedes gewünschte Verzauberungsbuch einmal anklicken (bei Bedarf „Nächste
+  Seite“) → das Item in der Knopfleiste muss genau die Verzauberungen zeigen → grüner Haken (Name unbekannt,
+  sonst der letzte Platz der Knopfleiste). Die Bestätigung vor „Order aufgeben“ muss das Item mit genau
+  diesen Verzauberungen zeigen, sonst wird nichts aufgegeben. Die Anpassungs-Seite wird einmal aufgenommen.
 - Abholseiten (nur Bild vom 2026-09-29): Klick auf ein Item holt es – direkt ins Inventar oder auf den
   Mauszeiger, beides wird abgefangen. Die Seite wird beim ersten Mal nach `gui/` aufgenommen. Holt der
   Klick nichts, wird die Order in diesem Durchgang übersprungen.

@@ -101,7 +101,7 @@ public final class FlipRun {
         COLLECT_OPEN, COLLECT_VIEW, COLLECT_EDIT, COLLECT_WAIT, COLLECT_PAGES, COLLECT_TAKE,
         AH_COUNT, AH_SEARCH, BUY_CLICKED, BUY_CONFIRMED,
         SELL_CLOSE, SELL_HOLD, SELL_SENT,
-        ORDER_SEARCH, CREATE_PICK, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED,
+        ORDER_SEARCH, CREATE_PICK, CREATE_ENCHANT, CREATE_SEARCH_SIGN, CREATE_SIGN, CREATE_CONFIRM, CREATE_PLACED,
         CANCEL_OPEN, CANCEL_VIEW, CANCEL_EDIT, CANCEL_WAIT
     }
 
@@ -225,6 +225,13 @@ public final class FlipRun {
 
     /** "Offene Orders" wurde in dieser Sitzung schon einmal aufgenommen. */
     private boolean ownViewRecorded;
+
+    /** Verzauberungs-Auswahl beim Order-Erstellen (Rechtsklick aufs Item). */
+    private final Set<String> enchantClicked = new HashSet<>();
+    private int enchantClicks;
+    private int enchantPages;
+    private String lastEnchantPage;
+    private boolean enchantRecorded;
 
     /** Abholseiten: wie viel von der Ware gebraucht wird, wie viel die Order bereithaelt. */
     private int collectNeed;
@@ -415,6 +422,7 @@ public final class FlipRun {
             case BUY_CLICKED -> buyConfirm(mc, handled);
             case ORDER_SEARCH -> orderMenu(mc, handled);
             case CREATE_PICK -> pick(mc, handled);
+            case CREATE_ENCHANT -> pickEnchantments(mc, handled);
             case CREATE_CONFIRM -> orderConfirm(mc, handled);
             case CANCEL_OPEN, CANCEL_VIEW -> cancelView(mc, handled);
             case CANCEL_WAIT -> cancelAfterClick(mc, handled);
@@ -492,7 +500,7 @@ public final class FlipRun {
                 endCancel(mc);
             }
             case BUY_CLICKED -> stop(mc, "nach dem Klick aufs Angebot kam kein Menue und keine Ware - nichts gekauft.");
-            case CREATE_PICK, CREATE_SIGN, CREATE_SEARCH_SIGN -> {
+            case CREATE_PICK, CREATE_ENCHANT, CREATE_SIGN, CREATE_SEARCH_SIGN -> {
                 say.accept(name() + ": Order-Erstellen kam nicht weiter (" + phase + ") - abgebrochen, nichts aufgegeben.");
                 closeAny(mc);
                 nextItem(mc);
@@ -1255,6 +1263,21 @@ public final class FlipRun {
 
     /** Item-Auswahl beim Erstellen: das Item anklicken, sonst erst suchen. */
     private void pick(MinecraftClient mc, HandledScreen<?> handled) {
+        // Verzaubertes: das Grund-Item per Rechtsklick "Anpassungen bearbeiten" (Bild vom Nutzer 2026-09-29)
+        if (!wantedEnchantments().isEmpty()) {
+            for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+                if (!baseKey(key).equals(baseKey(s.itemKey()))) continue;
+                if (s.lore().stream().noneMatch(line -> line.toLowerCase(Locale.ROOT).contains("rechtsklick"))) continue;
+                enchantClicked.clear();
+                enchantClicks = 0;
+                enchantPages = 0;
+                lastEnchantPage = null;
+                phase = Phase.CREATE_ENCHANT;
+                expectScreen(handled);
+                clickRaw(mc, handled, handled.getScreenHandler().getSlot(s.slot()), 1);
+                return;
+            }
+        }
         for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
             if (!key.equals(s.itemKey())) continue;
             // "Klicken, um auszuwählen" - auch als "auszuwaehlen"
@@ -1294,6 +1317,110 @@ public final class FlipRun {
         phase = Phase.CREATE_SEARCH_SIGN;
         expectScreen(handled);
         clickRaw(mc, handled, search, 0);
+    }
+
+    /**
+     * Anpassungen: oben Verzauberungsbuecher ("Linksklick, um auszuwaehlen"), unten Zurueck, Suche,
+     * Seiten, das Item mit dem bisher Gewaehlten und ein gruener Haken (Bild vom Nutzer 2026-09-29).
+     * Jedes fehlende Buch einmal anklicken; stimmt das Item unten, den Haken. Was dabei genau passiert,
+     * ist nicht belegt - die Bestaetigung vor "Order aufgeben" prueft die Verzauberung noch einmal.
+     */
+    private void pickEnchantments(MinecraftClient mc, HandledScreen<?> handled) {
+        if (!enchantRecorded) {
+            enchantRecorded = true;
+            record(handled);
+        }
+        Set<String> wanted = wantedEnchantments();
+        int menuSize = handled.getScreenHandler().slots.size() - 36;
+        int bottom = Math.max(0, menuSize - 9);
+
+        // Das Item in der Knopfleiste zeigt, was schon gewaehlt ist
+        SlotSnapshot preview = null;
+        for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+            if (s.slot() >= bottom && s.itemKey() != null && baseKey(s.itemKey()).equals(baseKey(key))) preview = s;
+        }
+        Set<String> chosen = preview != null ? enchantmentsOf(preview.itemKey()) : enchantClicked;
+        if (preview != null && !wanted.containsAll(chosen)) {
+            record(handled);
+            say.accept(name() + ": Auswahl hat andere Verzauberungen (" + String.join(", ", chosen) + ") - keine Order.");
+            closeAny(mc);
+            nextItem(mc);
+            return;
+        }
+
+        if (chosen.containsAll(wanted)) {
+            Slot done = confirmButton(handled, "bestätig", "bestaetig", "fertig", "übernehm", "uebernehm", "anwenden", "speicher", "weiter", "auswählen", "auswaehlen", "confirm");
+            if (done == null || done.id < bottom) {
+                // Knopfname unbekannt: der letzte Platz der Knopfleiste (gruener Haken im Bild)
+                Slot last = handled.getScreenHandler().getSlot(menuSize - 1);
+                done = last.getStack().isEmpty() || preview != null && last.id == preview.slot() ? null : last;
+            }
+            if (done == null) {
+                record(handled);
+                say.accept(name() + ": Haken zum Bestaetigen der Verzauberungen nicht gefunden - keine Order.");
+                closeAny(mc);
+                nextItem(mc);
+                return;
+            }
+            note.accept("Verzauberungen gewaehlt: " + String.join(", ", wanted));
+            signIndex = 0;
+            phase = Phase.CREATE_SIGN;
+            expectScreen(handled);
+            clickRaw(mc, handled, done, 0);
+            return;
+        }
+
+        if (++enchantClicks > wanted.size() * 3 + MAX_PICK_PAGES + 2) {
+            record(handled);
+            say.accept(name() + ": Verzauberungen liessen sich nicht waehlen - keine Order.");
+            closeAny(mc);
+            nextItem(mc);
+            return;
+        }
+
+        for (String e : wanted) {
+            if (chosen.contains(e) || preview == null && enchantClicked.contains(e)) continue;
+            for (SlotSnapshot s : ItemRecognizer.menu(handled)) {
+                if (s.slot() >= bottom || s.itemKey() == null || !s.itemKey().equals("minecraft:enchanted_book#" + e)) continue;
+                enchantClicked.add(e);
+                note.accept("Verzauberung waehlen: " + e);
+                reread(Phase.CREATE_ENCHANT);
+                clickRaw(mc, handled, handled.getScreenHandler().getSlot(s.slot()), 0);
+                return;
+            }
+        }
+
+        // Nicht auf dieser Seite - weiterblaettern
+        String signature = ItemRecognizer.menu(handled).toString();
+        Slot next = findButton(handled, "nächste seite");
+        if (next == null) next = findButton(handled, "naechste seite");
+        if (next != null && enchantPages < MAX_PICK_PAGES && !signature.equals(lastEnchantPage)) {
+            lastEnchantPage = signature;
+            enchantPages++;
+            click(mc, handled, next, 0);
+            return;
+        }
+        record(handled);
+        say.accept(name() + ": Verzauberung nicht in der Auswahl (" + String.join(", ", wanted) + ") - keine Order.");
+        closeAny(mc);
+        nextItem(mc);
+    }
+
+    /** Die Verzauberungen der Ware als "id=stufe" - leer bei Traenken und Einfachem. */
+    private Set<String> wantedEnchantments() {
+        return key.contains("=") ? enchantmentsOf(key) : Set.of();
+    }
+
+    private static Set<String> enchantmentsOf(String itemKey) {
+        int hash = itemKey.indexOf('#');
+        if (hash < 0 || !itemKey.contains("=")) return Set.of();
+        return new LinkedHashSet<>(List.of(itemKey.substring(hash + 1).split(",")));
+    }
+
+    private static String baseKey(String itemKey) {
+        if (itemKey == null) return "";
+        int hash = itemKey.indexOf('#');
+        return hash < 0 ? itemKey : itemKey.substring(0, hash);
     }
 
     /** Das Suchwort fuers Schild: ein Wort ohne Leerzeichen - "minecart with tnt" findet der Server nicht. */
@@ -1353,6 +1480,17 @@ public final class FlipRun {
                 if ((m = AMOUNT_LINE.matcher(line)).find()) amount = (long) Money.parse(m.group(1));
                 else if ((m = UNIT_LINE.matcher(line)).find()) unit = Money.parse(m.group(1));
             }
+        }
+
+        // Zeigt die Bestaetigung das Item in einer anderen Variante (Verzauberung, Trank), nicht aufgeben
+        List<SlotSnapshot> shown = ItemRecognizer.menu(handled);
+        boolean baseShown = shown.stream().anyMatch(s -> baseKey(s.itemKey()).equals(baseKey(key)));
+        boolean exactShown = shown.stream().anyMatch(s -> key.equals(s.itemKey()));
+        if (key.contains("#") && baseShown && !exactShown) {
+            closeAny(mc);
+            say.accept(name() + ": Bestaetigung zeigt eine andere Variante des Items - nichts aufgegeben.");
+            nextItem(mc);
+            return;
         }
 
         Slot place = findButton(handled, "order aufgeben");
