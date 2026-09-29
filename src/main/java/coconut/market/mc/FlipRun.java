@@ -68,23 +68,27 @@ import net.minecraft.screen.slot.SlotActionType;
  * wird nur uebersprungen: dabei geht kein Geld weg.
  */
 public final class FlipRun {
-    private static final int STABLE_TICKS = 6;
+    private static final int STABLE_TICKS = 3;
     private static final int MENU_TIMEOUT = 100;
     private static final int SEARCH_TIMEOUT = 100;
     private static final int ARRIVAL_TIMEOUT = 100;
-    private static final int SELL_TIMEOUT = 80;
+    /** Die Antwort auf /ah sell kam im Log nach 0,1-0,25 s. */
+    private static final int SELL_TIMEOUT = 40;
 
     /**
-     * Pause zwischen zwei {@code /ah sell}. HugoSMP verschluckt ein zweites /ah sell kurz nach dem
-     * ersten ohne jede Meldung (Log 2026-09-29: 0,35 s danach - keine Antwort).
+     * Pause zwischen zwei {@code /ah sell} (Ticks). HugoSMP verschluckt ein zweites /ah sell kurz nach
+     * dem ersten ohne jede Meldung (Log 2026-09-29: 0,35 s danach - keine Antwort; 2,85 s ging immer).
+     * Die genaue Sperre ist unbekannt - die Pause wird gelernt: bleibt eine Antwort aus, wird sie
+     * laenger, nach vielen glatten Verkaeufen wieder etwas kuerzer. Sie steht in flip-memory.tsv.
      */
-    private static final int SELL_GAP = 50;
-
-    /** Kam auf /ah sell nichts, so lange warten und es noch einmal versuchen. */
-    private static final int SELL_RETRY_WAIT = 60;
+    public static final int SELL_GAP_START = 20;
+    private static final int SELL_GAP_MIN = 10;
+    private static final int SELL_GAP_MAX = 60;
+    private static final int SELL_GAP_STEP = 10;
+    private static final int SELL_STREAK_TO_SHORTEN = 15;
     private static final int COLLECT_TIMEOUT = 60;
     private static final int PLACED_TIMEOUT = 80;
-    private static final int AFTER_CLOSE = 6;
+    private static final int AFTER_CLOSE = 3;
     private static final int MAX_FILTER_CLICKS = 4;
     private static final int MAX_VIEW_CLICKS = 6;
     private static final int MAX_COLLECT_CLICKS = 12;
@@ -130,6 +134,11 @@ public final class FlipRun {
         boolean priceSignFirst();
 
         void setPriceSignFirst(boolean value);
+
+        /** Gelernte Pause zwischen zwei /ah sell (Ticks). */
+        int sellGap();
+
+        void setSellGap(int ticks);
 
         void save();
     }
@@ -239,6 +248,15 @@ public final class FlipRun {
     private int collectTakes;
     private int collectLast;
     private boolean pagesRecorded;
+    private boolean collectBackTried;
+    private int backHops;
+
+    /** Glatte /ah sell am Stueck - nach genug davon wird die Pause kuerzer. */
+    private int sellStreak;
+    private long lastSellAt;
+
+    /** Reihenfolge der Waren in diesem Durchgang: mit Bestand zuerst, damit er schnell verkauft wird. */
+    private List<ItemSpec> order = List.of();
 
     /** In diesem Durchgang schon abgeholt (oder bewusst liegen gelassen) - nicht noch einmal. */
     private final Set<String> collectDone = new HashSet<>();
@@ -414,7 +432,8 @@ public final class FlipRun {
             stable = 0;
             return;
         }
-        if (++stable < STABLE_TICKS || --wait > 0) return;
+        boolean settled = ++stable >= STABLE_TICKS;
+        if (--wait > 0 || !settled) return;
 
         switch (phase) {
             case COLLECT_OPEN, COLLECT_VIEW -> collectView(mc, handled);
@@ -515,6 +534,16 @@ public final class FlipRun {
     private void collectView(MinecraftClient mc, HandledScreen<?> handled) {
         String target = views.getFirst();
         Slot button = findButton(handled, "deine orders");
+        if (button == null && collectBackTried) {
+            // "Zurueck" fuehrte nicht in die Liste (etwa von den Abholseiten erst ins Order-Menue): noch
+            // einmal zurueck, danach per Befehl
+            collectBackTried = false;
+            if (++backHops <= 2) backToOrders(mc);
+            else command(mc, "order", Phase.COLLECT_VIEW);
+            return;
+        }
+        collectBackTried = false;
+        backHops = 0;
         if (button == null) {
             record(handled);
             say.accept("Abholen uebersprungen: Knopf \"Deine Orders\" nicht gefunden.");
@@ -715,6 +744,24 @@ public final class FlipRun {
         command(mc, "order", Phase.COLLECT_VIEW);
     }
 
+    /**
+     * Zurueck zur Order-Liste: erst ueber "Zurueck" im offenen Menue (spart Schliessen + Befehl);
+     * landet das nicht in der Liste, geht collectView auf /order.
+     */
+    private void backToOrders(MinecraftClient mc) {
+        if (mc.currentScreen instanceof HandledScreen<?> handled) {
+            Slot back = findButton(handled, "zurück");
+            if (back == null) back = findButton(handled, "zurueck");
+            if (back != null) {
+                collectBackTried = true;
+                phase = Phase.COLLECT_VIEW;
+                click(mc, handled, back, 0);
+                return;
+            }
+        }
+        command(mc, "order", Phase.COLLECT_VIEW);
+    }
+
     /** So viel von der Ware, wie dieser Durchgang einstellen kann ({@code per-item} x {@code per-auction}), abzueglich Lager im Inventar. */
     private int collectNeed(MinecraftClient mc, String itemKey) {
         int max = 64;
@@ -732,7 +779,7 @@ public final class FlipRun {
         memory.save();
         say.accept(String.format(Locale.ROOT, "Abgeholt: %dx %s.", got, collectKey));
         clicks = 0;
-        command(mc, "order", Phase.COLLECT_VIEW);
+        backToOrders(mc);
     }
 
     // ------------------------------------------------------------------ 2. Auktionshaus
@@ -806,6 +853,9 @@ public final class FlipRun {
     }
 
     private void beginItems(MinecraftClient mc) {
+        List<ItemSpec> sorted = new ArrayList<>(plan.items());
+        sorted.sort(java.util.Comparator.comparingInt((ItemSpec s) -> Math.min(memory.stock().getOrDefault(s.key(), 0), count(mc, s.key())) > 0 ? 0 : 1));
+        order = sorted;
         if (auctionsFull()) {
             say.accept(String.format(Locale.ROOT, "%d eigene Angebote laufen (Limit %d) - diesmal wird nichts eingestellt.",
                 activeAuctions, plan.maxAuctions()));
@@ -818,13 +868,13 @@ public final class FlipRun {
         itemIndex++;
         buying = null;
         ordering = null;
-        if (itemIndex >= plan.items().size()) {
+        if (itemIndex >= order.size()) {
             closeAny(mc);
             finish(mc, Outcome.DONE);
             return;
         }
 
-        item = plan.items().get(itemIndex);
+        item = order.get(itemIndex);
         key = item.key();
         queries = item.queries();
         viewClicks = 0;
@@ -1105,11 +1155,21 @@ public final class FlipRun {
             return;
         }
 
+        // Die Pause gilt ab dem letzten /ah sell - auch wenn dazwischen eine andere Ware gelesen wurde
+        long due = lastSellAt + memory.sellGap() * 50L;
+        long now = System.currentTimeMillis();
+        if (now < due) {
+            phase = Phase.SELL_HOLD;
+            wait = (int) ((due - now + 49) / 50);
+            return;
+        }
+
         int amount = Math.min(sellAmount, hand.getCount());
         long price = amount == selling.amount() ? selling.price() : (long) Math.floor((double) selling.price() * amount / selling.amount());
         sellAmount = amount;
         countBefore = count(mc, selling.key());
 
+        lastSellAt = System.currentTimeMillis();
         mc.getNetworkHandler().sendChatCommand("ah sell " + price + " " + amount);
         say.accept(String.format(Locale.ROOT, "/ah sell %d %d (%s)", price, amount, Money.format(price)));
         phase = Phase.SELL_SENT;
@@ -1123,6 +1183,12 @@ public final class FlipRun {
                 memory.save();
             }
             activeAuctions++;
+            if (sellRetries == 0 && ++sellStreak >= SELL_STREAK_TO_SHORTEN && memory.sellGap() > SELL_GAP_MIN) {
+                sellStreak = 0;
+                memory.setSellGap(Math.max(SELL_GAP_MIN, memory.sellGap() - 2));
+                memory.save();
+                note.accept("Pause zwischen /ah sell jetzt " + memory.sellGap() + " Ticks.");
+            }
             sellRetries = 0;
             say.accept("Eingestellt.");
             nextSell(mc);
@@ -1131,13 +1197,18 @@ public final class FlipRun {
         if (--timeout > 0) return;
 
         // Keine Antwort: der Server nimmt kurz hintereinander kein zweites /ah sell - warten, nochmal
+        sellStreak = 0;
+        if (memory.sellGap() < SELL_GAP_MAX) {
+            memory.setSellGap(Math.min(SELL_GAP_MAX, memory.sellGap() + SELL_GAP_STEP));
+            memory.save();
+        }
         if (sellRetries < 1) {
             sellRetries++;
-            note.accept("Keine Antwort auf /ah sell - neuer Versuch in 3 s.");
+            note.accept("Keine Antwort auf /ah sell - Pause jetzt " + memory.sellGap() + " Ticks, neuer Versuch.");
             sells.addFirst(selling);
             selling = null;
             phase = Phase.SELL_CLOSE;
-            wait = SELL_RETRY_WAIT;
+            wait = memory.sellGap();
             return;
         }
         sellRetries = 0;
@@ -1154,7 +1225,7 @@ public final class FlipRun {
         }
         // Erst nach der Pause das naechste /ah sell - SELL_CLOSE wartet und nimmt dann den naechsten Auftrag
         phase = Phase.SELL_CLOSE;
-        wait = SELL_GAP;
+        wait = memory.sellGap();
     }
 
     private void dropSells(String k) {

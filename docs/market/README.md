@@ -63,9 +63,11 @@ Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strengt
    „Laufende Auktionen“, bis zu 3 Seiten) und stellt die Ansicht zurück auf „Alle Auktionen anzeigen“.
    Ist `max-auctions` erreicht, wird nichts eingestellt und nicht sofort gekauft – die Ware bleibt im
    Inventar (Bestand gemerkt), bis wieder Platz ist. Orders laufen weiter.
-   Zwischen zwei `/ah sell` liegen 2,5 s: HugoSMP verschluckt ein zweites `/ah sell` kurz nach dem ersten
-   ohne Meldung (Log 2026-09-29: 0,35 s danach – keine Antwort). Kommt trotzdem keine Antwort, versucht er
-   es nach 3 s noch einmal.
+   Zwischen zwei `/ah sell` liegt eine **gelernte Pause** (Start 1 s, gemessen ab dem letzten `/ah sell`):
+   HugoSMP verschluckt ein zweites `/ah sell` kurz nach dem ersten ohne Meldung (0,35 s: keine Antwort,
+   2,85 s: ging). Bleibt die Antwort aus, wird die Pause um 0,5 s länger (höchstens 3 s) und er versucht es
+   noch einmal; nach 15 glatten Verkäufen wird sie 0,1 s kürzer. Sie steht als `sell-gap` in `flip-memory.tsv`.
+   Waren mit Bestand kommen im Durchgang zuerst dran; nach dem Abholen geht es über „Zurück“ statt neuem `/order`.
 2. **Je Item – Auktionshaus:** `/ah <name>` (ohne Treffer `/ah <id>`), Filter „Niedrigster Preis“.
    Lohnt ein Sofort-Flip → kaufen. Gekauftes und Bestand werden per `/ah sell <preis> <menge>`
    0,5 % unter dem billigsten fremden Angebot eingestellt, Bestand mit `per-auction` Items je Angebot (höchstens ein Stack), sofort Gekauftes als Ganzes.

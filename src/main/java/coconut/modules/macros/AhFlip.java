@@ -54,7 +54,7 @@ public class AhFlip extends Module {
     private static final int MIN_OTHERS = 2;
 
     /** Abstand zwischen zwei Klicks (Ticks), dazu etwas Streuung. */
-    private static final int CLICK_DELAY = 4;
+    private static final int CLICK_DELAY = 3;
 
     /** Spieler-Chat: "[Clan] PREMIUM Name: Text" oder "Name » Text" - kommt nicht ins Log. */
     private static final java.util.regex.Pattern PLAYER_CHAT =
@@ -137,6 +137,9 @@ public class AhFlip extends Module {
     /** Gelernt: auf dem ersten Order-Schild steht der Preis, nicht die Menge. */
     private boolean priceSignFirst;
 
+    /** Gelernte Pause zwischen zwei /ah sell (Ticks). */
+    private int sellGap = FlipRun.SELL_GAP_START;
+
     private final FlipRun run = new FlipRun(this::say, this::log, folder().resolve("gui"), new FlipRun.Memory() {
         @Override
         public Map<String, Integer> stock() {
@@ -151,6 +154,16 @@ public class AhFlip extends Module {
         @Override
         public void setPriceSignFirst(boolean value) {
             priceSignFirst = value;
+        }
+
+        @Override
+        public int sellGap() {
+            return sellGap;
+        }
+
+        @Override
+        public void setSellGap(int ticks) {
+            sellGap = ticks;
         }
 
         @Override
@@ -212,6 +225,7 @@ public class AhFlip extends Module {
     private void loadMemory() {
         stock.clear();
         priceSignFirst = false;
+        sellGap = FlipRun.SELL_GAP_START;
         Path file = folder().resolve("flip-memory.tsv");
         if (!Files.exists(file)) return;
 
@@ -219,6 +233,7 @@ public class AhFlip extends Module {
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
                 String[] p = line.split("\t");
                 if (p.length == 2 && p[0].equals("price-sign-first")) priceSignFirst = Boolean.parseBoolean(p[1]);
+                else if (p.length == 2 && p[0].equals("sell-gap")) sellGap = Integer.parseInt(p[1]);
                 else if (p.length == 3 && p[0].equals("stock")) stock.put(p[1], Integer.parseInt(p[2]));
             }
         } catch (IOException | NumberFormatException e) {
@@ -229,6 +244,7 @@ public class AhFlip extends Module {
     private void saveMemory() {
         List<String> lines = new ArrayList<>();
         lines.add("price-sign-first\t" + priceSignFirst);
+        lines.add("sell-gap\t" + sellGap);
         stock.forEach((k, v) -> lines.add("stock\t" + k + "\t" + v));
         try {
             Files.createDirectories(folder());
