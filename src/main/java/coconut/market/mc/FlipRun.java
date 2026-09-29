@@ -118,7 +118,7 @@ public final class FlipRun {
 
     /** Was ein Durchgang tun soll. */
     public record Plan(List<ItemSpec> items, boolean live, boolean orders, FlipPlanner.Limits limits, int clickDelayTicks,
-                       int maxAuctions, int perItem) {}
+                       int maxAuctions, int perItem, int perAuction) {}
 
     /** Ein Angebot, das eingestellt werden soll; {@code fromStock}: aus abgeholten Order-Lieferungen. */
     private record SellJob(String key, int amount, long price, boolean fromStock) {}
@@ -821,7 +821,8 @@ public final class FlipRun {
             return;
         }
 
-        int max = item.maxCount();
+        // So viele Items pro Angebot - hoechstens ein Stack; jedes Angebot zaehlt als eine Auktion
+        int max = Math.max(1, Math.min(item.maxCount(), plan.perAuction()));
         double unit = cheapestOther * (1 - FlipPlanner.UNDERCUT);
         int jobs = 0;
         while (stock > 0 && jobs++ < plan.perItem()) {

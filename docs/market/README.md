@@ -26,6 +26,7 @@ im Auktionshaus bleibt dabei, falls dort einmal ein Angebot weit unter den ander
 | `budget` | 5m | höchstens so viel insgesamt, solange das Modul an ist (Orders mit Einzahlung) |
 | `max-auctions` | 10 | höchstens so viele eigene Angebote gleichzeitig im Auktionshaus |
 | `per-item` | 5 | so viele Angebote pro Ware und Durchgang auf einmal |
+| `per-auction` | 64 | so viele Items in einem Angebot (1–64, höchstens ein Stack); jedes Angebot zählt als eine Auktion |
 | `pause` | 60 s | Abstand zwischen zwei Durchgängen |
 
 ## Waren mit Eigenschaften
@@ -64,7 +65,7 @@ Gespeichert wird z. B. `minecraft:splash_potion @potion minecraft:strong_strengt
    es nach 3 s noch einmal.
 2. **Je Item – Auktionshaus:** `/ah <name>` (ohne Treffer `/ah <id>`), Filter „Niedrigster Preis“.
    Lohnt ein Sofort-Flip → kaufen. Gekauftes und Bestand werden per `/ah sell <preis> <menge>`
-   0,5 % unter dem billigsten fremden Angebot eingestellt, je Stack ein Angebot.
+   0,5 % unter dem billigsten fremden Angebot eingestellt, Bestand mit `per-auction` Items je Angebot (höchstens ein Stack), sofort Gekauftes als Ganzes.
 3. **Je Item – Order:** Läuft schon eine eigene Order für das Item, nichts. Sonst `/order <name>`,
    Filter „Am meisten Geld pro Item“, beste fremde Order lesen. Preis: 0,5 % (mind. $1) darüber.
    **Ohne sichtbare fremde Order auf das Item keine Order** (seit 2026-09-28: ein zu spät

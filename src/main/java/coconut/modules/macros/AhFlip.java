@@ -109,10 +109,18 @@ public class AhFlip extends Module {
 
     private final Setting<Integer> perItem = sgGeneral.add(new IntSetting.Builder()
         .name("per-item")
-        .description("So viele Angebote stellt er pro Ware und Durchgang auf einmal ein (je Angebot ein Stack bzw. ein Stueck).")
+        .description("So viele Angebote stellt er pro Ware und Durchgang auf einmal ein.")
         .defaultValue(5)
         .range(1, 27)
         .sliderRange(1, 10)
+        .build());
+
+    private final Setting<Integer> perAuction = sgGeneral.add(new IntSetting.Builder()
+        .name("per-auction")
+        .description("So viele Items kommen in ein Angebot (1-64). Jedes Angebot zaehlt als eine Auktion. Items, die nicht stapeln (Traenke), immer einzeln.")
+        .defaultValue(64)
+        .range(1, 64)
+        .sliderRange(1, 64)
         .build());
 
     private final Setting<Integer> pause = sgGeneral.add(new IntSetting.Builder()
@@ -298,7 +306,7 @@ public class AhFlip extends Module {
         FlipPlanner.Limits limits = new FlipPlanner.Limits(minProfit.get(), cap, Math.max(0, total - spent), MIN_OTHERS,
             mc.player.getGameProfile().name());
         log("--- Durchgang (" + (live.get() ? "LIVE" : "Probelauf") + ")");
-        run.start(mc, new FlipRun.Plan(wares, live.get(), true, limits, CLICK_DELAY, maxAuctions.get(), perItem.get()), Math.max(0, total - spent));
+        run.start(mc, new FlipRun.Plan(wares, live.get(), true, limits, CLICK_DELAY, maxAuctions.get(), perItem.get(), perAuction.get()), Math.max(0, total - spent));
     }
 
     private void ended(long now) {
