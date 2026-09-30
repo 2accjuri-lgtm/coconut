@@ -50,6 +50,16 @@ public abstract class EntityMixin {
         return antiInvis != null && antiInvis.shows(self) ? false : original;
     }
 
+    /** Fun Visuals: Farbe des Vanilla-Umrisses fuer die Umriss-/Glitzer-Chams. */
+    @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "getTeamColorValue", at = @At("RETURN"))
+    private int coconut$visualsOutline(int original) {
+        if (!Utils.canUpdate()) return original;
+        coconut.modules.fun.FunVisuals visuals = Modules.get(coconut.modules.fun.FunVisuals.class);
+        if (visuals == null || !visuals.isActive()) return original;
+        int c = visuals.outlineColor((Entity) (Object) this);
+        return c >= 0 ? c : original;
+    }
+
     /** Ein ESP, das diese Entity ohnehin anmalt, will sie auch sehen. */
     @Unique
     private static boolean coconut$drawnByEsp(Entity entity) {

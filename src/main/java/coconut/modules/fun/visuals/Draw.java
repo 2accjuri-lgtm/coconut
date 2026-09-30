@@ -21,22 +21,26 @@ public final class Draw {
         r.line(a.x, a.y, a.z, b.x, b.y, b.z, ca, cb);
     }
 
-    /** Waagrechter Ring (Kreisband) um {@code center}; Farbe laeuft mit dem Winkel durchs Theme. */
-    public static void ringFlat(Renderer3D r, Palette theme, Vec3d center, double inner, double outer, int segments,
-                                double colorShift, int alphaInner, int alphaOuter) {
+    /** Waagrechter Ring (Kreisband) um {@code center}, innen und aussen je eine Farbe. */
+    public static void ringFlat(Renderer3D r, Vec3d center, double inner, double outer, int segments, Color innerColor, Color outerColor) {
         for (int i = 0; i < segments; i++) {
             double a0 = Math.PI * 2 * i / segments, a1 = Math.PI * 2 * (i + 1) / segments;
-            Color c0i = theme.cycle(i / (double) segments + colorShift, alphaInner);
-            Color c1i = theme.cycle((i + 1) / (double) segments + colorShift, alphaInner);
-            Color c0o = theme.cycle(i / (double) segments + colorShift, alphaOuter);
-            Color c1o = theme.cycle((i + 1) / (double) segments + colorShift, alphaOuter);
             quad(r,
                 center.add(Math.cos(a0) * inner, 0, Math.sin(a0) * inner),
                 center.add(Math.cos(a0) * outer, 0, Math.sin(a0) * outer),
                 center.add(Math.cos(a1) * outer, 0, Math.sin(a1) * outer),
                 center.add(Math.cos(a1) * inner, 0, Math.sin(a1) * inner),
-                c0i, c0o, c1o, c1i);
+                innerColor, outerColor, outerColor, innerColor);
         }
+    }
+
+    /** Vierzackiger Glitzerstern, zur Kamera gedreht. */
+    public static void sparkle(Renderer3D r, Vec3d p, Vec3d[] basis, double size, Color core) {
+        Color clear = alpha(core, 0);
+        Vec3d u = basis[0].multiply(size), v = basis[1].multiply(size);
+        Vec3d uw = basis[0].multiply(size * 0.18), vw = basis[1].multiply(size * 0.18);
+        quad(r, p.subtract(u), p.add(vw), p.add(u), p.subtract(vw), clear, core, clear, core);
+        quad(r, p.subtract(v), p.add(uw), p.add(v), p.subtract(uw), clear, core, clear, core);
     }
 
     /** Kreisband in einer beliebigen Ebene (Achsen {@code u}, {@code v}); {@code squash} staucht v (Ellipse). */

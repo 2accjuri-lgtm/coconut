@@ -106,6 +106,8 @@ public abstract class MinecraftClientMixin {
         for (EspBase esp : new EspBase[] {Modules.get(PlayerESP.class), Modules.get(EntityESP.class)}) {
             if (esp != null && esp.isGlow() && !esp.shouldSkip(entity) && esp.getColor(entity) != null) return true;
         }
+        coconut.modules.fun.FunVisuals visuals = Modules.get(coconut.modules.fun.FunVisuals.class);
+        if (visuals != null && visuals.isActive() && visuals.outlineColor(entity) >= 0) return true;
 
         return original;
     }

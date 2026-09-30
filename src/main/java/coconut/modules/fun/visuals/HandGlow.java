@@ -16,18 +16,18 @@ import net.minecraft.client.gl.GpuSampler;
 import net.minecraft.client.gl.SimpleFramebuffer;
 
 /**
- * Leuchtender Umriss um Hand und Item in der ersten Person, der beim Drehen und Bewegen nachzieht.
+ * Hand-Glow wie auf den Vorlagen: scharfer weisser Rand um Hand und Item, darum ein weicher Schein,
+ * der beim Bewegen und Drehen federnd hinterherschwingt.
  *
- * <p>Direkt nach der Hand steht deren Tiefe allein im Tiefenpuffer (Vanilla loescht ihn davor):
- * alles unter 1 ist Hand. Daraus wird jedes Bild eine Maske, die mit dem verschobenen, verblassten
- * Bild vom letzten Frame verschmilzt (zwei Puffer im Wechsel). Um diese Maske herum zeichnet ein
- * zweiter Durchgang den Glow additiv aufs Bild - dort, wo die Hand gerade nicht ist.
+ * <p>Direkt nach der Hand steht nur ihre Tiefe im Puffer (Vanilla loescht ihn davor): alles unter 1
+ * ist Hand. Daraus wird jedes Bild eine Maske (r), dazu eine nachgezogene Kopie (g), die sich nur
+ * langsam an die Hand annaehert und beim Drehen an der Welt haengen bleibt. Zwei Puffer im Wechsel.
  */
 public final class HandGlow {
     private static final int SIZE = new Std140SizeCalculator().putVec4().putVec4().putVec2().putVec2().putFloat().putFloat().putFloat().putFloat().get();
 
-    /** Halbwertszeit der Nachleucht-Spur (s). */
-    private static final double TRAIL_HALF_LIFE = 0.1;
+    /** Wie schnell der Schein der Hand folgt (pro Sekunde) - kleiner = mehr Nachschwingen. */
+    private static final double FOLLOW_RATE = 12;
 
     private final DynamicUniformStorage<Data> storage = new DynamicUniformStorage<>("Coconut HandGlow UBO", SIZE, 4);
     private final Data data = new Data();
@@ -38,7 +38,7 @@ public final class HandGlow {
     private float lastYaw;
     private float lastPitch;
 
-    public void render(int color1, int color2, boolean trail, double time) {
+    public void render(int glowColor, boolean lag, double time) {
         MinecraftClient mc = MinecraftClient.getInstance();
         Framebuffer main = mc.getFramebuffer();
         int w = main.textureWidth, h = main.textureHeight;
@@ -62,34 +62,30 @@ public final class HandGlow {
         lastPitch = pitch;
 
         double vFov = mc.options.getFov().getValue();
-        double aspect = w / (double) h;
-        double hFov = Math.toDegrees(2 * Math.atan(Math.tan(Math.toRadians(vFov) / 2) * aspect));
-
-        data.c1 = color1;
-        data.c2 = color2;
-        data.texelX = 1f / w;
-        data.texelY = 1f / h;
-        // Die Spur haengt an der Welt: dreht die Kamera nach rechts, rutscht sie nach links weg
-        // Pro Bild hoechstens ein kleines Stueck - sonst zieht ein schneller Flick die Spur ueber den ganzen Schirm
-        double sx = trail ? dYaw / hFov : 0, sy = trail ? -dPitch / vFov : 0;
-        double len = Math.hypot(sx, sy), max = 0.012;
+        double hFov = Math.toDegrees(2 * Math.atan(Math.tan(Math.toRadians(vFov) / 2) * (w / (double) h)));
+        // Der Schein bleibt beim Drehen kurz an der Welt haengen - pro Bild hoechstens ein kleines Stueck
+        double sx = lag ? dYaw / hFov : 0, sy = lag ? -dPitch / vFov : 0;
+        double len = Math.hypot(sx, sy), max = 0.01;
         if (len > max) {
             sx *= max / len;
             sy *= max / len;
         }
+
+        data.glow = glowColor;
+        data.texelX = 1f / w;
+        data.texelY = 1f / h;
         data.shiftX = (float) sx;
         data.shiftY = (float) sy;
-        data.radius = (float) (22 * h / 1080.0);
+        data.radius = (float) (34 * h / 1080.0);
         data.time = (float) time;
-        data.decay = fresh || !trail ? 0f : (float) Math.pow(0.5, dt / TRAIL_HALF_LIFE);
-        data.intensity = 1.0f;
+        data.follow = fresh || !lag ? 1f : (float) (1 - Math.exp(-dt * FOLLOW_RATE));
+        data.edge = (float) Math.max(2.5, 4.5 * h / 1080.0);
 
         storage.clear();
         GpuBufferSlice slice = storage.write(data);
         GpuSampler nearest = RenderSystem.getSamplerCache().get(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE, FilterMode.NEAREST, FilterMode.NEAREST, false);
         GpuSampler linear = RenderSystem.getSamplerCache().get(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE, FilterMode.LINEAR, FilterMode.LINEAR, false);
 
-        // 1. Maske: Hand jetzt + verschobene alte Maske
         MeshRenderer.begin()
             .attachments(a.getColorAttachmentView(), null)
             .pipeline(Pipelines.HAND_MASK)
@@ -99,7 +95,6 @@ public final class HandGlow {
             .sampler("u_Prev", b.getColorAttachmentView(), linear)
             .end();
 
-        // 2. Glow um die Maske aufs Bild
         MeshRenderer.begin()
             .attachments(main.getColorAttachmentView(), null)
             .pipeline(Pipelines.HAND_GLOW)
@@ -115,7 +110,7 @@ public final class HandGlow {
         fresh = false;
     }
 
-    /** Nach einer Pause (Modul aus, dritte Person) nicht mit einer alten Spur anfangen. */
+    /** Nach einer Pause (dritte Person, Modul aus) nicht mit einem alten Schein anfangen. */
     public void reset() {
         fresh = true;
         lastNanos = 0;
@@ -129,20 +124,21 @@ public final class HandGlow {
     }
 
     private static final class Data implements DynamicUniformStorage.Uploadable {
-        int c1, c2;
-        float texelX, texelY, shiftX, shiftY, radius, time, decay, intensity;
+        int glow;
+        float texelX, texelY, shiftX, shiftY, radius, time, follow, edge;
 
         @Override
         public void write(ByteBuffer buffer) {
+            float[] g = Tint.floats(glow);
             Std140Builder.intoBuffer(buffer)
-                .putVec4(((c1 >> 16) & 255) / 255f, ((c1 >> 8) & 255) / 255f, (c1 & 255) / 255f, 1f)
-                .putVec4(((c2 >> 16) & 255) / 255f, ((c2 >> 8) & 255) / 255f, (c2 & 255) / 255f, 1f)
+                .putVec4(g[0], g[1], g[2], 0.85f)
+                .putVec4(1f, 1f, 1f, 1f)
                 .putVec2(texelX, texelY)
                 .putVec2(shiftX, shiftY)
                 .putFloat(radius)
                 .putFloat(time)
-                .putFloat(decay)
-                .putFloat(intensity);
+                .putFloat(follow)
+                .putFloat(edge);
         }
 
         @Override
