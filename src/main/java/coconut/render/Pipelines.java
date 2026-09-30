@@ -73,6 +73,58 @@ public abstract class Pipelines {
             .withCull(false)
             .build()
     );
+    /** Leuchten: addiert Licht (Quell-Alpha, eins), hinter Bloecken verdeckt - fuer Fun Visuals. */
+    public static final RenderPipeline WORLD_GLOW = add(
+        new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+            .withLocation(Coconut.identifier("pipeline/world_glow"))
+            .withVertexFormat(VertexFormats.POSITION_COLOR, DrawMode.TRIANGLES)
+            .withVertexShader(Coconut.identifier("shaders/pos_color.vsh"))
+            .withFragmentShader(Coconut.identifier("shaders/pos_color.fsh"))
+            .withDepthTestFunction(DepthTestFunction.LEQUAL_DEPTH_TEST)
+            .withDepthWrite(false)
+            .withBlend(BlendFunction.LIGHTNING)
+            .withCull(false)
+            .build()
+    );
+    public static final RenderPipeline WORLD_GLOW_LINES = add(
+        new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+            .withLineSmooth()
+            .withLocation(Coconut.identifier("pipeline/world_glow_lines"))
+            .withVertexFormat(VertexFormats.POSITION_COLOR, DrawMode.DEBUG_LINES)
+            .withVertexShader(Coconut.identifier("shaders/pos_color.vsh"))
+            .withFragmentShader(Coconut.identifier("shaders/pos_color.fsh"))
+            .withDepthTestFunction(DepthTestFunction.LEQUAL_DEPTH_TEST)
+            .withDepthWrite(false)
+            .withBlend(BlendFunction.LIGHTNING)
+            .withCull(false)
+            .build()
+    );
+    /** Leuchten durch Waende - fuer die Ziel-Markierung. */
+    public static final RenderPipeline WORLD_GLOW_XRAY = add(
+        new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+            .withLocation(Coconut.identifier("pipeline/world_glow_xray"))
+            .withVertexFormat(VertexFormats.POSITION_COLOR, DrawMode.TRIANGLES)
+            .withVertexShader(Coconut.identifier("shaders/pos_color.vsh"))
+            .withFragmentShader(Coconut.identifier("shaders/pos_color.fsh"))
+            .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+            .withDepthWrite(false)
+            .withBlend(BlendFunction.LIGHTNING)
+            .withCull(false)
+            .build()
+    );
+    public static final RenderPipeline WORLD_GLOW_XRAY_LINES = add(
+        new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+            .withLineSmooth()
+            .withLocation(Coconut.identifier("pipeline/world_glow_xray_lines"))
+            .withVertexFormat(VertexFormats.POSITION_COLOR, DrawMode.DEBUG_LINES)
+            .withVertexShader(Coconut.identifier("shaders/pos_color.vsh"))
+            .withFragmentShader(Coconut.identifier("shaders/pos_color.fsh"))
+            .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+            .withDepthWrite(false)
+            .withBlend(BlendFunction.LIGHTNING)
+            .withCull(false)
+            .build()
+    );
     public static final RenderPipeline UI_COLORED = add(
         new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
             .withLocation(Coconut.identifier("pipeline/ui_colored"))

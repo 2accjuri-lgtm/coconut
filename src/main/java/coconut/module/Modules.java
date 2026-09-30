@@ -95,6 +95,7 @@ public class Modules {
 
         // --- Fun
         register(new coconut.modules.fun.SwingSpeed());
+        register(new coconut.modules.fun.FunVisuals());
 
         for (List<Module> group : BY_CATEGORY.values()) group.sort(Comparator.naturalOrder());
 

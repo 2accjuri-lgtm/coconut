@@ -19,6 +19,7 @@
     "CreativeInventoryScreenAccessor",
     "EntityMixin",
     "GameOptionsMixin",
+    "FogRendererMixin",
     "GameRendererMixin",
     "InGameHudMixin",
     "ItemEntityRenderStateMixin",
@@ -41,6 +42,7 @@
     "TextVisitFactoryMixin",
     "TitleScreenMixin",
     "Vec3dMixin",
+    "WorldRendererCloudsMixin",
     "WorldChunkMixin"
   ],
   "injectors": {
