@@ -912,4 +912,249 @@ public final class Fx {
             Draw.cube(glow, tip.add(0, 0.04, 0), 0.03, t * 3 + i, t * 2 + i, pal.cycle(i / 8.0 + 0.5, 220), Palette.of(0xFFFFFF, 255), glow);
         }
     }
+
+    // ================================================================== Kill & Totem
+
+    /** Punkte eines Spielerkoerpers (Beine, Rumpf, Arme, Kopf) in Blockmass, Fuesse bei 0, Blick nach +z. */
+    private static final double[][] BODY = buildBody();
+
+    private static double[][] buildBody() {
+        java.util.List<double[]> pts = new java.util.ArrayList<>();
+        double cell = 0.125;
+        addBlock(pts, -0.25, 0.0, -0.125, 0.0, 0.75, 0.125, cell);
+        addBlock(pts, 0.0, 0.0, -0.125, 0.25, 0.75, 0.125, cell);
+        addBlock(pts, -0.25, 0.75, -0.125, 0.25, 1.5, 0.125, cell);
+        addBlock(pts, -0.5, 0.75, -0.125, -0.25, 1.5, 0.125, cell);
+        addBlock(pts, 0.25, 0.75, -0.125, 0.5, 1.5, 0.125, cell);
+        addBlock(pts, -0.25, 1.5, -0.25, 0.25, 2.0, 0.25, cell);
+        return pts.toArray(new double[0][]);
+    }
+
+    /** Nur die Oberflaeche eines Quaders als Punkte - innen sieht man eh nichts. */
+    private static void addBlock(java.util.List<double[]> pts, double x0, double y0, double z0, double x1, double y1, double z1, double cell) {
+        int nx = (int) Math.round((x1 - x0) / cell), ny = (int) Math.round((y1 - y0) / cell), nz = (int) Math.round((z1 - z0) / cell);
+        for (int i = 0; i < nx; i++) for (int j = 0; j < ny; j++) for (int k = 0; k < nz; k++) {
+            boolean surface = i == 0 || j == 0 || k == 0 || i == nx - 1 || j == ny - 1 || k == nz - 1;
+            if (surface) pts.add(new double[] {x0 + (i + 0.5) * cell, y0 + (j + 0.5) * cell, z0 + (k + 0.5) * cell});
+        }
+    }
+
+    /** Punkt {@code i} des Koerpers in der Welt (gedreht nach {@code yaw}, skaliert auf die Hoehe). */
+    private static Vec3d bodyPoint(int i, Vec3d feet, double yawRad, double scale) {
+        double[] p = BODY[i];
+        double c = Math.cos(yawRad), s = Math.sin(yawRad);
+        double x = p[0] * c - p[2] * s, z = p[0] * s + p[2] * c;
+        return feet.add(x * scale, p[1] * scale, z * scale);
+    }
+
+    /**
+     * Kill-Animation am Todesort, {@code p} = 0..1 ueber ihre Dauer. Jedes Design hat seinen eigenen
+     * Abgang; dazu steigt bei allen ein Grabkreuz aus dem Boden.
+     */
+    public void kill(Vec3d feet, double yawDeg, double scale, double seed, double p) {
+        double yaw = Math.toRadians(yawDeg);
+        Vec3d mid = feet.add(0, 1.0 * scale, 0);
+        int n = BODY.length;
+        switch (design) {
+            case Cyber -> {
+                // Aufloesen in Voxel, die hochfliegen und sich drehen
+                for (int i = 0; i < n; i++) {
+                    double h = hash(seed + i * 1.37);
+                    double q = Math.max(0, p - 0.12) / 0.88;
+                    Vec3d home = bodyPoint(i, feet, yaw, scale);
+                    Vec3d out = home.subtract(mid).normalize();
+                    Vec3d pos = home.add(out.multiply(q * (0.8 + 1.8 * h))).add(0, q * q * (2 + 3 * h), 0);
+                    int a = (int) (255 * (1 - smooth(Math.max(0, (q - 0.45) / 0.55))));
+                    if (a <= 0) continue;
+                    Draw.cube(glow, pos, 0.055 * scale, q * 8 * h, q * 6 * (1 - h), pal.cycle(h + t * 0.1, (int) (a * 0.8)), Palette.of(0xFFFFFF, a), glow);
+                }
+                shapeBand(glow, feet.add(0, 0.03, 0), 0.3 + 6 * smooth(Math.min(1, p / 0.5)), 0.08, 6, t * 0.5, (int) (255 * (1 - p)), t * 0.1);
+                beam(feet, 0.45, 40, (int) (170 * (1 - p)));
+            }
+            case Inferno -> {
+                // Explosion: Feuerball, Flammensaeule, Feuerring, Glutregen
+                double fb = smooth(Math.min(1, p / 0.3));
+                Vec3d[] b = Draw.basis(eye, mid);
+                int fa = (int) (255 * (1 - smooth(Math.min(1, p / 0.6))));
+                Draw.glowDot(glow, mid, b, 0.4 + 2.8 * fb, Palette.of(0xFFFFE0, fa), Palette.of(pal.primary, 0));
+                Draw.glowDot(glow, mid, b, 0.2 + 1.6 * fb, Palette.of(0xFFFFFF, fa), Palette.of(pal.secondary, fa / 2));
+                for (int i = 0; i < 26; i++) {
+                    double ang = TAU * i / 26 + seed;
+                    double r = 0.2 + hash(seed + i) * 0.6;
+                    flame(glow, feet.add(Math.cos(ang) * r, 0, Math.sin(ang) * r), (1.2 + 2.5 * hash(i + seed * 3)) * (1 - p) * (0.7 + 0.3 * flicker(i, t)), 0.18, (int) (255 * (1 - p)));
+                }
+                double rr = 0.4 + 5.5 * smooth(Math.min(1, p / 0.6));
+                shapeBand(glow, feet.add(0, 0.03, 0), rr, 0.15, 0, 0, (int) (230 * (1 - p)), 0.1);
+                for (int i = 0; i < 36; i++) {
+                    double ang = TAU * i / 36;
+                    flame(glow, feet.add(Math.cos(ang) * rr, 0, Math.sin(ang) * rr), 0.5 * (1 - p) * (0.6 + 0.4 * flicker(i * 2.2, t)), 0.12, (int) (230 * (1 - p)));
+                }
+                for (int i = 0; i < 50; i++) {
+                    double h = hash(seed * 7 + i);
+                    double fall = (p * 1.6 + h) % 1.0;
+                    Vec3d pt = feet.add((hash(h * 3) - 0.5) * 6, 5 * (1 - fall), (hash(h * 5) - 0.5) * 6);
+                    orb(glow, pt, 0.03, pal.cycle(0.3 + h * 0.3, 255), (int) (220 * (1 - p)));
+                }
+            }
+            case Void -> {
+                // Einsaugen, Blitz, dann ein kleines schwarzes Loch mit Ring
+                Vec3d[] b = Draw.basis(eye, mid);
+                if (p < 0.4) {
+                    double q = p / 0.4;
+                    for (int i = 0; i < n; i += 2) {
+                        Vec3d home = bodyPoint(i, feet, yaw, scale);
+                        double h = hash(seed + i);
+                        Vec3d pos = home.lerp(mid, smooth(Math.min(1, q * (0.8 + 0.4 * h))));
+                        orb(glow, pos, 0.03, pal.cycle(h, 255), 230);
+                    }
+                    Draw.disc(solid, mid, b[0], b[1], 1.3 * smooth(q), 32, Palette.of(0, 240), Palette.of(0, 200));
+                    Draw.ring(glow, mid, b[0], b[1], 1.3 * smooth(q), 1.3 * smooth(q) + 0.12, 1, 48, (ang, inner) -> pal.cycle(ang / TAU + t * 0.3, inner ? 255 : 0), null);
+                } else {
+                    double q = (p - 0.4) / 0.6;
+                    int a = (int) (255 * (1 - q));
+                    if (q < 0.2) Draw.glowDot(glow, mid, b, 3.5 * (1 - q * 5) + 0.3, Palette.of(0xFFFFFF, (int) (255 * (1 - q * 5))), pal.cycle(0.5, 0));
+                    double hole = 0.6 * (1 - q);
+                    Draw.disc(solid, mid, b[0], b[1], hole, 24, Palette.of(0, a), Palette.of(0, a));
+                    Draw.ring(glow, mid, b[0], b[1], hole * 1.3, hole * 2.6, 0.25, 64, (ang, inner) -> pal.cycle(ang / TAU - t * 0.5, inner ? a : 0), null);
+                    for (int k = 0; k < 3; k++) {
+                        double rr = 0.5 + 7 * smooth(Math.min(1, q * (1 + k * 0.3)));
+                        shapeBand(glow, feet.add(0, 0.03 + k * 0.01, 0), rr, 0.05, 0, 0, (int) (a * (1 - k * 0.25)), k * 0.2);
+                    }
+                }
+            }
+            case Aurora -> {
+                // Die Seele steigt auf: leuchtende Silhouette mit Heiligenschein, Lichtstrahl, fallende Federn
+                double rise = smooth(p) * 3.2;
+                int a = (int) (255 * (1 - smooth(Math.max(0, (p - 0.5) / 0.5))));
+                for (int i = 0; i < n; i++) {
+                    Vec3d pos = bodyPoint(i, feet, yaw, scale).add(Math.sin(t * 3 + i) * 0.02, rise, 0);
+                    Vec3d[] pb = Draw.basis(eye, pos);
+                    Draw.billboard(glow, pos, pb, 0.05 * scale, Palette.mix(0xFFFFFF, pal.primary, hash(i), (int) (a * 0.6)));
+                }
+                Draw.ringFlat(glow, pal, feet.add(0, 2.25 * scale + rise, 0), 0.22, 0.32, 40, t * 0.3, a, a);
+                beam(feet, 0.7, 30, (int) (200 * (1 - p)));
+                for (int i = 0; i < 26; i++) {
+                    double h = hash(seed * 3 + i);
+                    double fall = (p * 1.3 + h) % 1.0;
+                    double ang = h * TAU + fall * 4;
+                    Vec3d pt = feet.add(Math.cos(ang) * (0.6 + h * 1.6), 4.5 * (1 - fall), Math.sin(ang) * (0.6 + h * 1.6));
+                    bit(Kind.FEATHER, pt, Vec3d.ZERO, 0.08, 1 - p, fall * 3, ang, h);
+                }
+                flowerBand(feet.add(0, 0.03, 0), 1 + 3 * smooth(Math.min(1, p / 0.5)), 0.12, t * 0.3, (int) (220 * (1 - p)));
+            }
+            case Synthwave -> {
+                // Glitch: Pixel-Silhouette zittert, zerfaellt und faellt; Quadrat-Wellen
+                long frame = (long) (t * 14);
+                double q = Math.max(0, p - 0.15) / 0.85;
+                for (int i = 0; i < n; i++) {
+                    double h = hash(seed + i * 0.7);
+                    double jitter = (hash(i * 3.1 + frame) - 0.5) * 0.35 * Math.min(1, p * 5);
+                    Vec3d home = bodyPoint(i, feet, yaw, scale);
+                    Vec3d out = home.subtract(mid).multiply(1, 0, 1);
+                    Vec3d pos = home.add(jitter, 0, 0).add(out.multiply(q * 3 * h)).add(0, -q * q * 2.2 * (0.4 + h) + q * 1.2 * h, 0);
+                    if (pos.y < feet.y) pos = new Vec3d(pos.x, feet.y + 0.02, pos.z);
+                    int a = (int) (255 * (1 - smooth(Math.max(0, (q - 0.5) / 0.5))));
+                    Vec3d[] pb = Draw.basis(eye, pos);
+                    Draw.billboard(glow, pos, pb, 0.06 * scale, pal.cycle(h + (hash(frame + i) > 0.9 ? 0.5 : 0), a));
+                }
+                for (int k = 0; k < 3; k++) {
+                    double rr = 0.4 + 6 * smooth(Math.min(1, Math.max(0, p - k * 0.1) / 0.5));
+                    shapeBand(glow, feet.add(0, 0.03, 0), rr, 0.06, 4, Math.PI / 4, (int) (230 * (1 - p)), k * 0.3);
+                }
+            }
+        }
+        graveCross(feet, yaw, scale, p);
+    }
+
+    /** Grabkreuz, das aus dem Boden steigt, steht und verblasst. */
+    private void graveCross(Vec3d feet, double yaw, double scale, double p) {
+        double up = smooth(MathHelper.clamp((p - 0.1) / 0.3, 0, 1));
+        int a = (int) (255 * (1 - smooth(MathHelper.clamp((p - 0.75) / 0.25, 0, 1))));
+        if (up <= 0 || a <= 0) return;
+        double s = scale * 1.1;
+        Vec3d base = feet.add(0, -2.6 * s * (1 - up), 0);
+        double c = Math.cos(yaw), sn = Math.sin(yaw);
+        crossBox(base, -0.18 * s, 0, -0.18 * s, 0.18 * s, 2.6 * s, 0.18 * s, c, sn, a);
+        crossBox(base, -0.75 * s, 1.65 * s, -0.18 * s, 0.75 * s, 2.0 * s, 0.18 * s, c, sn, a);
+    }
+
+    private void crossBox(Vec3d o, double x0, double y0, double z0, double x1, double y1, double z1, double c, double s, int a) {
+        Vec3d[] v = new Vec3d[8];
+        for (int i = 0; i < 8; i++) {
+            double x = (i & 1) == 0 ? x0 : x1, y = (i & 2) == 0 ? y0 : y1, z = (i & 4) == 0 ? z0 : z1;
+            v[i] = o.add(x * c - z * s, y, x * s + z * c);
+        }
+        int[][] faces = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+        // Heller Stein-Ton, leicht in der Designfarbe
+        int tone = Palette.rgb(Palette.mix(Palette.lighten(pal.primary, 0.55), 0xE8D2A8, 0.5, 255));
+        Color fill = Palette.of(tone, (int) (a * 0.45));
+        for (int[] f : faces) Draw.quad(solid, v[f[0]], v[f[1]], v[f[2]], v[f[3]], fill, fill, fill, fill);
+        int[][] edges = {{0, 1}, {1, 3}, {3, 2}, {2, 0}, {4, 5}, {5, 7}, {7, 6}, {6, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+        Color edge = pal.cycle(t * 0.2, a);
+        for (int[] e : edges) Draw.line(glow, v[e[0]], v[e[1]], edge, edge);
+    }
+
+    /** Senkrechter Lichtstrahl bis {@code height} Bloecke hoch. */
+    private void beam(Vec3d feet, double r, double height, int a) {
+        if (a <= 0) return;
+        for (int i = 0; i < 20; i++) {
+            double a0 = TAU * i / 20 + t, a1 = TAU * (i + 1) / 20 + t;
+            Vec3d b0 = feet.add(Math.cos(a0) * r, 0, Math.sin(a0) * r), b1 = feet.add(Math.cos(a1) * r, 0, Math.sin(a1) * r);
+            double f = near(b0.add(0, 1, 0));
+            int al = (int) (a * f);
+            Draw.quad(glow, b0, b0.add(0, height, 0), b1.add(0, height, 0), b1, pal.cycle(i / 20.0, al), pal.cycle(i / 20.0, 0), pal.cycle((i + 1) / 20.0, 0), pal.cycle((i + 1) / 20.0, al));
+        }
+    }
+
+    /**
+     * Totem-Pop: drei Ringe (wie ein Gyroskop) wachsen um die Person, dazu je Design ein Extra.
+     * {@code p} = 0..1.
+     */
+    public void totem(Vec3d feet, double height, double p) {
+        Vec3d mid = feet.add(0, height * 0.55, 0);
+        double r = 0.4 + 2.4 * smooth(Math.min(1, p / 0.7));
+        int a = (int) (255 * (1 - smooth(p)));
+        double spin = t * 2;
+        Vec3d[] axesU = {new Vec3d(1, 0, 0), new Vec3d(1, 0, 0), new Vec3d(0, 0, 1)};
+        Vec3d[] axesV = {new Vec3d(0, 0, 1), new Vec3d(0, 1, 0), new Vec3d(0, 1, 0)};
+        for (int k = 0; k < 3; k++) {
+            Vec3d u = Draw.rotateY(axesU[k], spin + k), v = Draw.rotateY(axesV[k], spin + k);
+            final int kk = k;
+            double f = near(mid.add(u.multiply(r)));
+            int al = (int) (a * Math.max(0.35, f));
+            if (design == Design.Synthwave) {
+                for (int s = 0; s < 4; s++) {
+                    double a0 = TAU * s / 4 + Math.PI / 4, a1 = TAU * (s + 1) / 4 + Math.PI / 4;
+                    Vec3d p0 = mid.add(u.multiply(Math.cos(a0) * r)).add(v.multiply(Math.sin(a0) * r));
+                    Vec3d p1 = mid.add(u.multiply(Math.cos(a1) * r)).add(v.multiply(Math.sin(a1) * r));
+                    Draw.line(glow, p0, p1, pal.cycle(k / 3.0, al), pal.cycle(k / 3.0 + 0.3, al));
+                }
+            } else {
+                Draw.ring(glow, mid, u, v, r * 0.92, r, 1, 56, (ang, inner) -> pal.cycle(ang / TAU + kk / 3.0, inner ? al / 3 : al), null);
+            }
+        }
+        // Totem-Gold als Grundton, dann das Design-Extra
+        Vec3d[] b = Draw.basis(eye, mid);
+        if (p < 0.3) Draw.glowDot(glow, mid, b, 0.5 + 2 * p, Palette.of(0xFFE070, (int) (200 * (1 - p / 0.3) * near(mid))), Palette.of(0xFFB000, 0));
+        switch (design) {
+            case Cyber -> shapeBand(glow, feet.add(0, 0.03, 0), r * 1.2, 0.1, 6, spin * 0.3, a, 0);
+            case Inferno -> {
+                for (int i = 0; i < 20; i++) {
+                    double ang = TAU * i / 20;
+                    flame(glow, feet.add(Math.cos(ang) * r, 0, Math.sin(ang) * r), (0.4 + 0.5 * flicker(i, t)) * (1 - p), 0.12, a);
+                }
+            }
+            case Void -> Draw.disc(solid, mid, b[0], b[1], 0.6 * (1 - p), 24, Palette.of(0, (int) (a * 0.8 * near(mid))), Palette.of(0, 0));
+            case Aurora -> {
+                Draw.ringFlat(glow, pal, feet.add(0, height + 0.3 + p * 1.5, 0), 0.25 + p, 0.35 + p, 40, t * 0.3, a, 0);
+                beam(feet, 0.5, 8, (int) (a * 0.6));
+            }
+            case Synthwave -> shapeBand(glow, feet.add(0, 0.03, 0), r * 1.2, 0.1, 4, Math.PI / 4, a, 0);
+        }
+    }
+
+    private static double smooth(double x) {
+        x = MathHelper.clamp(x, 0, 1);
+        return x * x * (3 - 2 * x);
+    }
 }

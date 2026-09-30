@@ -23,10 +23,12 @@ import coconut.util.render.color.SettingColor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.enums.CameraSubmersionType;
 import net.minecraft.client.render.Camera;
@@ -34,6 +36,7 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.network.packet.c2s.play.PlayerInteractEntityC2SPacket;
+import net.minecraft.network.packet.s2c.play.EntityStatusS2CPacket;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
@@ -146,11 +149,27 @@ public class FunVisuals extends Module {
         .defaultValue(true)
         .build());
 
+    private final Setting<Boolean> killEffects = sgOthers.add(new BoolSetting.Builder()
+        .name("kill-effects")
+        .description("Stirbt ein Spieler (oder wen du gerade geschlagen hast): Abgang je Design und ein Grabkreuz steigt aus dem Boden.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> totemEffects = sgOthers.add(new BoolSetting.Builder()
+        .name("totem-effects")
+        .description("Totem-Pop: drei Ringe wie ein Gyroskop, goldener Blitz und Teilchen - bei dir und bei anderen.")
+        .defaultValue(true)
+        .build());
+
     private final Setting<Boolean> blockHighlight = sgOthers.add(new BoolSetting.Builder()
         .name("block-highlight")
         .description("Der Block, auf den du schaust, leuchtet.")
         .defaultValue(true)
         .build());
+
+    private record Kill(Vec3d feet, double yaw, double scale, double seed, double start) {}
+
+    private record Totem(int entityId, Vec3d feet, double height, double start) {}
 
     private record Ring(Vec3d pos, double start, double duration, double size, double shift, boolean shock) {}
 
@@ -163,12 +182,17 @@ public class FunVisuals extends Module {
 
     private static final double TRAIL_LIFE = 1.3;
     private static final double TARGET_TIME = 4.0;
+    private static final double KILL_TIME = 2.8;
+    private static final double TOTEM_TIME = 1.4;
 
     private final Random random = new Random();
     private final Sky skyPainter = new Sky();
     private final Fx fx = new Fx();
     private final List<Ring> rings = new ArrayList<>();
     private final List<Bit> bits = new ArrayList<>();
+    private final List<Kill> kills = new ArrayList<>();
+    private final List<Totem> totems = new ArrayList<>();
+    private final Set<Integer> dead = new HashSet<>();
     private final ArrayDeque<Fx.Sample> samples = new ArrayDeque<>();
     private final Map<Integer, Boolean> onGround = new HashMap<>();
     private final Map<Integer, Double> airPeak = new HashMap<>();
@@ -193,6 +217,9 @@ public class FunVisuals extends Module {
     public void onDeactivate() {
         rings.clear();
         bits.clear();
+        kills.clear();
+        totems.clear();
+        dead.clear();
         samples.clear();
         onGround.clear();
         airPeak.clear();
@@ -229,6 +256,19 @@ public class FunVisuals extends Module {
         if (acc.coconut$getType().getType() != PlayerInteractEntityC2SPacket.InteractType.ATTACK) return;
         targetId = acc.coconut$getEntityId();
         targetTime = now();
+    }
+
+    /** Totem-Pop (Status 35) kommt als Entity-Status; das Paket laeuft auf dem Netzwerk-Thread. */
+    @EventHandler
+    private void onReceive(PacketEvent.Receive event) {
+        if (!(event.packet instanceof EntityStatusS2CPacket packet) || packet.getStatus() != 35) return;
+        mc.execute(() -> {
+            if (mc.world == null || !totemEffects.get()) return;
+            Entity e = packet.getEntity(mc.world);
+            if (e == null) return;
+            totems.add(new Totem(e.getId(), e.getEntityPos(), e.getHeight(), now()));
+            burst(e.getEntityPos().add(0, e.getHeight() * 0.6, 0), 10, 16, false);
+        });
     }
 
     @EventHandler
@@ -269,6 +309,15 @@ public class FunVisuals extends Module {
                 }
                 lastHurt.put(e.getId(), hurt);
             }
+
+            // Tod: Spieler immer, sonst nur wen du gerade geschlagen hast
+            if (e instanceof LivingEntity living && e != mc.player && killEffects.get() && (living.isDead() || living.getHealth() <= 0)
+                && dead.add(e.getId()) && (e instanceof PlayerEntity || e.getId() == targetId && t - targetTime < 5)) {
+                kills.add(new Kill(e.getEntityPos(), living.bodyYaw, e.getHeight() / 1.8, random.nextDouble() * 100, t));
+                Vec3d center = e.getEntityPos().add(0, e.getHeight() * 0.6, 0);
+                burst(center, 16, 24, false);
+                rings.add(new Ring(center, t, 0.6, 2.6, random.nextDouble(), true));
+            }
         }
 
         for (Iterator<Bit> it = bits.iterator(); it.hasNext(); ) {
@@ -282,6 +331,9 @@ public class FunVisuals extends Module {
             if (--b.life <= 0) it.remove();
         }
         rings.removeIf(r -> t - r.start() > r.duration());
+        kills.removeIf(k -> t - k.start() > KILL_TIME);
+        totems.removeIf(k -> t - k.start() > TOTEM_TIME);
+        dead.removeIf(id -> mc.world.getEntityById(id) == null);
 
         if (trail.get()) {
             Vec3d pos = mc.player.getEntityPos();
@@ -415,6 +467,17 @@ public class FunVisuals extends Module {
             BlockState state = mc.world.getBlockState(pos);
             VoxelShape shape = state.getOutlineShape(mc.world, pos);
             if (!shape.isEmpty()) fx.blockHighlight(shape.getBoundingBox().offset(pos));
+        }
+
+        if (killEffects.get()) {
+            for (Kill k : kills) fx.kill(k.feet(), k.yaw(), k.scale(), k.seed(), Math.min(1, (t - k.start()) / KILL_TIME));
+        }
+        if (totemEffects.get()) {
+            for (Totem k : totems) {
+                Entity e = mc.world.getEntityById(k.entityId());
+                Vec3d feet = e != null ? e.getLerpedPos(td) : k.feet();
+                fx.totem(feet, k.height(), Math.min(1, (t - k.start()) / TOTEM_TIME));
+            }
         }
 
         Vec3d base = mc.player.getLerpedPos(td);
