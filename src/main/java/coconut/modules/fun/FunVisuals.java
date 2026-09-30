@@ -131,6 +131,19 @@ public class FunVisuals extends Module {
         .defaultValue(true)
         .build());
 
+    private final Setting<Boolean> handGlow = sgSelf.add(new BoolSetting.Builder()
+        .name("hand-glow")
+        .description("Leuchtender Umriss um Hand und Item in der ersten Person.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> glowTrail = sgSelf.add(new BoolSetting.Builder()
+        .name("glow-trail")
+        .description("Der Hand-Glow zieht beim Drehen und Bewegen nach wie eine Leuchtspur.")
+        .defaultValue(true)
+        .visible(handGlow::get)
+        .build());
+
     private final Setting<Boolean> enemyEffects = sgOthers.add(new BoolSetting.Builder()
         .name("enemy-effects")
         .description("Effekte an anderen Spielern in der Naehe.")
@@ -188,6 +201,8 @@ public class FunVisuals extends Module {
     private final Random random = new Random();
     private final Sky skyPainter = new Sky();
     private final Fx fx = new Fx();
+    private final coconut.modules.fun.visuals.HandGlow hand = new coconut.modules.fun.visuals.HandGlow();
+    private boolean handWasShown;
     private final List<Ring> rings = new ArrayList<>();
     private final List<Bit> bits = new ArrayList<>();
     private final List<Kill> kills = new ArrayList<>();
@@ -241,6 +256,19 @@ public class FunVisuals extends Module {
     public float[] fogColor(Camera camera) {
         if (!sky.get() || camera.getSubmersionType() != CameraSubmersionType.NONE) return null;
         return Sky.fog(palette());
+    }
+
+    /** Aus dem GameRendererMixin, direkt nach der Hand. */
+    public void afterHand() {
+        boolean show = handGlow.get() && mc.options.getPerspective().isFirstPerson() && mc.player != null && !mc.options.hudHidden;
+        if (!show) {
+            if (handWasShown) hand.reset();
+            handWasShown = false;
+            return;
+        }
+        handWasShown = true;
+        Palette p = palette();
+        hand.render(p.primary, p.secondary, glowTrail.get(), now());
     }
 
     public boolean hidesClouds() {

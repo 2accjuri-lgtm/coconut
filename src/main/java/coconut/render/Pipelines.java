@@ -233,6 +233,39 @@ public abstract class Pipelines {
             .build()
     );
 
+    /** Fun Visuals Hand-Glow: Maske von Hand/Item, nachleuchtend (kein Mischen - ersetzt). */
+    public static final RenderPipeline HAND_MASK = add(
+        new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+            .withLocation(Coconut.identifier("pipeline/hand_mask"))
+            .withVertexFormat(CoconutVertexFormats.POS2, DrawMode.TRIANGLES)
+            .withVertexShader(Coconut.identifier("shaders/blur.vsh"))
+            .withFragmentShader(Coconut.identifier("shaders/hand_mask.fsh"))
+            .withSampler("u_Depth")
+            .withSampler("u_Prev")
+            .withUniform("HandGlowData", UniformType.UNIFORM_BUFFER)
+            .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+            .withDepthWrite(false)
+            .withoutBlend()
+            .withCull(false)
+            .build()
+    );
+    /** Fun Visuals Hand-Glow: leuchtender Umriss um die Maske, additiv auf das Bild. */
+    public static final RenderPipeline HAND_GLOW = add(
+        new ExtendedRenderPipelineBuilder(MESH_UNIFORMS)
+            .withLocation(Coconut.identifier("pipeline/hand_glow"))
+            .withVertexFormat(CoconutVertexFormats.POS2, DrawMode.TRIANGLES)
+            .withVertexShader(Coconut.identifier("shaders/blur.vsh"))
+            .withFragmentShader(Coconut.identifier("shaders/hand_glow.fsh"))
+            .withSampler("u_Depth")
+            .withSampler("u_Mask")
+            .withUniform("HandGlowData", UniformType.UNIFORM_BUFFER)
+            .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+            .withDepthWrite(false)
+            .withBlend(BlendFunction.LIGHTNING)
+            .withCull(false)
+            .build()
+    );
+
     private static RenderPipeline add(RenderPipeline pipeline) {
         PIPELINES.add(pipeline);
         return pipeline;

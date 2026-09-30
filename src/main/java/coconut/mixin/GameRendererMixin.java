@@ -119,6 +119,17 @@ public abstract class GameRendererMixin implements IGameRenderer {
         Profilers.get().pop();
     }
 
+    /** Fun Visuals: direkt nach der Hand steht nur ihre Tiefe im Puffer - daraus wird der Hand-Glow. */
+    @Inject(
+        method = "renderWorld",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/render/GameRenderer;renderHand(FZLorg/joml/Matrix4f;)V", shift = At.Shift.AFTER)
+    )
+    private void coconut$afterHand(RenderTickCounter tickCounter, CallbackInfo ci) {
+        if (!Utils.canUpdate()) return;
+        coconut.modules.fun.FunVisuals visuals = Modules.get(coconut.modules.fun.FunVisuals.class);
+        if (visuals != null && visuals.isActive()) visuals.afterHand();
+    }
+
     /** Im Freecam zielt der Fadenkreuz-Strahl von der Kamera, nicht vom Spieler. */
     @Inject(method = "updateCrosshairTarget", at = @At("HEAD"), cancellable = true)
     private void updateTargetedEntityInvoke(float tickDelta, CallbackInfo info) {
