@@ -22,7 +22,7 @@ public final class Draw {
     }
 
     /** Waagrechter Ring (Kreisband) um {@code center}; Farbe laeuft mit dem Winkel durchs Theme. */
-    public static void ringFlat(Renderer3D r, VisualTheme theme, Vec3d center, double inner, double outer, int segments,
+    public static void ringFlat(Renderer3D r, Palette theme, Vec3d center, double inner, double outer, int segments,
                                 double colorShift, int alphaInner, int alphaOuter) {
         for (int i = 0; i < segments; i++) {
             double a0 = Math.PI * 2 * i / segments, a1 = Math.PI * 2 * (i + 1) / segments;

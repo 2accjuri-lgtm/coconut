@@ -3,19 +3,10 @@ package coconut.modules.fun.visuals;
 import coconut.util.render.color.Color;
 
 /**
- * Die fuenf Farbwelten von Fun Visuals: drei Effektfarben, die ineinander laufen, dazu der Himmel
- * (Zenit, Horizont, zwei Nebelfarben, Sterne) und das Himmelsobjekt.
+ * Farben eines Bildes: zwei gewaehlte Farben, daraus eine dritte und der Himmel (Zenit, Horizont,
+ * Nebel, Sterne) abgeleitet. Effekte laufen weich durch primaer -> sekundaer -> tertiaer.
  */
-public enum VisualTheme {
-    Neon(0x00F0FF, 0xFF2BD6, 0x7B5CFF, 0x02000F, 0x2A0060, 0xFF2BD6, 0x00F0FF, 0xCFF8FF, Celestial.RING_PLANET),
-    Inferno(0xFF3D00, 0xFFB300, 0xFF0055, 0x120000, 0x6E1200, 0xFF4400, 0xFFB300, 0xFFD9A0, Celestial.BLAZE_SUN),
-    Void(0xB026FF, 0x5D00FF, 0xFF4DF0, 0x000000, 0x16002B, 0x6A00FF, 0xFF00C8, 0xFFFFFF, Celestial.BLACK_HOLE),
-    Aurora(0x00FF9C, 0x00C8FF, 0xB14DFF, 0x00040C, 0x00283A, 0x00FF9C, 0xB14DFF, 0xE0FFF4, Celestial.AURORA),
-    Vaporwave(0xFF71CE, 0x01CDFE, 0xFFFB96, 0x14063A, 0xFF5FC8, 0xB967FF, 0x01CDFE, 0xFFF0FF, Celestial.STRIPED_SUN);
-
-    /** Was am Himmel haengt. */
-    public enum Celestial { RING_PLANET, BLAZE_SUN, BLACK_HOLE, AURORA, STRIPED_SUN }
-
+public final class Palette {
     public final int primary;
     public final int secondary;
     public final int tertiary;
@@ -24,21 +15,32 @@ public enum VisualTheme {
     public final int nebulaA;
     public final int nebulaB;
     public final int star;
-    public final Celestial celestial;
+    public final int dim;
 
-    VisualTheme(int primary, int secondary, int tertiary, int skyTop, int skyHorizon, int nebulaA, int nebulaB, int star, Celestial celestial) {
+    public Palette(int primary, int secondary, Design design) {
         this.primary = primary;
         this.secondary = secondary;
-        this.tertiary = tertiary;
-        this.skyTop = skyTop;
-        this.skyHorizon = skyHorizon;
-        this.nebulaA = nebulaA;
-        this.nebulaB = nebulaB;
-        this.star = star;
-        this.celestial = celestial;
+        this.tertiary = rgb(mix(lighten(primary, 0.35), lighten(secondary, 0.35), 0.5, 255));
+        this.nebulaA = primary;
+        this.nebulaB = secondary;
+        this.star = lighten(mix2(primary, secondary), 0.8);
+        if (design == Design.Synthwave) {
+            this.skyTop = rgb(mix(secondary, 0x000000, 0.9, 255));
+            this.skyHorizon = rgb(mix(primary, 0x000000, 0.25, 255));
+        } else if (design == Design.Inferno) {
+            this.skyTop = rgb(mix(primary, 0x000000, 0.94, 255));
+            this.skyHorizon = rgb(mix(primary, 0x000000, 0.55, 255));
+        } else if (design == Design.Void) {
+            this.skyTop = 0x000000;
+            this.skyHorizon = rgb(mix(primary, 0x000000, 0.85, 255));
+        } else {
+            this.skyTop = rgb(mix(secondary, 0x000000, 0.95, 255));
+            this.skyHorizon = rgb(mix(primary, 0x000000, 0.8, 255));
+        }
+        this.dim = rgb(mix(mix2(primary, secondary), 0x000000, 0.88, 255));
     }
 
-    /** Effektfarbe an Stelle {@code u} (0..1 wiederholt sich): primaer -> sekundaer -> tertiaer -> primaer, weich. */
+    /** Effektfarbe an Stelle {@code u} (0..1 wiederholt sich), weich durch alle drei Farben. */
     public Color cycle(double u, int alpha) {
         u = u - Math.floor(u);
         double x = u * 3;
@@ -61,13 +63,20 @@ public enum VisualTheme {
         return new Color((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, Math.max(0, Math.min(255, alpha)));
     }
 
-    /** Farbe aufhellen: 0 = unveraendert, 1 = weiss. */
     public static int lighten(int rgb, double t) {
         return rgb(mix(rgb, 0xFFFFFF, t, 255));
     }
 
+    public static int darken(int rgb, double t) {
+        return rgb(mix(rgb, 0x000000, t, 255));
+    }
+
     public static int rgb(Color c) {
         return (c.r << 16) | (c.g << 8) | c.b;
+    }
+
+    private static int mix2(int a, int b) {
+        return rgb(mix(a, b, 0.5, 255));
     }
 
     static double smooth(double t) {
