@@ -7,10 +7,10 @@ import coconut.event.events.world.TickEvent;
 import coconut.mixin.PlayerInteractEntityC2SPacketAccessor;
 import coconut.module.Categories;
 import coconut.module.Module;
-import coconut.modules.fun.visuals.Draw;
+import coconut.modules.fun.visuals.Env;
 import coconut.modules.fun.visuals.HandGlow;
 import coconut.modules.fun.visuals.Scene;
-import coconut.modules.fun.visuals.Sky;
+import coconut.modules.fun.visuals.Theme;
 import coconut.modules.fun.visuals.Tint;
 import coconut.render.Pipelines;
 import coconut.render.Renderer3D;
@@ -20,7 +20,6 @@ import coconut.setting.EnumSetting;
 import coconut.setting.IntSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
-import coconut.util.render.color.Color;
 import coconut.util.render.color.SettingColor;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,108 +40,94 @@ import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
 /**
- * Fun Visuals im Stil der Vorlagen: eine Farbe (Standard Weiss), Nachthimmel mit Sternen oder
- * Gitter, schwebende Draht-Wuerfel und Lichtpunkte, Hand-Glow mit weissem Rand, Glitzer- oder
- * Umriss-Chams an Spielern, Ziel-Ringe mit Geistern, China-Hut und Fluegel, dazu feine Ringe
- * beim Springen und Glitzer bei Treffern, Kills und Totem-Pops. Alles nur bei dir zu sehen.
+ * Themes nach den Vorlagen des Nutzers: Glitzer, Gold, Cyber, Sonne, Engel, Amethyst. Jedes Theme
+ * gestaltet die ganze Umgebung (Nebel nah und eingefaerbt, Himmel, was in der Luft schwebt, Boden),
+ * die Spieler (Chams, Ziel-Markierung) und dich (Totem-Aura mit Spur, Cosmetics, Hand-Glow). Nur
+ * bei dir zu sehen.
  *
- * <p>Gezeichnet wird nach der Welt ({@link Scene}, {@link Sky}); der Hand-Glow kommt direkt nach
- * der Hand ({@link HandGlow}, aus dem GameRendererMixin). Die Umriss-Chams nutzen den Vanilla-
- * Leucht-Umriss (MinecraftClientMixin/EntityMixin fragen {@link #outlineColor}).
+ * <p>Umgebung in {@link Env}, Spieler in {@link Scene}, Hand in {@link HandGlow}. Nebel ueber den
+ * FogRendererMixin, Wolken aus ueber den WorldRendererCloudsMixin, der Umriss um Spieler ueber das
+ * Vanilla-Leuchten (MinecraftClientMixin/EntityMixin fragen {@link #outlineColor}).
  */
 public class FunVisuals extends Module {
-    public enum SkyMode { Aus, Sterne, Gitter }
-
-    public enum Chams { Aus, Glitzer, Umriss }
+    public enum Cosmetic { Theme, Aus, Hut, Fluegel, Fluegel_und_Hut, Heiligenschein }
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
-    private final SettingGroup sgSelf = settings.createGroup("Du");
-    private final SettingGroup sgPlayers = settings.createGroup("Spieler");
+    private final SettingGroup sgParts = settings.createGroup("Teile");
 
-    private final Setting<SettingColor> color = sgGeneral.add(new ColorSetting.Builder()
-        .name("color")
-        .description("Die Farbe fuer alles - Weiss wie auf den Vorlagen, oder z. B. Gold oder Cyan.")
-        .defaultValue(new SettingColor(255, 255, 255))
+    private final Setting<Theme> theme = sgGeneral.add(new EnumSetting.Builder<Theme>()
+        .name("theme")
+        .description("Glitzer, Gold, Cyber, Sonne, Engel oder Amethyst - jedes gestaltet Umgebung, Spieler und dich komplett anders.")
+        .defaultValue(Theme.Cyber)
         .build());
 
-    private final Setting<Integer> worldDim = sgGeneral.add(new IntSetting.Builder()
-        .name("world-dim")
-        .description("Welt abdunkeln (Prozent), damit Glow und Sterne mehr wirken. 0 = aus.")
-        .defaultValue(35)
-        .range(0, 90)
-        .sliderRange(0, 90)
-        .build());
-
-    private final Setting<SkyMode> sky = sgGeneral.add(new EnumSetting.Builder<SkyMode>()
-        .name("sky")
-        .description("Nachthimmel mit Sternen, oder zusaetzlich mit einem Gitter ueber dem Himmel. Vanilla-Wolken sind dann aus.")
-        .defaultValue(SkyMode.Sterne)
-        .build());
-
-    private final Setting<Boolean> particles = sgGeneral.add(new BoolSetting.Builder()
-        .name("particles")
-        .description("Draht-Wuerfel und Lichtpunkte schweben in der Luft um dich.")
-        .defaultValue(true)
-        .build());
-
-    private final Setting<Boolean> handGlow = sgSelf.add(new BoolSetting.Builder()
-        .name("hand-glow")
-        .description("Weisser Rand und weicher Schein um Hand und Item.")
-        .defaultValue(true)
-        .build());
-
-    private final Setting<Boolean> glowLag = sgSelf.add(new BoolSetting.Builder()
-        .name("glow-lag")
-        .description("Der Schein schwingt beim Bewegen und Drehen leicht hinterher.")
-        .defaultValue(true)
-        .visible(handGlow::get)
-        .build());
-
-    private final Setting<Boolean> chinaHat = sgSelf.add(new BoolSetting.Builder()
-        .name("china-hat")
-        .description("Durchscheinender Kegelhut (dritte Person).")
-        .defaultValue(true)
-        .build());
-
-    private final Setting<Boolean> wings = sgSelf.add(new BoolSetting.Builder()
-        .name("wings")
-        .description("Weisse Fluegel (dritte Person).")
+    private final Setting<Boolean> customColor = sgGeneral.add(new BoolSetting.Builder()
+        .name("custom-color")
+        .description("Eigene Farbe statt der Farbe des Themes - Nebel, Himmel und Effekte richten sich danach.")
         .defaultValue(false)
         .build());
 
-    private final Setting<Boolean> jumpCircles = sgSelf.add(new BoolSetting.Builder()
-        .name("jump-circles")
-        .description("Feiner Leuchtring beim Abspringen und Landen - auch bei anderen.")
+    private final Setting<SettingColor> color = sgGeneral.add(new ColorSetting.Builder()
+        .name("color")
+        .description("Hauptfarbe.")
+        .defaultValue(new SettingColor(47, 230, 208))
+        .visible(customColor::get)
+        .build());
+
+    private final Setting<SettingColor> color2 = sgGeneral.add(new ColorSetting.Builder()
+        .name("color-2")
+        .description("Zweite Farbe (Akzente, Totem-Teilchen).")
+        .defaultValue(new SettingColor(255, 95, 210))
+        .visible(customColor::get)
+        .build());
+
+    private final Setting<Integer> environment = sgGeneral.add(new IntSetting.Builder()
+        .name("environment")
+        .description("Wie stark die Welt ersetzt wird. 100 = Minecraft ist weg, nur noch die eigene Welt des Themes. 0 = normale Welt.")
+        .defaultValue(100)
+        .range(0, 100)
+        .sliderRange(0, 100)
+        .build());
+
+    private final Setting<Boolean> aura = sgParts.add(new BoolSetting.Builder()
+        .name("aura")
+        .description("Totem-Teilchen kreisen um dich und bleiben als Spur hinter dir in der Luft.")
         .defaultValue(true)
         .build());
 
-    private final Setting<Chams> chams = sgPlayers.add(new EnumSetting.Builder<Chams>()
+    private final Setting<Boolean> veils = sgParts.add(new BoolSetting.Builder()
+        .name("veils")
+        .description("Schleier: Seidenbaender wehen hinter dir, Bodennebel zieht, grosse Lichtvorhaenge rund um dich.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Cosmetic> cosmetic = sgParts.add(new EnumSetting.Builder<Cosmetic>()
+        .name("cosmetic")
+        .description("Was du in der dritten Person traegst. Theme = was zum Theme gehoert.")
+        .defaultValue(Cosmetic.Theme)
+        .build());
+
+    private final Setting<Boolean> chams = sgParts.add(new BoolSetting.Builder()
         .name("chams")
-        .description("Glitzer: Spieler silbrig mit funkelnden Sternen. Umriss: leuchtende Kontur in der Farbe. Du selbst in der dritten Person auch.")
-        .defaultValue(Chams.Glitzer)
+        .description("Spieler im Stil des Themes: Glitzer, Gold-Skelett, Hologramm, Gold, Umriss oder Eis.")
+        .defaultValue(true)
         .build());
 
-    private final Setting<Boolean> target = sgPlayers.add(new BoolSetting.Builder()
+    private final Setting<Boolean> target = sgParts.add(new BoolSetting.Builder()
         .name("target")
-        .description("Wen du schlaegst: sich drehende Ringe und drei Geister mit Schweif, auch durch Waende.")
+        .description("Wen du schlaegst, wird markiert (Geister, Riese, Ringscheiben, Karten oder Fadenkreuz) - auch durch Waende.")
         .defaultValue(true)
         .build());
 
-    private final Setting<Boolean> hitEffects = sgPlayers.add(new BoolSetting.Builder()
-        .name("hit-effects")
-        .description("Treffer spruehen Glitzer.")
+    private final Setting<Boolean> handGlow = sgParts.add(new BoolSetting.Builder()
+        .name("hand-glow")
+        .description("Weisser Rand und Schein um Hand und Item, schwingt beim Bewegen nach.")
         .defaultValue(true)
         .build());
 
-    private final Setting<Boolean> killEffects = sgPlayers.add(new BoolSetting.Builder()
-        .name("kill-effects")
-        .description("Stirbt ein Spieler (oder wen du gerade geschlagen hast): er zerfaellt in Glitzer, der aufsteigt.")
-        .defaultValue(true)
-        .build());
-
-    private final Setting<Boolean> totemEffects = sgPlayers.add(new BoolSetting.Builder()
-        .name("totem-effects")
-        .description("Totem-Pop: goldene Ringe und Glitzer - bei dir und bei anderen.")
+    private final Setting<Boolean> moments = sgParts.add(new BoolSetting.Builder()
+        .name("effects")
+        .description("Ringe beim Springen, Glitzer bei Treffern, Zerfall bei Kills, Ringe und Teilchen bei Totem-Pops.")
         .defaultValue(true)
         .build());
 
@@ -156,20 +141,24 @@ public class FunVisuals extends Module {
         Vec3d pos, prev, vel;
         double size;
         boolean star;
-        int life, maxLife;
+        int life, maxLife, color;
     }
 
     private static final double TARGET_TIME = 4.0;
     private static final double KILL_TIME = 2.6;
     private static final double TOTEM_TIME = 1.3;
+    private static final int MAX_SPECKS = 900;
 
     private final Random random = new Random();
-    private final Sky skyPainter = new Sky();
+    private final Env env = new Env();
     private final Scene scene = new Scene();
     private final HandGlow hand = new HandGlow();
     private final List<Ring> rings = new ArrayList<>();
     private final List<Bit> bits = new ArrayList<>();
+    private final List<Scene.Speck> specks = new ArrayList<>();
     private final List<Kill> kills = new ArrayList<>();
+    /** Dein Weg der letzten Sekunde - die Schleier wehen daran entlang. */
+    private final java.util.ArrayDeque<Vec3d> path = new java.util.ArrayDeque<>();
     private final List<Totem> totems = new ArrayList<>();
     private final Set<Integer> dead = new HashSet<>();
     private final Map<Integer, Boolean> onGround = new HashMap<>();
@@ -177,7 +166,7 @@ public class FunVisuals extends Module {
     private final long startNanos = System.nanoTime();
 
     private Renderer3D overlay;
-    private Renderer3D skyRenderer;
+    private Renderer3D dome;
     private Renderer3D solid;
     private Renderer3D glow;
     private Renderer3D xray;
@@ -187,14 +176,16 @@ public class FunVisuals extends Module {
     private double targetTime = -100;
 
     public FunVisuals() {
-        super(Categories.Fun, "fun-visuals", "Glow, Glitzer, Sternenhimmel, Ziel-Ringe, Hut und Fluegel - im Stil der Vorlagen.",
-            "visuals", "sky", "chams", "glitter", "hand glow", "china hat", "wings", "target", "jump circles");
+        super(Categories.Fun, "fun-visuals", "Themes: Umgebung, Totem-Aura, Chams, Ziel, Cosmetics und Hand-Glow im Stil der Vorlagen.",
+            "visuals", "theme", "sky", "chams", "glitter", "hand glow", "china hat", "wings", "target", "aura", "totem");
     }
 
     @Override
     public void onDeactivate() {
         rings.clear();
         bits.clear();
+        specks.clear();
+        path.clear();
         kills.clear();
         totems.clear();
         dead.clear();
@@ -207,34 +198,50 @@ public class FunVisuals extends Module {
         return (System.nanoTime() - startNanos) / 1e9;
     }
 
-    private int rgb() {
+    private int primary() {
+        if (!customColor.get()) return theme.get().primary;
         SettingColor c = color.get();
+        return (c.r << 16) | (c.g << 8) | c.b;
+    }
+
+    private int secondary() {
+        if (!customColor.get()) return theme.get().secondary;
+        SettingColor c = color2.get();
         return (c.r << 16) | (c.g << 8) | c.b;
     }
 
     // ------------------------------------------------------------------ Schnittstellen fuer Mixins
 
-    /** Nebel und Hintergrund in der Horizontfarbe des Nachthimmels (nicht unter Wasser). */
+    /** Nebel in der Theme-Farbe (nicht unter Wasser/Lava). */
     public float[] fogColor(Camera camera) {
-        if (sky.get() == SkyMode.Aus || camera.getSubmersionType() != CameraSubmersionType.NONE) return null;
-        return Tint.floats(Sky.horizon(rgb()));
+        if (environment.get() <= 0 || camera.getSubmersionType() != CameraSubmersionType.NONE) return null;
+        return Tint.floats(Env.fogColor(theme.get(), primary()));
+    }
+
+    /** Wie weit man sieht: bei voller Staerke 24 Bloecke, bei 0 normal. */
+    public float fogEnd() {
+        if (environment.get() <= 0 || mc.gameRenderer == null) return -1;
+        if (mc.gameRenderer.getCamera().getSubmersionType() != CameraSubmersionType.NONE) return -1;
+        double f = environment.get() / 100.0;
+        double normal = mc.gameRenderer.getViewDistanceBlocks();
+        return (float) (normal + (24 - normal) * f);
     }
 
     public boolean hidesClouds() {
-        return sky.get() != SkyMode.Aus;
+        return environment.get() > 0;
     }
 
-    /**
-     * Farbe des Vanilla-Umrisses fuer diese Entity, oder -1, wenn Fun Visuals sie nicht umrandet.
-     * Glitzer bekommt einen hellgrauen Schein, Umriss die gewaehlte Farbe.
-     */
+    /** Farbe des Vanilla-Umrisses, oder -1. */
     public int outlineColor(Entity e) {
-        if (!(e instanceof PlayerEntity) || e.isInvisible() || chams.get() == Chams.Aus) return -1;
+        if (!chams.get() || !(e instanceof PlayerEntity) || e.isInvisible()) return -1;
         if (e == mc.player && mc.options.getPerspective().isFirstPerson()) return -1;
-        return chams.get() == Chams.Umriss ? rgb() : 0xC8C8D2;
+        return switch (theme.get().chams) {
+            case GLITTER -> 0xC8C8D2;
+            case OUTLINE, ICE -> 0xFFFFFF;
+            default -> Tint.lighten(primary(), 0.2);
+        };
     }
 
-    /** Aus dem GameRendererMixin, direkt nach der Hand. */
     public void afterHand() {
         boolean show = handGlow.get() && mc.options.getPerspective().isFirstPerson() && mc.player != null && !mc.options.hudHidden;
         if (!show) {
@@ -243,7 +250,8 @@ public class FunVisuals extends Module {
             return;
         }
         handWasShown = true;
-        hand.render(rgb(), glowLag.get(), now());
+        int glowColor = theme.get().chams == Theme.Chams.GLITTER || theme.get() == Theme.Engel ? 0xFFFFFF : primary();
+        hand.render(glowColor, true, now());
     }
 
     // ------------------------------------------------------------------ Ereignisse
@@ -262,11 +270,15 @@ public class FunVisuals extends Module {
     private void onReceive(PacketEvent.Receive event) {
         if (!(event.packet instanceof EntityStatusS2CPacket packet) || packet.getStatus() != 35) return;
         mc.execute(() -> {
-            if (mc.world == null || !totemEffects.get()) return;
+            if (mc.world == null || !moments.get()) return;
             Entity e = packet.getEntity(mc.world);
             if (e == null) return;
             totems.add(new Totem(e.getId(), e.getEntityPos(), e.getHeight(), now()));
-            burst(e.getEntityPos().add(0, e.getHeight() * 0.6, 0), 22);
+            scene.primary = primary();
+            scene.secondary = secondary();
+            for (int i = 0; i < 4; i++) scene.emitAura(specks, random, e.getEntityPos(), e.getHeight(), now() + i * 0.4, 18);
+            for (Scene.Speck s : specks.subList(Math.max(0, specks.size() - 72), specks.size())) s.vel = s.vel.multiply(6).add(0, 0.05, 0);
+            burst(e.getEntityPos().add(0, e.getHeight() * 0.6, 0), 20);
         });
     }
 
@@ -275,24 +287,40 @@ public class FunVisuals extends Module {
         if (mc.world == null || mc.player == null) return;
         double t = now();
 
-        for (Entity e : mc.world.getEntities()) {
-            if (e.squaredDistanceTo(mc.player) > 48 * 48) continue;
+        if (aura.get()) {
+            scene.primary = primary();
+            scene.secondary = secondary();
+            scene.emitAura(specks, random, mc.player.getEntityPos(), mc.player.getHeight(), t, 6);
+        }
+        for (Iterator<Scene.Speck> it = specks.iterator(); it.hasNext(); ) {
+            Scene.Speck s = it.next();
+            s.prev = s.pos;
+            s.vel = s.vel.multiply(0.95).add(0, -0.0015, 0);
+            s.pos = s.pos.add(s.vel);
+            s.rot += s.spin;
+            if (--s.life <= 0) it.remove();
+        }
+        if (specks.size() > MAX_SPECKS) specks.subList(0, specks.size() - MAX_SPECKS).clear();
+        path.addLast(mc.player.getEntityPos());
+        if (environment.get() > 0) env.scanTerrain(mc.world, mc.player.getEntityPos());
+        while (path.size() > 22) path.removeFirst();
 
-            if (e instanceof PlayerEntity p && jumpCircles.get()) {
-                boolean ground = p.isOnGround();
-                Boolean was = onGround.put(p.getId(), ground);
-                if (was != null && was != ground) rings.add(new Ring(p.getEntityPos().add(0, 0.02, 0), t, ground ? 0.9 : 0.7, ground ? 1.7 : 1.2));
-            }
-
-            if (!(e instanceof LivingEntity living) || e == mc.player) continue;
-            if (hitEffects.get()) {
+        if (moments.get()) {
+            for (Entity e : mc.world.getEntities()) {
+                if (e.squaredDistanceTo(mc.player) > 48 * 48) continue;
+                if (e instanceof PlayerEntity p) {
+                    boolean ground = p.isOnGround();
+                    Boolean was = onGround.put(p.getId(), ground);
+                    if (was != null && was != ground) rings.add(new Ring(p.getEntityPos().add(0, 0.02, 0), t, ground ? 0.9 : 0.7, ground ? 1.8 : 1.2));
+                }
+                if (!(e instanceof LivingEntity living) || e == mc.player) continue;
                 int hurt = living.hurtTime;
                 if (hurt > lastHurt.getOrDefault(e.getId(), 0)) burst(e.getEntityPos().add(0, e.getHeight() * 0.6, 0), 14);
                 lastHurt.put(e.getId(), hurt);
-            }
-            if (killEffects.get() && (living.isDead() || living.getHealth() <= 0) && dead.add(e.getId())
-                && (e instanceof PlayerEntity || e.getId() == targetId && t - targetTime < 5)) {
-                kills.add(new Kill(e.getEntityPos(), living.bodyYaw, e.getHeight() / 1.8, random.nextDouble() * 100, t));
+                if ((living.isDead() || living.getHealth() <= 0) && dead.add(e.getId())
+                    && (e instanceof PlayerEntity || e.getId() == targetId && t - targetTime < 5)) {
+                    kills.add(new Kill(e.getEntityPos(), living.bodyYaw, e.getHeight() / 1.8, random.nextDouble() * 100, t));
+                }
             }
         }
 
@@ -321,6 +349,7 @@ public class FunVisuals extends Module {
             b.prev = b.pos;
             b.size = 0.08 + random.nextDouble() * 0.1;
             b.star = random.nextDouble() < 0.6;
+            b.color = random.nextBoolean() ? primary() : secondary();
             b.maxLife = b.life = 12 + random.nextInt(14);
             bits.add(b);
         }
@@ -334,7 +363,7 @@ public class FunVisuals extends Module {
         if (mc.world == null || mc.player == null) return;
         if (overlay == null) {
             overlay = new Renderer3D(Pipelines.WORLD_COLORED_LINES, Pipelines.WORLD_COLORED);
-            skyRenderer = new Renderer3D(Pipelines.WORLD_COLORED_LINES_DEPTH, Pipelines.WORLD_COLORED_DEPTH);
+            dome = new Renderer3D(Pipelines.WORLD_COLORED_LINES_DEPTH, Pipelines.WORLD_COLORED_DEPTH);
             solid = new Renderer3D(Pipelines.WORLD_COLORED_LINES_DEPTH, Pipelines.WORLD_COLORED_DEPTH);
             glow = new Renderer3D(Pipelines.WORLD_GLOW_LINES, Pipelines.WORLD_GLOW);
             xray = new Renderer3D(Pipelines.WORLD_GLOW_XRAY_LINES, Pipelines.WORLD_GLOW_XRAY);
@@ -342,95 +371,109 @@ public class FunVisuals extends Module {
         Camera camera = mc.gameRenderer.getCamera();
         double t = now();
         float td = event.tickDelta;
-        int col = rgb();
+        Theme th = theme.get();
+        int prim = primary(), sec = secondary();
+        Vec3d eye = camera.getCameraPos();
+
+        env.overlay = overlay;
+        env.dome = dome;
+        env.glow = glow;
+        env.solid = solid;
+        env.theme = th;
+        env.primary = prim;
+        env.secondary = sec;
+        env.fog = Env.fogColor(th, prim);
+        env.eye = eye;
+        env.t = t;
         scene.glow = glow;
         scene.xray = xray;
         scene.solid = solid;
-        scene.color = col;
-        scene.eye = camera.getCameraPos();
+        scene.theme = th;
+        scene.primary = prim;
+        scene.secondary = sec;
+        scene.eye = eye;
         scene.t = t;
         scene.td = td;
 
         overlay.begin();
-        skyRenderer.begin();
+        dome.begin();
         solid.begin();
         glow.begin();
         xray.begin();
 
-        if (worldDim.get() > 0) dim(camera, worldDim.get() / 100.0, col);
-        if (sky.get() != SkyMode.Aus) {
-            double radius = Math.max(160, mc.gameRenderer.getFarPlaneDistance() * 0.55);
-            skyPainter.render(skyRenderer, glow, col, sky.get() == SkyMode.Gitter, scene.eye, radius, t);
+        boolean underwater = camera.getSubmersionType() != CameraSubmersionType.NONE;
+        if (environment.get() > 0 && !underwater) {
+            double aspect = mc.getWindow().getFramebufferWidth() / (double) Math.max(1, mc.getWindow().getFramebufferHeight());
+            env.tint(environment.get() / 100.0, camera.getYaw(), camera.getPitch(), mc.options.getFov().getValue(), aspect);
+            double radius = Math.min(mc.gameRenderer.getFarPlaneDistance() * 0.9, Math.max(fogEnd() * 2.5, 60));
+            env.sky(radius);
+            Vec3d feet = mc.player.getLerpedPos(td);
+            env.floor(feet);
+            env.air(feet.add(0, 1, 0));
+            env.ground(feet);
+            if (veils.get()) {
+                env.mist(feet);
+                env.curtains(feet);
+            }
         }
-        if (particles.get()) scene.ambient(mc.player.getLerpedPos(td).add(0, 1, 0));
 
-        if (chams.get() == Chams.Glitzer) {
+        if (chams.get()) {
             for (PlayerEntity p : mc.world.getPlayers()) {
                 if (p.isInvisible() || p.squaredDistanceTo(mc.player) > 64 * 64) continue;
                 if (p == mc.player && mc.options.getPerspective().isFirstPerson()) continue;
-                scene.glitter(p);
+                scene.chams(p);
             }
         }
         if (target.get() && t - targetTime < TARGET_TIME) {
             Entity e = mc.world.getEntityById(targetId);
             if (e instanceof LivingEntity living && living.isAlive()) scene.target(e, Math.min(1, (TARGET_TIME - (t - targetTime)) / 0.6));
         }
+        for (Scene.Speck s : specks) scene.drawSpeck(s);
+        if (veils.get() && !path.isEmpty()) {
+            List<Vec3d> pts = new ArrayList<>(path);
+            pts.set(pts.size() - 1, mc.player.getLerpedPos(td));
+            scene.veils(pts, mc.player.getHeight());
+        }
 
         for (Ring r : rings) {
             double p = (t - r.start()) / r.duration();
             if (p >= 0 && p <= 1) scene.jumpRing(r.pos(), 0.15 + r.size() * (1 - Math.pow(1 - p, 3)), p);
         }
-        for (Bit b : bits) scene.sparkleBit(b.prev.lerp(b.pos, td), b.size, b.life / (double) b.maxLife, b.star);
+        for (Bit b : bits) scene.sparkleBit(b.prev.lerp(b.pos, td), b.size, b.life / (double) b.maxLife, b.star, b.color);
         for (Kill k : kills) scene.kill(k.feet(), k.yaw(), k.scale(), k.seed(), Math.min(1, (t - k.start()) / KILL_TIME));
         for (Totem k : totems) {
             Entity e = mc.world.getEntityById(k.entityId());
             scene.totem(e != null ? e.getLerpedPos(td) : k.feet(), k.height(), Math.min(1, (t - k.start()) / TOTEM_TIME));
         }
 
-        if (!mc.options.getPerspective().isFirstPerson() && !mc.player.isInvisible()) {
-            PlayerEntity p = mc.player;
-            Vec3d base = p.getLerpedPos(td);
-            double yaw = Math.toRadians(MathHelper.lerpAngleDegrees(td, p.lastBodyYaw, p.bodyYaw));
-            Vec3d fwd = new Vec3d(-Math.sin(yaw), 0, Math.cos(yaw));
-            Vec3d right = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
-            if (chinaHat.get()) scene.chinaHat(new Vec3d(base.x, base.y + p.getHeight(), base.z));
-            if (wings.get()) scene.wings(new Vec3d(base.x, base.y + p.getHeight() * 0.74, base.z).subtract(fwd.multiply(0.18)), right, fwd);
-        }
+        if (!mc.options.getPerspective().isFirstPerson() && !mc.player.isInvisible()) drawCosmetics(th, td);
 
         overlay.render(event.matrices);
-        skyRenderer.render(event.matrices);
+        dome.render(event.matrices);
         solid.render(event.matrices);
         glow.render(event.matrices);
         xray.render(event.matrices);
     }
 
-    /** Welt abdunkeln: ein Schleier knapp vor der Kamera, zum Rand hin etwas dunkler. */
-    private void dim(Camera camera, double strength, int col) {
-        double yaw = Math.toRadians(camera.getYaw()), pitch = Math.toRadians(camera.getPitch());
-        Vec3d f = new Vec3d(-Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
-        Vec3d r = f.crossProduct(new Vec3d(0, 1, 0)).normalize();
-        Vec3d u = r.crossProduct(f).normalize();
-        double d = 0.2;
-        double aspect = mc.getWindow().getFramebufferWidth() / (double) Math.max(1, mc.getWindow().getFramebufferHeight());
-        double halfH = d * Math.tan(Math.toRadians(Math.min(170, mc.options.getFov().getValue() * 1.25)) / 2) * 1.3, halfW = halfH * aspect;
-        Vec3d c = scene.eye.add(f.multiply(d));
-        int tint = Tint.mix(0x000003, col, 0.04);
-        int n = 8;
-        for (int i = 0; i < n; i++) {
-            for (int j = 0; j < n; j++) {
-                double x0 = -1 + 2.0 * i / n, x1 = -1 + 2.0 * (i + 1) / n, y0 = -1 + 2.0 * j / n, y1 = -1 + 2.0 * (j + 1) / n;
-                Draw.quad(overlay, at(c, r, u, halfW, halfH, x0, y0), at(c, r, u, halfW, halfH, x0, y1), at(c, r, u, halfW, halfH, x1, y1),
-                    at(c, r, u, halfW, halfH, x1, y0), veil(tint, strength, x0, y0), veil(tint, strength, x0, y1), veil(tint, strength, x1, y1), veil(tint, strength, x1, y0));
-            }
+    private void drawCosmetics(Theme th, float td) {
+        Cosmetic c = cosmetic.get();
+        boolean hat, wings, halo = c == Cosmetic.Heiligenschein;
+        if (c == Cosmetic.Theme) {
+            hat = th.look != Theme.Look.NONE;
+            wings = th.look == Theme.Look.WINGS_HAT;
+        } else {
+            hat = c == Cosmetic.Hut || c == Cosmetic.Fluegel_und_Hut;
+            wings = c == Cosmetic.Fluegel || c == Cosmetic.Fluegel_und_Hut;
         }
-    }
-
-    private static Vec3d at(Vec3d c, Vec3d r, Vec3d u, double hw, double hh, double x, double y) {
-        return c.add(r.multiply(x * hw)).add(u.multiply(y * hh));
-    }
-
-    private static Color veil(int tint, double strength, double x, double y) {
-        double edge = Math.min(1, (x * x + y * y) / 1.6);
-        return Tint.of(tint, (int) (255 * Math.min(0.95, strength * (0.85 + 0.3 * edge))));
+        if (!hat && !wings && !halo) return;
+        PlayerEntity p = mc.player;
+        Vec3d base = p.getLerpedPos(td);
+        double yaw = Math.toRadians(MathHelper.lerpAngleDegrees(td, p.lastBodyYaw, p.bodyYaw));
+        Vec3d fwd = new Vec3d(-Math.sin(yaw), 0, Math.cos(yaw));
+        Vec3d right = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
+        Vec3d headTop = new Vec3d(base.x, base.y + p.getHeight(), base.z);
+        if (hat) scene.chinaHat(headTop, yaw);
+        if (halo) scene.halo(headTop);
+        if (wings) scene.wings(new Vec3d(base.x, base.y + p.getHeight() * 0.74, base.z).subtract(fwd.multiply(0.18)), right, fwd);
     }
 }
