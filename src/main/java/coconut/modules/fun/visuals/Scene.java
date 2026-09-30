@@ -176,114 +176,124 @@ public final class Scene {
 
     // ================================================================== Chams
 
-    /** Chams an einem Spieler - je Theme. Der Umriss selbst kommt vom Vanilla-Leuchten (siehe outlineColor). */
-    public void chams(LivingEntity e) {
-        Pose p = pose(e);
-        switch (theme.chams) {
-            case GLITTER -> glitter(e, p);
-            case SKELETON -> skeleton(p);
-            case HOLOGRAM -> {
-                for (Part part : PARTS) {
-                    Vec3d[] v = corners(p, part, 0.02);
-                    double scan = 0.5 + 0.5 * Math.sin(t * 4 + part.kind());
-                    boxFill(glow, v, prim((int) (45 + 35 * scan)), 20);
-                    boxEdges(glow, v, Tint.of(Tint.lighten(primary, 0.5), 220));
-                }
-                aura(p, primary, 55, 1.0);
-            }
-            case GOLDEN -> {
-                for (Part part : PARTS) {
-                    Vec3d[] v = corners(p, part, 0.02);
-                    boxFill(glow, v, prim(120), 40);
-                    boxEdges(glow, v, white(170));
-                }
-                aura(p, primary, 90, 1.2);
-                for (int i = 0; i < 6; i++) {
-                    double ph = (t * 0.8 + hash(i + e.getId())) % 1.0;
-                    Vec3d q = p.feet.add((hash(i * 3.3) - 0.5) * 0.8, ph * 2.2 * p.scale, (hash(i * 7.1) - 0.5) * 0.8);
-                    Draw.glowDot(glow, q, Draw.basis(eye, q), 0.08, white((int) (230 * (1 - ph))), prim(0));
-                }
-            }
-            case ICE -> {
-                int ice = Tint.mix(secondary, 0xFFFFFF, 0.2);
-                for (Part part : PARTS) {
-                    Vec3d[] v = corners(p, part, 0.025);
-                    boxFill(glow, v, Tint.of(ice, 95), 30);
-                    boxEdges(glow, v, white(200));
-                }
-                aura(p, 0xFFFFFF, 50, 1.0);
-            }
-            case OUTLINE -> aura(p, 0xFFFFFF, 70, 1.1);
-        }
-    }
+    /** Ein weicher Koerperabschnitt: von a nach b mit Radius r. */
+    private record Seg(Vec3d a, Vec3d b, double r) {}
 
-    /** Weicher Schein um den ganzen Koerper (Leuchtpunkte entlang der Mitte). */
-    private void aura(Pose p, int col, int alpha, double size) {
-        for (int i = 0; i < 5; i++) {
-            Vec3d c = p.feet.add(0, (0.25 + i * 0.4) * p.scale, 0);
-            double f = near(c);
-            Draw.glowDot(glow, c, Draw.basis(eye, c), 0.75 * size * p.scale, Tint.of(col, (int) (alpha * f)), Tint.of(col, 0));
-        }
-    }
-
-    private void glitter(LivingEntity e, Pose p) {
-        int fill = Tint.mix(primary, 0x5C5C66, 0.7);
-        aura(p, 0xC8C8D0, 60, 1.35);
-        long frame = (long) (t * 24);
-        for (int k = 0; k < PARTS.length; k++) {
-            Part part = PARTS[k];
-            boxFill(solid, corners(p, part, 0.018), Tint.of(fill, 215), 25);
-            int specks = k <= 1 ? 110 : 55;
-            for (int i = 0; i < specks; i++) {
-                double h1 = hash(k * 1000 + i + e.getId() * 7.13), h2 = hash(h1 * 91 + 3), h3 = hash(h2 * 57 + 11);
-                int face = (int) (hash(h3 * 13) * 6);
-                double x = part.x0() + (part.x1() - part.x0()) * (face == 0 ? -0.04 : face == 1 ? 1.04 : h1);
-                double y = part.y0() + (part.y1() - part.y0()) * (face == 2 ? -0.04 : face == 3 ? 1.04 : h2);
-                double z = part.z0() + (part.z1() - part.z0()) * (face == 4 ? -0.04 : face == 5 ? 1.04 : h3);
-                double flick = hash(i * 3.7 + frame + k * 17);
-                if (flick < 0.3) continue;
-                Vec3d w = world(p, part, x, y, z);
-                Draw.billboard(glow, w, Draw.basis(eye, w), (0.01 + 0.01 * flick) * p.scale, white((int) (255 * flick)));
-            }
-            for (double[] s : SURFACE[k]) {
-                double tw = Math.pow(Math.max(0, Math.sin(t * s[4] + s[3])), 3);
-                if (tw < 0.05) continue;
-                double x = part.x0() - 0.03 + (part.x1() - part.x0() + 0.06) * s[0];
-                double y = part.y0() - 0.03 + (part.y1() - part.y0() + 0.06) * s[1];
-                double z = part.z0() - 0.03 + (part.z1() - part.z0() + 0.06) * s[2];
-                Vec3d w = world(p, part, x, y, z);
-                Draw.sparkle(glow, w, Draw.basis(eye, w), 0.1 * p.scale * (0.5 + tw), white((int) (255 * tw)));
-            }
-        }
-    }
-
-    /** Gold-Skelett: Koerper fast schwarz, leuchtende Knochen, die sich mitbewegen. */
-    private void skeleton(Pose p) {
-        for (Part part : PARTS) boxFill(solid, corners(p, part, 0.015), Tint.of(0x0A0806, 200), 10);
-        Color bone = Tint.of(Tint.lighten(primary, 0.2), 255);
+    /** Der Koerper als runde Abschnitte (Rumpf, Kopf, Arme, Beine), die sich mit der Pose bewegen. */
+    private List<Seg> segments(Pose p) {
+        List<Seg> out = new ArrayList<>();
         Part torso = PARTS[0], head = PARTS[1];
-        Vec3d neck = world(p, torso, 0, 1.45, 0), pelvis = world(p, torso, 0, 0.8, 0);
-        Draw.line(glow, neck, pelvis, bone, bone);
-        Draw.line(glow, world(p, torso, -0.22, 1.42, 0), world(p, torso, 0.22, 1.42, 0), bone, bone);
-        Draw.line(glow, world(p, torso, -0.12, 0.8, 0), world(p, torso, 0.12, 0.8, 0), bone, bone);
-        for (int r = 0; r < 3; r++) {
-            double y = 1.3 - r * 0.13;
-            Draw.line(glow, world(p, torso, -0.16, y, 0), world(p, torso, 0.16, y, 0), Draw.alpha(bone, 150), Draw.alpha(bone, 150));
-        }
+        out.add(new Seg(world(p, torso, 0, 1.42, 0), world(p, torso, 0, 0.82, 0), 0.2 * p.scale));
+        Vec3d hc = world(p, head, 0, 1.75, 0);
+        out.add(new Seg(hc, hc, 0.25 * p.scale));
         for (int k = 2; k <= 5; k++) {
             Part limb = PARTS[k];
             double cx = (limb.x0() + limb.x1()) / 2;
-            Vec3d a = world(p, limb, cx, limb.y1() - 0.08, 0), b = world(p, limb, cx, limb.y0() + 0.05, 0);
-            Draw.line(glow, a, b, bone, bone);
-            Vec3d j = world(p, limb, cx, (limb.y0() + limb.y1()) / 2, 0);
-            Draw.glowDot(glow, j, Draw.basis(eye, j), 0.05, bone, Draw.alpha(bone, 0));
+            out.add(new Seg(world(p, limb, cx, limb.y1() - 0.08, 0), world(p, limb, cx, limb.y0() + 0.06, 0), (k <= 3 ? 0.1 : 0.115) * p.scale));
         }
-        Vec3d[] hv = corners(p, head, -0.06);
-        boxEdges(glow, hv, bone);
-        Vec3d eyeL = world(p, head, -0.1, 1.78, 0.26), eyeR = world(p, head, 0.1, 1.78, 0.26);
-        Draw.glowDot(glow, eyeL, Draw.basis(eye, eyeL), 0.05, white(255), prim(0));
-        Draw.glowDot(glow, eyeR, Draw.basis(eye, eyeR), 0.05, white(255), prim(0));
-        aura(p, primary, 50, 1.0);
+        return out;
+    }
+
+    /** Weiche Leuchtfuellung eines Abschnitts: viele sanfte Lichtpunkte entlang der Achse. */
+    private void softSeg(Renderer3D r, Seg s, int col, int alpha, double spread) {
+        double len = s.a().distanceTo(s.b());
+        int n = Math.max(1, (int) Math.ceil(len / (s.r() * 0.7)));
+        for (int i = 0; i <= n; i++) {
+            Vec3d q = s.a().lerp(s.b(), n == 0 ? 0 : i / (double) n);
+            Vec3d[] b = Draw.basis(eye, q);
+            Draw.glowDot(r, q, b, s.r() * spread, Tint.of(col, alpha), Tint.of(col, 0));
+        }
+    }
+
+    /** Chams an einem Spieler - je Theme, alles rund und weich. */
+    public void chams(LivingEntity e) {
+        Pose p = pose(e);
+        List<Seg> segs = segments(p);
+        double f = near(p.feet.add(0, 1, 0));
+        if (f <= 0) return;
+        switch (theme.chams) {
+            case GLITTER -> glitter(e, segs, f);
+            case SKELETON -> skeleton(segs, f);
+            case HOLOGRAM -> {
+                for (Seg sg : segs) {
+                    softSeg(glow, sg, primary, (int) (70 * f), 2.4);
+                    softSeg(glow, sg, Tint.lighten(primary, 0.6), (int) (90 * f), 1.0);
+                }
+                double y = p.feet.y + ((t * 0.7) % 1.0) * 2 * p.scale;
+                Draw.ringFlat(glow, new Vec3d(p.feet.x, y, p.feet.z), 0.45, 0.5, 48, prim((int) (200 * f)), prim(0));
+            }
+            case GOLDEN -> {
+                for (Seg sg : segs) {
+                    softSeg(glow, sg, primary, (int) (110 * f), 2.6);
+                    softSeg(glow, sg, 0xFFFFFF, (int) (80 * f), 0.9);
+                }
+                for (int i = 0; i < 8; i++) {
+                    double ph = (t * 0.8 + hash(i + e.getId())) % 1.0;
+                    Vec3d q = p.feet.add((hash(i * 3.3) - 0.5) * 0.8, ph * 2.2 * p.scale, (hash(i * 7.1) - 0.5) * 0.8);
+                    Draw.glowDot(glow, q, Draw.basis(eye, q), 0.08, white((int) (230 * (1 - ph) * f)), prim(0));
+                }
+            }
+            case ICE -> {
+                int ice = Tint.mix(secondary, 0xFFFFFF, 0.25);
+                for (Seg sg : segs) {
+                    softSeg(glow, sg, ice, (int) (90 * f), 2.3);
+                    softSeg(glow, sg, 0xFFFFFF, (int) (70 * f), 0.8);
+                }
+            }
+            case OUTLINE -> {
+                for (Seg sg : segs) softSeg(glow, sg, 0xFFFFFF, (int) (55 * f), 2.8);
+                for (Seg sg : segs) softSeg(glow, sg, 0xFFFFFF, (int) (40 * f), 1.1);
+            }
+        }
+    }
+
+    /** Glitzer: silbriger Nebelkoerper, darin flimmernde Punkte und funkelnde Sterne. */
+    private void glitter(LivingEntity e, List<Seg> segs, double f) {
+        long frame = (long) (t * 24);
+        for (Seg sg : segs) softSeg(glow, sg, 0xB8B8C4, (int) (60 * f), 2.8);
+        int k = 0;
+        for (Seg sg : segs) {
+            k++;
+            int specks = sg.a() == sg.b() ? 60 : 50;
+            for (int i = 0; i < specks; i++) {
+                double h1 = hash(k * 1000 + i + e.getId() * 7.13), h2 = hash(h1 * 91 + 3), h3 = hash(h2 * 57 + 11), h4 = hash(h3 * 17 + 5);
+                Vec3d axis = sg.a().lerp(sg.b(), h1);
+                Vec3d dir = new Vec3d(h2 - 0.5, h3 - 0.5, h4 - 0.5);
+                if (dir.lengthSquared() < 1e-4) continue;
+                Vec3d q = axis.add(dir.normalize().multiply(sg.r() * Math.sqrt(hash(h4 * 29)) * 1.2));
+                double flick = hash(i * 3.7 + frame + k * 17);
+                if (flick < 0.35) continue;
+                Vec3d[] b = Draw.basis(eye, q);
+                if (flick > 0.97) Draw.sparkle(glow, q, b, 0.12, white((int) (255 * f)));
+                else Draw.disc(glow, q, b[0], b[1], 0.012 + 0.012 * flick, 6, white((int) (255 * flick * f)), white((int) (80 * flick * f)));
+            }
+        }
+    }
+
+    /** Gold-Skelett: dunkler Nebelkoerper, leuchtende Knochen mit runden Gelenken. */
+    private void skeleton(List<Seg> segs, double f) {
+        for (Seg sg : segs) {
+            double len = sg.a().distanceTo(sg.b());
+            int n = Math.max(1, (int) Math.ceil(len / (sg.r() * 0.7)));
+            for (int i = 0; i <= n; i++) {
+                Vec3d q = sg.a().lerp(sg.b(), i / (double) n);
+                Vec3d[] b = Draw.basis(eye, q);
+                Draw.disc(solid, q, b[0], b[1], sg.r() * 1.5, 16, Tint.of(0x050302, (int) (200 * f)), Tint.of(0x050302, 0));
+            }
+        }
+        Color bone = Tint.of(Tint.lighten(primary, 0.2), (int) (255 * f));
+        for (Seg sg : segs) {
+            if (sg.a() == sg.b()) {
+                Vec3d[] b = Draw.basis(eye, sg.a());
+                Draw.ring(glow, sg.a(), b[0], b[1], sg.r() * 0.8, sg.r() * 0.9, 1, 32, (ang, inner) -> bone, null);
+                continue;
+            }
+            Draw.line(glow, sg.a(), sg.b(), bone, bone);
+            for (Vec3d j : new Vec3d[] {sg.a(), sg.b(), sg.a().lerp(sg.b(), 0.5)}) {
+                Draw.glowDot(glow, j, Draw.basis(eye, j), 0.07, bone, Draw.alpha(bone, 0));
+            }
+        }
+        for (Seg sg : segs) softSeg(glow, sg, primary, (int) (35 * f), 2.6);
     }
 
     // ================================================================== Ziel
@@ -326,17 +336,14 @@ public final class Scene {
         }
     }
 
-    /** Riesen-Geist: das Ziel noch einmal, doppelt so gross und durchscheinend, um es herum. */
+    /** Riesen-Geist: das Ziel noch einmal, gut doppelt so gross, als weiche Leuchtfigur. */
     private void giant(Entity e, int a) {
         Pose p = pose(e);
         p.scale *= 2.2;
-        for (Part part : PARTS) {
-            Vec3d[] v = corners(p, part, 0);
-            boxFill(xray, v, prim(a / 7), 15);
-            boxEdges(xray, v, Tint.of(Tint.lighten(primary, 0.3), (int) (a * 0.55)));
+        for (Seg sg : segments(p)) {
+            softSeg(xray, sg, primary, a / 5, 2.2);
+            softSeg(xray, sg, Tint.lighten(primary, 0.5), a / 6, 0.9);
         }
-        Vec3d c = e.getLerpedPos(td).add(0, e.getHeight() * 0.55, 0);
-        Draw.glowDot(xray, c, Draw.basis(eye, c), 1.4, prim(a / 4), prim(0));
     }
 
     /** Schwebende Ringscheiben (je drei Ringe), die das Ziel auf schiefen Bahnen umkreisen, dazu Funken. */
@@ -367,51 +374,40 @@ public final class Scene {
         }
     }
 
-    /** Leuchtende Karten, die ums Ziel kreisen und sich drehen, dazu ein Ringwirbel am Boden. */
+    /** Leuchtende Bluetenblaetter, die ums Ziel kreisen und sich wiegen, dazu weiche Ringe am Boden. */
     private void cards(Vec3d base, double h, double w, int a) {
-        for (int k = 0; k < 6; k++) {
-            double ang = t * 1.3 + k * TAU / 6;
-            double r = w * 0.6 + 0.55;
-            Vec3d p = base.add(Math.cos(ang) * r, h * (0.3 + 0.45 * (0.5 + 0.5 * Math.sin(t * 2 + k))), Math.sin(ang) * r);
+        for (int k = 0; k < 7; k++) {
+            double ang = t * 1.2 + k * TAU / 7;
+            double r = w * 0.6 + 0.6;
+            Vec3d p = base.add(Math.cos(ang) * r, h * (0.35 + 0.4 * (0.5 + 0.5 * Math.sin(t * 2 + k))), Math.sin(ang) * r);
             Vec3d out = new Vec3d(Math.cos(ang), 0, Math.sin(ang));
-            Vec3d u = Draw.rotateY(out.crossProduct(UP).normalize(), Math.sin(t * 3 + k) * 0.6).multiply(0.22);
-            Vec3d v = Draw.rotateX(UP, Math.sin(t * 2.3 + k) * 0.5).multiply(0.34);
-            Vec3d q00 = p.subtract(u).subtract(v), q01 = p.subtract(u).add(v), q11 = p.add(u).add(v), q10 = p.add(u).subtract(v);
-            Color fill = prim((int) (a * 0.45));
-            Draw.quad(xray, q00, q01, q11, q10, fill, Draw.brighter(fill, 40), fill, Draw.darker(fill, 30));
-            Color edge = white(a);
-            Draw.line(xray, q00, q01, edge, edge);
-            Draw.line(xray, q01, q11, edge, edge);
-            Draw.line(xray, q11, q10, edge, edge);
-            Draw.line(xray, q10, q00, edge, edge);
+            Vec3d u = Draw.rotateY(out.crossProduct(UP).normalize(), Math.sin(t * 2.4 + k) * 0.7).multiply(0.13);
+            Vec3d v = Draw.rotateX(UP, Math.sin(t * 2 + k) * 0.5).multiply(0.32);
+            int seg = 20;
+            for (int i = 0; i < seg; i++) {
+                double a0 = TAU * i / seg, a1 = TAU * (i + 1) / seg;
+                Vec3d q0 = p.add(u.multiply(Math.cos(a0))).add(v.multiply(Math.sin(a0))), q1 = p.add(u.multiply(Math.cos(a1))).add(v.multiply(Math.sin(a1)));
+                Draw.tri(xray, p, q0, q1, white((int) (a * 0.5)), prim((int) (a * 0.35)), prim((int) (a * 0.35)));
+                Draw.line(xray, q0, q1, prim(a), prim(a));
+            }
+            Draw.glowDot(xray, p, Draw.basis(eye, p), 0.35, prim(a / 6), prim(0));
         }
-        for (int k = 0; k < 4; k++) {
-            double y = 0.05 + k * 0.18;
-            double r = w * 0.6 + 0.5 + k * 0.12 + 0.05 * Math.sin(t * 4 + k);
-            Draw.ringFlat(xray, base.add(0, y, 0), r - 0.04, r, 48, prim(0), prim((int) (a * (1 - k * 0.2))));
+        for (int k = 0; k < 3; k++) {
+            double r = w * 0.6 + 0.5 + k * 0.25 + 0.06 * Math.sin(t * 3 + k);
+            Draw.ringFlat(xray, base.add(0, 0.05 + k * 0.03, 0), r - 0.12, r, 56, prim(0), prim((int) (a * (0.7 - k * 0.2))));
         }
     }
 
-    /** Fadenkreuz: eckige Klammern und ein Plus vor der Brust, zur Kamera gedreht, durch Waende. */
+    /** Rundes Visier vor der Brust: Kreis, vier Boegen, die sich drehen, Punkt in der Mitte - durch Waende. */
     private void crosshair(Vec3d c, double h, int a) {
         Vec3d[] b = Draw.basis(eye, c);
         double s = Math.max(0.35, h * 0.25) + 0.04 * Math.sin(t * 5);
-        Color col = white(a), acc = prim(a);
-        double l = s * 0.45, th = 0.035;
-        for (int sx = -1; sx <= 1; sx += 2) {
-            for (int sy = -1; sy <= 1; sy += 2) {
-                Vec3d corner = c.add(b[0].multiply(sx * s)).add(b[1].multiply(sy * s));
-                Vec3d ix = b[0].multiply(-sx), iy = b[1].multiply(-sy);
-                Draw.quad(xray, corner, corner.add(ix.multiply(l)), corner.add(ix.multiply(l)).add(iy.multiply(th)), corner.add(iy.multiply(th)), col, col, col, col);
-                Draw.quad(xray, corner, corner.add(iy.multiply(l)), corner.add(iy.multiply(l)).add(ix.multiply(th)), corner.add(ix.multiply(th)), col, col, col, col);
-            }
-        }
-        double p = s * 0.35;
-        Draw.quad(xray, c.subtract(b[0].multiply(p)).subtract(b[1].multiply(th / 2)), c.subtract(b[0].multiply(p)).add(b[1].multiply(th / 2)),
-            c.add(b[0].multiply(p)).add(b[1].multiply(th / 2)), c.add(b[0].multiply(p)).subtract(b[1].multiply(th / 2)), acc, acc, acc, acc);
-        Draw.quad(xray, c.subtract(b[1].multiply(p)).subtract(b[0].multiply(th / 2)), c.subtract(b[1].multiply(p)).add(b[0].multiply(th / 2)),
-            c.add(b[1].multiply(p)).add(b[0].multiply(th / 2)), c.add(b[1].multiply(p)).subtract(b[0].multiply(th / 2)), acc, acc, acc, acc);
-        Draw.glowDot(xray, c, b, s * 1.6, prim(a / 5), prim(0));
+        Draw.ring(xray, c, b[0], b[1], s * 0.93, s, 1, 64, (ang, inner) -> white(inner ? a / 2 : a), null);
+        double spin = t * 1.8;
+        Draw.ring(xray, c, b[0], b[1], s * 1.18, s * 1.28, 1, 64, (ang, inner) -> prim(inner ? a / 2 : a),
+            ang -> ((ang + spin) % (TAU / 4) + TAU / 4) % (TAU / 4) < TAU / 4 * 0.45);
+        Draw.disc(xray, c, b[0], b[1], s * 0.12, 16, white(a), prim(a / 2));
+        Draw.glowDot(xray, c, b, s * 1.8, prim(a / 5), prim(0));
     }
 
     // ================================================================== Totem-Aura
@@ -625,7 +621,7 @@ public final class Scene {
             Vec3d[] bb = Draw.basis(eye, pos);
             int col = h < 0.5 ? primary : secondary;
             if (h > 0.75) Draw.sparkle(glow, pos, bb, 0.1 * scale, white(a));
-            else Draw.billboard(glow, pos, bb, 0.035 * scale, Tint.of(Tint.lighten(col, 0.3), a));
+            else Draw.glowDot(glow, pos, bb, 0.06 * scale, Tint.of(Tint.lighten(col, 0.3), a), Tint.of(col, 0));
         }
         double rr = 0.3 + 5 * smooth(p / 0.6);
         int ra = (int) (230 * (1 - smooth(p)));

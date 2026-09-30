@@ -166,6 +166,9 @@ public class FunVisuals extends Module {
     private final long startNanos = System.nanoTime();
 
     private Renderer3D overlay;
+    /** Die eigene Welt ohne Tiefentest - deckt auch Haeuser und Berge ab (volle Umgebung). */
+    private Renderer3D back;
+    private Renderer3D backGlow;
     private Renderer3D dome;
     private Renderer3D solid;
     private Renderer3D glow;
@@ -231,15 +234,15 @@ public class FunVisuals extends Module {
         return environment.get() > 0;
     }
 
-    /** Farbe des Vanilla-Umrisses, oder -1. */
+    /** Farbe des Vanilla-Umrisses, oder -1 - nicht mehr benutzt: der Umriss folgt dem kantigen Modell. */
     public int outlineColor(Entity e) {
-        if (!chams.get() || !(e instanceof PlayerEntity) || e.isInvisible()) return -1;
-        if (e == mc.player && mc.options.getPerspective().isFirstPerson()) return -1;
-        return switch (theme.get().chams) {
-            case GLITTER -> 0xC8C8D2;
-            case OUTLINE, ICE -> 0xFFFFFF;
-            default -> Tint.lighten(primary(), 0.2);
-        };
+        return -1;
+    }
+
+    /** Spieler mit weicher Leuchtfigur (Chams) zeigen kein kantiges Modell - bei voller Umgebung auch keine Mobs/Items. */
+    public boolean hidesModel(Entity e) {
+        if (e instanceof PlayerEntity) return chams.get() && !e.isInvisible();
+        return environment.get() >= 100 && !(e instanceof net.minecraft.entity.projectile.ProjectileEntity);
     }
 
     public void afterHand() {
@@ -363,6 +366,8 @@ public class FunVisuals extends Module {
         if (mc.world == null || mc.player == null) return;
         if (overlay == null) {
             overlay = new Renderer3D(Pipelines.WORLD_COLORED_LINES, Pipelines.WORLD_COLORED);
+            back = new Renderer3D(Pipelines.WORLD_COLORED_LINES, Pipelines.WORLD_COLORED);
+            backGlow = new Renderer3D(Pipelines.WORLD_GLOW_XRAY_LINES, Pipelines.WORLD_GLOW_XRAY);
             dome = new Renderer3D(Pipelines.WORLD_COLORED_LINES_DEPTH, Pipelines.WORLD_COLORED_DEPTH);
             solid = new Renderer3D(Pipelines.WORLD_COLORED_LINES_DEPTH, Pipelines.WORLD_COLORED_DEPTH);
             glow = new Renderer3D(Pipelines.WORLD_GLOW_LINES, Pipelines.WORLD_GLOW);
@@ -375,10 +380,12 @@ public class FunVisuals extends Module {
         int prim = primary(), sec = secondary();
         Vec3d eye = camera.getCameraPos();
 
+        // Volle Umgebung: die eigene Welt liegt ueber allem von Minecraft (keine Tiefe) - Haeuser und Berge verschwinden
+        boolean full = environment.get() >= 100;
         env.overlay = overlay;
-        env.dome = dome;
-        env.glow = glow;
-        env.solid = solid;
+        env.dome = full ? back : dome;
+        env.glow = full ? backGlow : glow;
+        env.solid = full ? back : solid;
         env.theme = th;
         env.primary = prim;
         env.secondary = sec;
@@ -396,6 +403,8 @@ public class FunVisuals extends Module {
         scene.td = td;
 
         overlay.begin();
+        back.begin();
+        backGlow.begin();
         dome.begin();
         solid.begin();
         glow.begin();
@@ -408,7 +417,7 @@ public class FunVisuals extends Module {
             double radius = Math.min(mc.gameRenderer.getFarPlaneDistance() * 0.9, Math.max(fogEnd() * 2.5, 60));
             env.sky(radius);
             Vec3d feet = mc.player.getLerpedPos(td);
-            env.floor(feet);
+            if (full) env.floor(feet);
             env.air(feet.add(0, 1, 0));
             env.ground(feet);
             if (veils.get()) {
@@ -449,6 +458,8 @@ public class FunVisuals extends Module {
         if (!mc.options.getPerspective().isFirstPerson() && !mc.player.isInvisible()) drawCosmetics(th, td);
 
         overlay.render(event.matrices);
+        back.render(event.matrices);
+        backGlow.render(event.matrices);
         dome.render(event.matrices);
         solid.render(event.matrices);
         glow.render(event.matrices);

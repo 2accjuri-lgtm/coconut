@@ -18,6 +18,7 @@
     "ClientPlayerInteractionManagerMixin",
     "CreativeInventoryScreenAccessor",
     "EntityMixin",
+    "EntityRendererHideMixin",
     "GameOptionsMixin",
     "FogRendererMixin",
     "GameRendererMixin",

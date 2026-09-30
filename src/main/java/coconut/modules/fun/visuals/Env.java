@@ -162,22 +162,20 @@ public final class Env {
         double gr = radius * 0.985;
         switch (theme.sky) {
             case GRID -> {
-                // Kaefig aus Quadraten: Laengen- und Breitenlinien, einzelne Felder dunkel gefuellt
-                int lat = 14, lon = 48;
-                for (int i = 0; i < lon; i++) {
-                    for (int j = 0; j < lat; j++) {
-                        double a0 = Math.PI * 2 * i / lon, a1 = Math.PI * 2 * (i + 1) / lon;
-                        double e0 = Math.toRadians(-4 + 94.0 * j / lat), e1 = Math.toRadians(-4 + 94.0 * (j + 1) / lat);
-                        Vec3d q00 = eye.add(dir(a0, e0).multiply(gr)), q01 = eye.add(dir(a0, e1).multiply(gr)), q11 = eye.add(dir(a1, e1).multiply(gr)), q10 = eye.add(dir(a1, e0).multiply(gr));
-                        if (j > 3 && hash(i, j, 3) < 0.55) {
-                            Color dark = Tint.of(0x000000, 200);
-                            Draw.quad(solid, q00, q01, q11, q10, dark, dark, dark, dark);
-                        }
-                        Color line = Tint.of(Tint.lighten(primary, 0.7), 110);
-                        Draw.line(glow, q00, q01, line, line);
-                        Draw.line(glow, q00, q10, line, line);
+                // Weiche Lichtwellen, die um den Himmel laufen
+                for (int k = 0; k < 9; k++) {
+                    double baseEl = 4 + k * 9;
+                    int a = (int) (120 - k * 9);
+                    Vec3d prev = null;
+                    for (int i = 0; i <= 120; i++) {
+                        double az = Math.PI * 2 * i / 120;
+                        double el = Math.toRadians(baseEl + 3.5 * Math.sin(az * (2 + k % 3) + t * (0.3 + k * 0.05) + k));
+                        Vec3d q = eye.add(dir(az, el).multiply(gr));
+                        if (prev != null) Draw.line(glow, prev, q, Tint.of(Tint.lighten(primary, 0.5), a), Tint.of(Tint.lighten(primary, 0.5), a));
+                        prev = q;
                     }
                 }
+                band(gr, 1.0, primary, 120, 18);
             }
             case SUNSET -> band(gr, 1.5, primary, 200, 26);
             case WARM -> band(gr, 1.0, primary, 90, 6);
@@ -260,45 +258,33 @@ public final class Env {
         }
     }
 
+    /** Lichtkugeln und Bokeh-Kreise: weiche, runde Lichter mit hauchduennem Rand. */
     private void floatingCube(int gx, int gy, int gz, double cell, double h, double h2, double h3, Vec3d center, double maxDist, boolean glass) {
-        if (h < (glass ? 0.55 : 0.35)) return;
+        if (h < (glass ? 0.5 : 0.35)) return;
         Vec3d p = new Vec3d((gx + h2) * cell + Math.sin(t * 0.35 + h * 20) * 0.5, (gy + h3) * cell + Math.sin(t * 0.25 + h2 * 20) * 0.4,
             (gz + hash(gx, gy + 5, gz - 7)) * cell + Math.cos(t * 0.3 + h3 * 20) * 0.5);
         int a = (int) (255 * fade(p, center, maxDist) * (0.55 + 0.45 * Math.sin(t * 0.45 + h * 40)));
         if (a <= 3) return;
-        if (glass) {
-            double s = 0.3 + 0.25 * h2;
-            Draw.cube(glow, p, s, t * 0.3 + h * 9, t * 0.4 + h2 * 9, Tint.of(Tint.lighten(primary, 0.35), a / 4), Tint.of(Tint.lighten(primary, 0.6), a), glow);
-            Draw.glowDot(glow, p, Draw.basis(eye, p), s * 2.8, Tint.of(primary, a / 6), Tint.of(primary, 0));
-        } else if (h < 0.75) {
-            double s = 0.12 + 0.14 * h2;
-            Draw.cube(glow, p, s, t * 0.6 + h * 9, t * 0.8 + h2 * 9, Tint.of(primary, a / 12), Tint.of(0xFFFFFF, (int) (a * 0.8)), glow);
-        } else {
-            Vec3d[] b = Draw.basis(eye, p);
-            Draw.glowDot(glow, p, b, 0.18, Tint.of(secondary, a / 3), Tint.of(secondary, 0));
-            Draw.disc(glow, p, b[0], b[1], 0.04, 8, Tint.of(0xFFFFFF, a), Tint.of(secondary, a / 2));
-        }
+        Vec3d[] b = Draw.basis(eye, p);
+        double s = glass ? 0.35 + 0.35 * h2 : 0.15 + 0.2 * h2;
+        int col = h3 > 0.6 ? secondary : primary;
+        Draw.glowDot(glow, p, b, s * 2.6, Tint.of(col, a / 6), Tint.of(col, 0));
+        Draw.disc(glow, p, b[0], b[1], s, 24, Tint.of(Tint.lighten(col, 0.4), a / 5), Tint.of(col, a / 3));
+        Draw.ring(glow, p, b[0], b[1], s * 0.94, s, 1, 32, (ang, inner) -> Tint.of(Tint.lighten(col, 0.6), inner ? a / 3 : a), null);
+        if (glass) Draw.glowDot(glow, p.add(b[0].multiply(-s * 0.35)).add(b[1].multiply(s * 0.35)), b, s * 0.25, Tint.of(0xFFFFFF, a / 2), Tint.of(0xFFFFFF, 0));
     }
 
+    /** Grosse, weiche Lichtscheiben (Bokeh), die langsam treiben. */
     private void panel(int gx, int gy, int gz, double cell, double h, double h2, double h3, Vec3d center, double maxDist) {
         if (h < 0.3) return;
         Vec3d p = new Vec3d((gx + h2) * cell, (gy + h3) * cell + Math.sin(t * 0.3 + h * 20) * 0.4, (gz + h) * cell);
         int a = (int) (255 * fade(p, center, maxDist * 1.2) * (0.5 + 0.5 * Math.sin(t * 0.4 + h * 40)));
         if (a <= 3) return;
-        double s = 0.8 + 1.2 * h2;
-        double ry = t * 0.15 + h * 7, rx = 0.4 * Math.sin(t * 0.2 + h3 * 9);
-        Vec3d u = Draw.rotateY(Draw.rotateX(new Vec3d(1, 0, 0), rx), ry).multiply(s);
-        Vec3d v = Draw.rotateY(Draw.rotateX(new Vec3d(0, 1, 0), rx), ry).multiply(s);
-        Vec3d q00 = p.subtract(u).subtract(v), q01 = p.subtract(u).add(v), q11 = p.add(u).add(v), q10 = p.add(u).subtract(v);
-        Color fill = Tint.of(primary, a / 9);
-        Draw.glowDot(glow, p, Draw.basis(eye, p), s * 1.6, Tint.of(primary, a / 10), Tint.of(primary, 0));
-        Draw.quad(glow, q00, q01, q11, q10, fill, fill, fill, fill);
-        Color edge = Tint.of(Tint.lighten(primary, 0.3), (int) (a * 0.45));
-        Draw.line(glow, q00, q01, edge, edge);
-        Draw.line(glow, q01, q11, edge, edge);
-        Draw.line(glow, q11, q10, edge, edge);
-        Draw.line(glow, q10, q00, edge, edge);
-        if (h > 0.85) Draw.cube(glow, p.add(u.multiply(1.3)), 0.12, t + h, t * 1.3, Tint.of(primary, a / 3), Tint.of(0xFFFFFF, a), glow);
+        Vec3d[] b = Draw.basis(eye, p);
+        double s = 0.7 + 1.1 * h2;
+        Draw.disc(glow, p, b[0], b[1], s, 32, Tint.of(Tint.lighten(primary, 0.2), a / 7), Tint.of(primary, a / 5));
+        Draw.ring(glow, p, b[0], b[1], s * 0.96, s, 1, 40, (ang, inner) -> Tint.of(Tint.lighten(primary, 0.5), inner ? a / 5 : a / 2), null);
+        Draw.glowDot(glow, p, b, s * 1.8, Tint.of(primary, a / 12), Tint.of(primary, 0));
     }
 
     // ================================================================== Eigene Welt
@@ -335,69 +321,71 @@ public final class Env {
     }
 
     /**
-     * Der Boden der eigenen Welt: jede Blockoberflaeche um dich als Kachel im Stil des Themes, Stufen
-     * als leuchtende Kanten und Waende - Minecraft-Texturen sieht man nicht mehr.
+     * Der Boden der eigenen Welt: eine glatte, geschwungene Flaeche ueber der eingelesenen Oberflaeche
+     * (Stufen weich ausgeglichen), in der Mitte kraeftig, zum Rand hin im Nebel verschwindend, mit
+     * ziehenden Lichtflecken. Ohne Tiefentest von hinten nach vorn gezeichnet.
      */
     public void floor(Vec3d feet) {
         if (!scanned) return;
-        boolean grid = theme.ground == Theme.Ground.DOME || theme.chams == Theme.Chams.ICE;
-        int line = Tint.lighten(primary, 0.35);
-        for (int i = 0; i <= 2 * R; i++) {
-            for (int j = 0; j <= 2 * R; j++) {
-                int y = heights[i][j];
-                if (y == Integer.MIN_VALUE) continue;
-                int x = originX + i - R, z = originZ + j - R;
-                double d = Math.hypot(x + 0.5 - feet.x, z + 0.5 - feet.z);
-                double fade = MathHelper.clamp(1 - d / (R + 0.5), 0, 1);
-                fade *= fade;
-                if (fade <= 0.01) continue;
-                double top = y + 0.005;
-                double h = hash(x, y, z);
-                int base = switch (theme) {
-                    case Glitzer, Engel -> Tint.mix(0x0A0A10, primary, 0.06 + 0.04 * h);
-                    case Gold -> Tint.mix(0x100A02, primary, 0.08 + 0.06 * h);
-                    case Sonne -> Tint.mix(Tint.darken(primary, 0.55), primary, 0.25 * h);
-                    default -> Tint.mix(Tint.darken(primary, 0.85), primary, 0.08 * h);
-                };
-                Color fill = Tint.of(base, (int) (255 * fade));
-                Draw.quad(solid, new Vec3d(x, top, z), new Vec3d(x, top, z + 1), new Vec3d(x + 1, top, z + 1), new Vec3d(x + 1, top, z), fill, fill, fill, fill);
-                int la = (int) ((grid ? 150 : 45) * fade);
-                Color l = Tint.of(line, la);
-                if (grid || h > 0.5) {
-                    Draw.line(glow, new Vec3d(x, top + 0.003, z), new Vec3d(x + 1, top + 0.003, z), l, l);
-                    Draw.line(glow, new Vec3d(x, top + 0.003, z), new Vec3d(x, top + 0.003, z + 1), l, l);
-                }
-                if ((theme == Theme.Glitzer || theme == Theme.Engel) && h > 0.93) {
-                    Vec3d sp = new Vec3d(x + hash(x, 1, z), top + 0.02, z + hash(z, 2, x));
-                    double tw = Math.pow(Math.max(0, Math.sin(t * (1.5 + 2 * h) + h * 50)), 4);
-                    if (tw > 0.05) Draw.sparkle(glow, sp, Draw.basis(eye, sp), 0.18 * tw, Tint.of(0xFFFFFF, (int) (255 * tw * fade)));
-                }
-                // Stufen zu tieferen Nachbarn: leuchtende Kante oben, weicher Schein an der Wand
-                int[][] nb = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-                for (int[] o : nb) {
-                    int ni = i + o[0], nj = j + o[1];
-                    if (ni < 0 || nj < 0 || ni > 2 * R || nj > 2 * R) continue;
-                    int ny = heights[ni][nj];
-                    if (ny == Integer.MIN_VALUE || ny >= y) continue;
-                    double ex0 = o[0] == 1 ? x + 1 : x, ex1 = o[0] == -1 ? x : x + 1;
-                    double ez0 = o[1] == 1 ? z + 1 : z, ez1 = o[1] == -1 ? z : z + 1;
-                    if (o[0] != 0) {
-                        ez0 = z;
-                        ez1 = z + 1;
-                    } else {
-                        ex0 = x;
-                        ex1 = x + 1;
+        int n = 2 * R + 1;
+        double[][] hgt = new double[n][n];
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) hgt[i][j] = heights[i][j] == Integer.MIN_VALUE ? Double.NaN : heights[i][j];
+        }
+        double fallback = Math.floor(feet.y + 0.2);
+        for (int pass = 0; pass < 3; pass++) {
+            double[][] next = new double[n][n];
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < n; j++) {
+                    double sum = 0, w = 0;
+                    for (int di = -1; di <= 1; di++) {
+                        for (int dj = -1; dj <= 1; dj++) {
+                            int a = i + di, b = j + dj;
+                            if (a < 0 || b < 0 || a >= n || b >= n || Double.isNaN(hgt[a][b])) continue;
+                            double k = di == 0 && dj == 0 ? 2 : 1;
+                            sum += hgt[a][b] * k;
+                            w += k;
+                        }
                     }
-                    Vec3d e0 = new Vec3d(ex0 + o[0] * 0.004, top + 0.004, ez0 + o[1] * 0.004), e1 = new Vec3d(ex1 + o[0] * 0.004, top + 0.004, ez1 + o[1] * 0.004);
-                    Color edge = Tint.of(Tint.lighten(primary, 0.5), (int) (230 * fade));
-                    Draw.line(glow, e0, e1, edge, edge);
-                    double drop = Math.min(y - ny, 4);
-                    Color wallTop = Tint.of(Tint.darken(primary, 0.4), (int) (200 * fade)), wallBot = Tint.of(base, (int) (230 * fade));
-                    Draw.quad(solid, e0.add(0, -drop, 0), e0, e1, e1.add(0, -drop, 0), wallBot, wallTop, wallTop, wallBot);
-                    Draw.quad(glow, e0.add(0, -drop * 0.5, 0), e0, e1, e1.add(0, -drop * 0.5, 0), Tint.of(primary, 0), Tint.of(primary, (int) (60 * fade)),
-                        Tint.of(primary, (int) (60 * fade)), Tint.of(primary, 0));
+                    next[i][j] = w > 0 ? sum / w : fallback;
                 }
             }
+            hgt = next;
+        }
+        Vec3d[][] v = new Vec3d[n][n];
+        Color[][] c = new Color[n][n];
+        int base = switch (theme) {
+            case Glitzer, Engel -> Tint.mix(0x08080C, primary, 0.05);
+            case Gold -> Tint.mix(0x120B02, primary, 0.1);
+            case Sonne -> Tint.darken(primary, 0.5);
+            default -> Tint.darken(primary, 0.82);
+        };
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                double x = originX + i - R + 0.5, z = originZ + j - R + 0.5;
+                v[i][j] = new Vec3d(x, hgt[i][j] + 0.03, z);
+                double d = Math.hypot(x - feet.x, z - feet.z) / R;
+                double fade = MathHelper.clamp(1 - d, 0, 1);
+                double pool = Math.max(0, noise(x * 0.18 + t * 0.12, t * 0.05, z * 0.18 - t * 0.08) - 0.45) / 0.55;
+                int col = Tint.mix(base, primary, pool * 0.35 + 0.12 * Math.max(0, 1 - d * 2.2));
+                c[i][j] = Tint.of(col, (int) (255 * Math.pow(fade, 0.8)));
+            }
+        }
+        // Von hinten nach vorn: Zellen nach Abstand zur Kamera sortiert
+        Integer[] order = new Integer[(n - 1) * (n - 1)];
+        double[] dist = new double[order.length];
+        for (int i = 0; i < n - 1; i++) {
+            for (int j = 0; j < n - 1; j++) {
+                int k = i * (n - 1) + j;
+                order[k] = k;
+                dist[k] = v[i][j].add(v[i + 1][j + 1]).multiply(0.5).squaredDistanceTo(eye);
+            }
+        }
+        java.util.Arrays.sort(order, (a, b) -> Double.compare(dist[b], dist[a]));
+        for (int k : order) {
+            int i = k / (n - 1), j = k % (n - 1);
+            if (c[i][j].a + c[i + 1][j].a + c[i][j + 1].a + c[i + 1][j + 1].a == 0) continue;
+            Draw.quad(solid, v[i][j], v[i][j + 1], v[i + 1][j + 1], v[i + 1][j], c[i][j], c[i][j + 1], c[i + 1][j + 1], c[i + 1][j]);
         }
     }
 
@@ -502,37 +490,18 @@ public final class Env {
         }
     }
 
-    /** Leuchtende Bodenplatten: einzelne Bloecke um dich glimmen auf und verloeschen. */
+    /** Weiche Lichtteiche am Boden, die aufgluehen und verblassen. */
     private void tiles(Vec3d feet) {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.world == null) return;
-        int fx = (int) Math.floor(feet.x), fy = (int) Math.floor(feet.y + 0.2), fz = (int) Math.floor(feet.z);
-        BlockPos.Mutable pos = new BlockPos.Mutable();
-        for (int x = -7; x <= 7; x++) {
-            for (int z = -7; z <= 7; z++) {
-                double d = Math.sqrt(x * x + z * z);
-                if (d > 7.5) continue;
-                double h = hash(fx + x, 0, fz + z);
-                double pulse = Math.sin(t * (0.6 + h) + h * 30);
-                if (pulse < 0.2) continue;
-                int top = Integer.MIN_VALUE;
-                for (int dy = 1; dy >= -3; dy--) {
-                    pos.set(fx + x, fy + dy - 1, fz + z);
-                    BlockState below = mc.world.getBlockState(pos);
-                    pos.set(fx + x, fy + dy, fz + z);
-                    if (!below.isAir() && below.isSolidBlock(mc.world, pos.down()) && mc.world.getBlockState(pos).isAir()) {
-                        top = fy + dy;
-                        break;
-                    }
-                }
-                if (top == Integer.MIN_VALUE) continue;
-                int a = (int) (150 * (pulse - 0.2) / 0.8 * (1 - d / 7.5));
-                double y = top + 0.02;
-                Color c = Tint.of(primary, a);
-                glow.quadHorizontal(fx + x + 0.04, y, fz + z + 0.04, fx + x + 0.96, fz + z + 0.96, c);
-                Color e = Tint.of(Tint.lighten(primary, 0.4), Math.min(255, a * 2));
-                glow.boxLines(fx + x + 0.02, y, fz + z + 0.02, fx + x + 0.98, y, fz + z + 0.98, e, 0);
-            }
+        for (int k = 0; k < 9; k++) {
+            double cycle = t * 0.25 + hash(k, 3, 7);
+            int gen = (int) Math.floor(cycle);
+            double f = cycle - gen;
+            double ang = hash(k, gen, 1) * Math.PI * 2, r = 1.5 + hash(k, gen, 2) * 7;
+            Vec3d c = feet.add(Math.cos(ang) * r, 0.04, Math.sin(ang) * r);
+            double size = 0.8 + 1.4 * hash(k, gen, 3);
+            int a = (int) (150 * Math.sin(Math.PI * f));
+            Draw.disc(glow, c, new Vec3d(1, 0, 0), new Vec3d(0, 0, 1), size, 36, Tint.of(Tint.lighten(primary, 0.3), a), Tint.of(primary, 0));
+            Draw.ringFlat(glow, c, size * (0.6 + 0.5 * f), size * (0.64 + 0.5 * f), 48, Tint.of(primary, a), Tint.of(primary, a));
         }
     }
 
