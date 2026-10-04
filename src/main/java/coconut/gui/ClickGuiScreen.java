@@ -7,6 +7,7 @@ import coconut.module.Categories;
 import coconut.module.Category;
 import coconut.module.Module;
 import coconut.module.Modules;
+import coconut.modules.player.NameProtect;
 import coconut.setting.KeybindSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
@@ -355,7 +356,8 @@ public class ClickGuiScreen extends CoconutScreen {
         Theme.round(ctx, sx + 8, py - 1, head + 2, head + 2, 5, Theme.BORDER_SOFT);
         drawHead(ctx, sx + 9, py, head);
         if (!collapsed) {
-            String name = client.getSession().getUsername();
+            // Name Protect gilt auch hier - die GUI zeichnet mit eigener Schrift, am Minecraft-Text vorbei
+            String name = Modules.get(NameProtect.class).replacePlain(client.getSession().getUsername());
             Theme.textTrimmed(ctx, name, sx + 34, py + (head - Theme.FONT_HEIGHT) / 2, sw - 42, Theme.TEXT);
         }
     }
