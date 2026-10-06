@@ -24,6 +24,7 @@ import net.minecraft.block.BlockState;
 import net.minecraft.block.FallingBlock;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.enchantment.Enchantments;
+import net.minecraft.entity.EntityPose;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
@@ -35,8 +36,10 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 
 /**
- * Graebt einen Tunnel (1 breit, 2 hoch - so hoch wie du) geradeaus auf der Hoehe, auf der du
- * startest, in die Richtung, in die du schaust.
+ * Graebt einen 1x1-Tunnel geradeaus auf der Hoehe, auf der du startest, in die Richtung, in die du
+ * schaust. In den 1 hohen Gang kommt er mit einer Enderperle: Einstiegsfeld 2 hoch graben,
+ * hineinstellen, zwei Felder 1 hoch davor, Perle auf deren Boden werfen - nach dem Teleport passt
+ * er nur noch kriechend hinein und graebt kriechend weiter. Ohne {@code crawl}: 2 hoch, aufrecht.
  *
  * <p>Gefahren: geprueft werden nur die naechsten 3 Bloecke vor dir - die Welt ist obfuskiert, weiter
  * weg zeigt der Server falsche Bloecke. Kies/Sand (auch ueber dem Kopf), Lava und Wasser (auch
@@ -50,6 +53,12 @@ import net.minecraft.util.math.Vec3d;
 public class AutoMiner extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgDetector = settings.createGroup("Player Detector");
+
+    private final Setting<Boolean> crawl = sgGeneral.add(new BoolSetting.Builder()
+        .name("crawl")
+        .description("1x1-Tunnel: mit einer Enderperle in den Gang springen und kriechend graben. Aus: 2 hoch, aufrecht.")
+        .defaultValue(true)
+        .build());
 
     private final Setting<Integer> eatAt = sgGeneral.add(new IntSetting.Builder()
         .name("eat-at")
@@ -94,6 +103,9 @@ public class AutoMiner extends Module {
     private static final int EAT_TIMEOUT = 80;
     private static final int REPAIR_TIMEOUT = 400;
     private static final int COMMAND_COOLDOWN = 600;
+    /** So lange auf die Landung der Perle warten, bevor er es nochmal versucht. */
+    private static final int PEARL_WAIT = 50;
+    private static final int PEARL_TRIES = 3;
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
@@ -112,6 +124,10 @@ public class AutoMiner extends Module {
     private int foodBefore;
     private int commandCooldown;
     private boolean sideLeftFirst;
+    /** Einstieg in den 1x1-Gang: von hier aus wird geplant (null = kein Einstieg im Gang). */
+    private BlockPos entry;
+    private int pearlWait;
+    private int pearlTries;
 
     public AutoMiner() {
         super(Categories.Macros, "auto-miner", "Graebt einen Tunnel geradeaus, umgeht Kies, Lava und Hoehlen, isst, repariert, meldet Spieler.",
@@ -135,7 +151,10 @@ public class AutoMiner extends Module {
         stuck = 0;
         lastFeet = feet;
         commandCooldown = 0;
-        info("Grabe nach %s auf Hoehe %d.", dirName(dir), laneY);
+        entry = null;
+        pearlWait = 0;
+        pearlTries = 0;
+        info("Grabe nach %s auf Hoehe %d (%s).", dirName(dir), laneY, crawl.get() ? "1x1, kriechend" : "2 hoch");
     }
 
     @Override
@@ -197,29 +216,43 @@ public class AutoMiner extends Module {
             lastFeet = feet;
         }
 
+        if (crawl.get() && !crawling()) {
+            entryTick(feet);
+            return;
+        }
+        entry = null;
+
         // Erreichtes Feld aus der Route nehmen
         while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
 
         if (route.isEmpty() && !plan(feet)) return;
         BlockPos target = route.peekFirst();
 
-        // Erst frei graben (oben zuerst - sonst faellt nichts nach, aber man sieht die Decke), dann hineinlaufen
-        for (BlockPos cell : new BlockPos[] {target.up(), target}) {
+        // Erst frei graben (2 hoch: oben zuerst), dann hineinlaufen bzw. -kriechen
+        BlockPos[] cells = crawl.get() ? new BlockPos[] {target} : new BlockPos[] {target.up(), target};
+        if (dig(cells)) return;
+        walkTo(target);
+    }
+
+    /**
+     * Die Felder frei graben. @return true, solange noch gegraben wird (oder abgebrochen wurde).
+     * Ein unzerstoerbarer Block loescht die Route - dann wird neu geplant (und ausgewichen).
+     */
+    private boolean dig(BlockPos... cells) {
+        for (BlockPos cell : cells) {
             BlockState s = mc.world.getBlockState(cell);
             if (s.isAir() || s.getCollisionShape(mc.world, cell).isEmpty()) {
                 dug.add(cell.toImmutable());
                 continue;
             }
+            mc.options.forwardKey.setPressed(false);
             if (s.getHardness(mc.world, cell) < 0) {
                 route.clear();
-                dug.remove(cell);
-                mc.options.forwardKey.setPressed(false);
-                return;
+                return true;
             }
-            mc.options.forwardKey.setPressed(false);
             if (!selectPickaxe()) {
                 stop("Keine brauchbare Spitzhacke mehr.");
-                return;
+                return true;
             }
             Direction face = facing(cell);
             Vec3d hit = Vec3d.ofCenter(cell).add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
@@ -228,10 +261,13 @@ public class AutoMiner extends Module {
             mc.player.swingHand(Hand.MAIN_HAND);
             stuck = Math.max(0, stuck - 1);
             if (mc.world.getBlockState(cell).isAir()) dug.add(cell.toImmutable());
-            return;
+            return true;
         }
+        return false;
+    }
 
-        // Frei: hinlaufen, zur Mitte des Feldes gelenkt
+    /** Zur Mitte des Feldes laufen bzw. kriechen. */
+    private void walkTo(BlockPos target) {
         Vec3d goal = Vec3d.ofBottomCenter(target);
         Vec3d pos = mc.player.getEntityPos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
@@ -239,6 +275,80 @@ public class AutoMiner extends Module {
         mc.player.setYaw(yaw);
         mc.player.setPitch(10);
         mc.options.forwardKey.setPressed(Math.hypot(dx, dz) > 0.12);
+    }
+
+    private boolean crawling() {
+        return mc.player.getPose() == EntityPose.SWIMMING && !mc.player.isTouchingWater();
+    }
+
+    /**
+     * Einstieg in den 1x1-Gang: E = wo du stehst, Feld 1 davor 2 hoch graben und hineinstellen,
+     * Felder 2 und 3 nur 1 hoch graben, dann die Perle auf den Boden von Feld 2 werfen. Nach der
+     * Landung passt nur noch die Kriech-Haltung - ab da wird normal (kriechend) gegraben.
+     */
+    private void entryTick(BlockPos feet) {
+        if (entry == null) {
+            entry = feet;
+            pearlTries = 0;
+            pearlWait = 0;
+            BlockPos c1 = entry.offset(dir), c2 = entry.offset(dir, 2), c3 = entry.offset(dir, 3);
+            if (!safeCell(c1, dir, true) || !safeCell(c2, dir, false) || !safeCell(c3, dir, false)) {
+                stop("Einstieg nicht sicher (Kies, Lava oder Hoehle direkt vor dir) - stell dich woanders hin.");
+                return;
+            }
+            if (findPearl() < 0) {
+                stop("Keine Enderperle fuer den Einstieg in den 1x1-Gang.");
+                return;
+            }
+            info("Einstieg: graben, dann mit der Perle in den Gang.");
+        }
+        BlockPos c1 = entry.offset(dir), c2 = entry.offset(dir, 2), c3 = entry.offset(dir, 3);
+
+        // Perle unterwegs: auf die Landung warten
+        if (pearlWait > 0) {
+            mc.options.forwardKey.setPressed(false);
+            if (--pearlWait == 0 && ++pearlTries >= PEARL_TRIES) stop("Perle ist %d-mal nicht im Gang gelandet.".formatted(PEARL_TRIES));
+            return;
+        }
+
+        if (dig(c1.up(), c1)) return;
+        if (!reached(c1)) {
+            walkTo(c1);
+            return;
+        }
+        mc.options.forwardKey.setPressed(false);
+        if (dig(c2, c3)) return;
+
+        // Die Landung kostet Herzen - mit wenig Leben nicht werfen, erst warten
+        if (mc.player.getHealth() < 8) {
+            if (stuck % 100 == 0) info("Warte mit der Perle, bis du mehr Leben hast.");
+            stuck = 0;
+            return;
+        }
+
+        // Werfen: steil auf den Boden in der Mitte von Feld 2
+        int pearl = findPearl();
+        if (pearl < 0) {
+            stop("Keine Enderperle mehr.");
+            return;
+        }
+        int pick = mc.player.getInventory().getSelectedSlot();
+        if (pearl >= 9) {
+            int spare = pick == 8 ? 7 : 8;
+            InvUtils.move().from(pearl).toHotbar(spare);
+            pearl = spare;
+        }
+        look(Vec3d.ofBottomCenter(c2).add(0, -0.05, 0));
+        mc.player.getInventory().setSelectedSlot(pearl);
+        mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+        mc.player.swingHand(Hand.MAIN_HAND);
+        mc.player.getInventory().setSelectedSlot(pick);
+        pearlWait = PEARL_WAIT;
+    }
+
+    private int findPearl() {
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isOf(Items.ENDER_PEARL)) return i;
+        return -1;
     }
 
     private boolean reached(BlockPos cell) {
@@ -258,7 +368,7 @@ public class AutoMiner extends Module {
         for (int s = 1; s <= MAX_SIDESTEP; s++) {
             for (Direction side : sides) {
                 boolean ok = true;
-                for (int j = 1; j <= s && ok; j++) ok = safeCell(feet.offset(side, j), side);
+                for (int j = 1; j <= s && ok; j++) ok = safeCell(feet.offset(side, j), side, !crawl.get());
                 if (!ok || !safeAhead(feet.offset(side, s), dir)) continue;
                 for (int j = 1; j <= s; j++) route.add(feet.offset(side, j));
                 sideLeftFirst = side == right; // naechstes Mal zuerst die andere Seite
@@ -272,19 +382,19 @@ public class AutoMiner extends Module {
 
     private boolean safeAhead(BlockPos feet, Direction d) {
         for (int k = 1; k <= LOOKAHEAD; k++) {
-            if (!safeCell(feet.offset(d, k), d)) return false;
+            if (!safeCell(feet.offset(d, k), d, !crawl.get())) return false;
         }
         return true;
     }
 
     /**
-     * Ist das Feld (Fuss + Kopf) sicher zu graben und zu betreten? Unsicher: Kies/Sand im Feld oder
-     * darueber, Fluessigkeit im Feld oder daneben/darueber/darunter, Luft daneben/darueber (Hoehle)
-     * oder kein Boden darunter, unzerstoerbare Bloecke.
+     * Ist das Feld sicher zu graben und zu betreten ({@code tall}: Fuss + Kopf, sonst nur 1 hoch)?
+     * Unsicher: Kies/Sand im Feld oder darueber, Fluessigkeit im Feld oder daneben/darueber/darunter,
+     * Luft daneben/darueber (Hoehle) oder kein Boden darunter, unzerstoerbare Bloecke.
      */
-    private boolean safeCell(BlockPos pos, Direction moving) {
-        BlockPos head = pos.up();
-        for (BlockPos c : new BlockPos[] {pos, head}) {
+    private boolean safeCell(BlockPos pos, Direction moving, boolean tall) {
+        BlockPos head = tall ? pos.up() : pos;
+        for (BlockPos c : tall ? new BlockPos[] {pos, head} : new BlockPos[] {pos}) {
             BlockState s = mc.world.getBlockState(c);
             if (!s.getFluidState().isEmpty()) return false;
             if (s.getBlock() instanceof FallingBlock) return false;
@@ -299,7 +409,7 @@ public class AutoMiner extends Module {
         if (!floor.getFluidState().isEmpty() || floor.isAir() || !floor.isSideSolidFullSquare(mc.world, pos.down(), Direction.UP)) return false;
 
         Direction l = moving.rotateYCounterclockwise(), r = moving.rotateYClockwise();
-        for (BlockPos c : new BlockPos[] {pos.offset(l), pos.offset(r), head.offset(l), head.offset(r)}) {
+        for (BlockPos c : tall ? new BlockPos[] {pos.offset(l), pos.offset(r), head.offset(l), head.offset(r)} : new BlockPos[] {pos.offset(l), pos.offset(r)}) {
             BlockState s = mc.world.getBlockState(c);
             if (!s.getFluidState().isEmpty()) return false;
             if (s.isAir() && !dug.contains(c)) return false;
