@@ -1,0 +1,531 @@
+package coconut.modules.macros;
+
+import coconut.event.EventHandler;
+import coconut.event.events.world.TickEvent;
+import coconut.module.Categories;
+import coconut.module.Module;
+import coconut.setting.BoolSetting;
+import coconut.setting.IntSetting;
+import coconut.setting.Setting;
+import coconut.setting.SettingGroup;
+import coconut.setting.StringSetting;
+import coconut.util.player.InvUtils;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.FallingBlock;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.enchantment.Enchantments;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.registry.tag.ItemTags;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+/**
+ * Graebt einen Tunnel (1 breit, 2 hoch - so hoch wie du) geradeaus auf der Hoehe, auf der du
+ * startest, in die Richtung, in die du schaust.
+ *
+ * <p>Gefahren: geprueft werden nur die naechsten 3 Bloecke vor dir - die Welt ist obfuskiert, weiter
+ * weg zeigt der Server falsche Bloecke. Kies/Sand (auch ueber dem Kopf), Lava und Wasser (auch
+ * daneben, darueber, darunter) und Hoehlen (Luft daneben, darueber, kein Boden) werden umgangen:
+ * er weicht seitlich auf eine sichere Spur aus und graebt dort weiter. Findet er keine, haelt er an.
+ *
+ * <p>Isst von selbst und repariert die Spitzhacke (Reparatur-Verzauberung + Erfahrungsflaschen, oder
+ * ein Server-Befehl). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
+ * schickt "(Spieler) found by (Account)" an eine Discord-Webhook.
+ */
+public class AutoMiner extends Module {
+    private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sgDetector = settings.createGroup("Player Detector");
+
+    private final Setting<Integer> eatAt = sgGeneral.add(new IntSetting.Builder()
+        .name("eat-at")
+        .description("Essen, sobald der Hunger so tief ist (20 = voll). Nimmt normales Essen aus dem Inventar.")
+        .defaultValue(14)
+        .range(1, 19)
+        .sliderRange(1, 19)
+        .build());
+
+    private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
+        .name("repair-at")
+        .description("Spitzhacke reparieren, wenn nur noch so viel Prozent Haltbarkeit uebrig sind.")
+        .defaultValue(20)
+        .range(1, 90)
+        .sliderRange(1, 90)
+        .build());
+
+    private final Setting<String> repairCommand = sgGeneral.add(new StringSetting.Builder()
+        .name("repair-command")
+        .description("Leer: Erfahrungsflaschen werfen (Spitzhacke braucht Reparatur). Sonst dieser Befehl, z. B. /repair.")
+        .defaultValue("")
+        .build());
+
+    private final Setting<Boolean> detector = sgDetector.add(new BoolSetting.Builder()
+        .name("player-detector")
+        .description("Sobald ein anderer Spieler in Sichtweite geladen wird: ausloggen und an die Webhook melden.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<String> webhook = sgDetector.add(new StringSetting.Builder()
+        .name("webhook")
+        .description("Discord-Webhook-URL fuer die Meldung \"(Spieler) found by (Account)\". Leer = nur ausloggen.")
+        .defaultValue("")
+        .visible(detector::get)
+        .build());
+
+    /** So viele Bloecke vor dir werden geprueft - weiter weg luegt die obfuskierte Welt. */
+    private static final int LOOKAHEAD = 3;
+    /** So weit weicht er hoechstens seitlich aus. */
+    private static final int MAX_SIDESTEP = 3;
+    private static final int STUCK_TICKS = 200;
+    private static final int EAT_TIMEOUT = 80;
+    private static final int REPAIR_TIMEOUT = 400;
+    private static final int COMMAND_COOLDOWN = 600;
+
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+    private enum State { MINE, EAT, REPAIR }
+
+    private State state = State.MINE;
+    private Direction dir;
+    private int laneY;
+    /** Felder (Fusshoehe), die als naechstes betreten werden - normal eins geradeaus, beim Ausweichen die Seitenschritte. */
+    private final ArrayDeque<BlockPos> route = new ArrayDeque<>();
+    /** Selbst gegrabene Luft - zaehlt nicht als Hoehle. */
+    private final Set<BlockPos> dug = new HashSet<>();
+    private int stuck;
+    private BlockPos lastFeet;
+    private int timer;
+    private int foodBefore;
+    private int commandCooldown;
+    private boolean sideLeftFirst;
+
+    public AutoMiner() {
+        super(Categories.Macros, "auto-miner", "Graebt einen Tunnel geradeaus, umgeht Kies, Lava und Hoehlen, isst, repariert, meldet Spieler.",
+            "miner", "tunnel", "strip mining", "auto mine");
+    }
+
+    @Override
+    public void onActivate() {
+        if (mc.player == null) {
+            toggle();
+            return;
+        }
+        dir = mc.player.getHorizontalFacing();
+        laneY = mc.player.getBlockPos().getY();
+        route.clear();
+        dug.clear();
+        BlockPos feet = mc.player.getBlockPos();
+        dug.add(feet);
+        dug.add(feet.up());
+        state = State.MINE;
+        stuck = 0;
+        lastFeet = feet;
+        commandCooldown = 0;
+        info("Grabe nach %s auf Hoehe %d.", dirName(dir), laneY);
+    }
+
+    @Override
+    public void onDeactivate() {
+        releaseKeys();
+        if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
+    }
+
+    private void releaseKeys() {
+        if (mc.options == null) return;
+        mc.options.forwardKey.setPressed(false);
+        mc.options.useKey.setPressed(false);
+    }
+
+    @EventHandler
+    private void onTick(TickEvent.Post event) {
+        if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+        if (commandCooldown > 0) commandCooldown--;
+
+        if (detector.get() && checkPlayers()) return;
+
+        if (mc.currentScreen != null) {
+            releaseKeys();
+            return;
+        }
+        if (mc.player.getBlockPos().getY() < laneY - 1) {
+            stop("Gefallen - Tunnel verlassen.");
+            return;
+        }
+
+        switch (state) {
+            case EAT -> eatTick();
+            case REPAIR -> repairTick();
+            case MINE -> {
+                if (needsFood()) {
+                    startEating();
+                    return;
+                }
+                if (needsRepair()) {
+                    startRepair();
+                    return;
+                }
+                mineTick();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Graben
+
+    private void mineTick() {
+        BlockPos feet = new BlockPos(mc.player.getBlockPos().getX(), laneY, mc.player.getBlockPos().getZ());
+        if (feet.equals(lastFeet)) {
+            if (++stuck > STUCK_TICKS) {
+                stop("Kommt seit 10 s nicht weiter.");
+                return;
+            }
+        } else {
+            stuck = 0;
+            lastFeet = feet;
+        }
+
+        // Erreichtes Feld aus der Route nehmen
+        while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
+
+        if (route.isEmpty() && !plan(feet)) return;
+        BlockPos target = route.peekFirst();
+
+        // Erst frei graben (oben zuerst - sonst faellt nichts nach, aber man sieht die Decke), dann hineinlaufen
+        for (BlockPos cell : new BlockPos[] {target.up(), target}) {
+            BlockState s = mc.world.getBlockState(cell);
+            if (s.isAir() || s.getCollisionShape(mc.world, cell).isEmpty()) {
+                dug.add(cell.toImmutable());
+                continue;
+            }
+            if (s.getHardness(mc.world, cell) < 0) {
+                route.clear();
+                dug.remove(cell);
+                mc.options.forwardKey.setPressed(false);
+                return;
+            }
+            mc.options.forwardKey.setPressed(false);
+            if (!selectPickaxe()) {
+                stop("Keine brauchbare Spitzhacke mehr.");
+                return;
+            }
+            Direction face = facing(cell);
+            Vec3d hit = Vec3d.ofCenter(cell).add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
+            look(hit);
+            mc.interactionManager.updateBlockBreakingProgress(cell, face);
+            mc.player.swingHand(Hand.MAIN_HAND);
+            stuck = Math.max(0, stuck - 1);
+            if (mc.world.getBlockState(cell).isAir()) dug.add(cell.toImmutable());
+            return;
+        }
+
+        // Frei: hinlaufen, zur Mitte des Feldes gelenkt
+        Vec3d goal = Vec3d.ofBottomCenter(target);
+        Vec3d pos = mc.player.getEntityPos();
+        double dx = goal.x - pos.x, dz = goal.z - pos.z;
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        mc.player.setYaw(yaw);
+        mc.player.setPitch(10);
+        mc.options.forwardKey.setPressed(Math.hypot(dx, dz) > 0.12);
+    }
+
+    private boolean reached(BlockPos cell) {
+        Vec3d c = Vec3d.ofBottomCenter(cell);
+        Vec3d p = mc.player.getEntityPos();
+        return Math.hypot(c.x - p.x, c.z - p.z) < 0.25;
+    }
+
+    /** Naechsten Schritt planen: geradeaus, wenn die 3 Bloecke voraus sicher sind - sonst seitlich ausweichen. */
+    private boolean plan(BlockPos feet) {
+        if (safeAhead(feet, dir)) {
+            route.add(feet.offset(dir));
+            return true;
+        }
+        Direction left = dir.rotateYCounterclockwise(), right = dir.rotateYClockwise();
+        Direction[] sides = sideLeftFirst ? new Direction[] {left, right} : new Direction[] {right, left};
+        for (int s = 1; s <= MAX_SIDESTEP; s++) {
+            for (Direction side : sides) {
+                boolean ok = true;
+                for (int j = 1; j <= s && ok; j++) ok = safeCell(feet.offset(side, j), side);
+                if (!ok || !safeAhead(feet.offset(side, s), dir)) continue;
+                for (int j = 1; j <= s; j++) route.add(feet.offset(side, j));
+                sideLeftFirst = side == right; // naechstes Mal zuerst die andere Seite
+                info("Gefahr voraus - weiche %d nach %s aus.", s, side == left ? "links" : "rechts");
+                return true;
+            }
+        }
+        stop("Gefahr voraus und kein sicherer Weg daneben.");
+        return false;
+    }
+
+    private boolean safeAhead(BlockPos feet, Direction d) {
+        for (int k = 1; k <= LOOKAHEAD; k++) {
+            if (!safeCell(feet.offset(d, k), d)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Ist das Feld (Fuss + Kopf) sicher zu graben und zu betreten? Unsicher: Kies/Sand im Feld oder
+     * darueber, Fluessigkeit im Feld oder daneben/darueber/darunter, Luft daneben/darueber (Hoehle)
+     * oder kein Boden darunter, unzerstoerbare Bloecke.
+     */
+    private boolean safeCell(BlockPos pos, Direction moving) {
+        BlockPos head = pos.up();
+        for (BlockPos c : new BlockPos[] {pos, head}) {
+            BlockState s = mc.world.getBlockState(c);
+            if (!s.getFluidState().isEmpty()) return false;
+            if (s.getBlock() instanceof FallingBlock) return false;
+            if (!s.isAir() && s.getHardness(mc.world, c) < 0) return false;
+            if (s.isAir() && !dug.contains(c)) return false; // fremde Luft = Hoehle
+        }
+        BlockState above = mc.world.getBlockState(head.up());
+        if (!above.getFluidState().isEmpty() || above.getBlock() instanceof FallingBlock) return false;
+        if (above.isAir() && !dug.contains(head.up())) return false;
+
+        BlockState floor = mc.world.getBlockState(pos.down());
+        if (!floor.getFluidState().isEmpty() || floor.isAir() || !floor.isSideSolidFullSquare(mc.world, pos.down(), Direction.UP)) return false;
+
+        Direction l = moving.rotateYCounterclockwise(), r = moving.rotateYClockwise();
+        for (BlockPos c : new BlockPos[] {pos.offset(l), pos.offset(r), head.offset(l), head.offset(r)}) {
+            BlockState s = mc.world.getBlockState(c);
+            if (!s.getFluidState().isEmpty()) return false;
+            if (s.isAir() && !dug.contains(c)) return false;
+        }
+        return true;
+    }
+
+    private Direction facing(BlockPos cell) {
+        Vec3d eye = mc.player.getEyePos();
+        Vec3d d = Vec3d.ofCenter(cell).subtract(eye);
+        return Direction.getFacing(-d.x, -d.y, -d.z);
+    }
+
+    private void look(Vec3d target) {
+        Vec3d d = target.subtract(mc.player.getEyePos());
+        mc.player.setYaw((float) Math.toDegrees(Math.atan2(-d.x, d.z)));
+        mc.player.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
+    }
+
+    // ------------------------------------------------------------------ Spitzhacke
+
+    private static boolean isPickaxe(ItemStack s) {
+        return !s.isEmpty() && s.isIn(ItemTags.PICKAXES);
+    }
+
+    private static double durability(ItemStack s) {
+        return s.isDamageable() ? 1 - s.getDamage() / (double) s.getMaxDamage() : 1;
+    }
+
+    /** Beste Spitzhacke, die noch ueber der Reparaturgrenze liegt (oder, falls keine, irgendeine ueber 3 %). */
+    private int bestPickaxe(boolean allowLow) {
+        int best = -1;
+        double bestScore = -1;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = mc.player.getInventory().getStack(i);
+            if (!isPickaxe(s)) continue;
+            double d = durability(s);
+            if (d < (allowLow ? 0.03 : repairAt.get() / 100.0)) continue;
+            double score = s.getItem() == Items.NETHERITE_PICKAXE ? 5 : s.getItem() == Items.DIAMOND_PICKAXE ? 4 : s.getItem() == Items.IRON_PICKAXE ? 3 : 1;
+            score += d * 0.5;
+            if (score > bestScore) {
+                bestScore = score;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private boolean selectPickaxe() {
+        int slot = bestPickaxe(false);
+        if (slot < 0) slot = bestPickaxe(true);
+        if (slot < 0) return false;
+        if (slot >= 9) {
+            int hotbar = mc.player.getInventory().getSelectedSlot();
+            InvUtils.move().from(slot).toHotbar(hotbar);
+            slot = hotbar;
+        }
+        mc.player.getInventory().setSelectedSlot(slot);
+        return true;
+    }
+
+    private boolean needsRepair() {
+        ItemStack held = mc.player.getMainHandStack();
+        if (!isPickaxe(held) || durability(held) >= repairAt.get() / 100.0) return false;
+        // Eine andere gute Spitzhacke? Dann einfach die nehmen
+        if (bestPickaxe(false) >= 0) return false;
+        return canRepair(held);
+    }
+
+    private boolean canRepair(ItemStack pick) {
+        if (!repairCommand.get().isBlank()) return commandCooldown == 0;
+        boolean mending = pick.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
+        return mending && findXp() >= 0;
+    }
+
+    private int findXp() {
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isOf(Items.EXPERIENCE_BOTTLE)) return i;
+        return -1;
+    }
+
+    private void startRepair() {
+        mc.interactionManager.cancelBlockBreaking();
+        releaseKeys();
+        if (!repairCommand.get().isBlank()) {
+            String cmd = repairCommand.get().trim();
+            if (cmd.startsWith("/")) cmd = cmd.substring(1);
+            mc.getNetworkHandler().sendChatCommand(cmd);
+            commandCooldown = COMMAND_COOLDOWN;
+            info("Spitzhacke: /%s", cmd);
+            return;
+        }
+        info("Repariere die Spitzhacke mit Erfahrungsflaschen.");
+        state = State.REPAIR;
+        timer = REPAIR_TIMEOUT;
+    }
+
+    /** Nach unten schauen und Flaschen werfen - die Spitzhacke bleibt in der Hand, damit die Erfahrung sie repariert. */
+    private void repairTick() {
+        ItemStack pick = mc.player.getMainHandStack();
+        if (!isPickaxe(pick) || durability(pick) >= 0.97 || --timer <= 0) {
+            state = State.MINE;
+            return;
+        }
+        int xp = findXp();
+        if (xp < 0) {
+            info("Keine Erfahrungsflaschen mehr.");
+            state = State.MINE;
+            return;
+        }
+        int pickSlot = mc.player.getInventory().getSelectedSlot();
+        if (xp >= 9) {
+            int spare = pickSlot == 8 ? 7 : 8;
+            InvUtils.move().from(xp).toHotbar(spare);
+            xp = spare;
+        }
+        mc.player.setPitch(90);
+        if (timer % 2 == 0) {
+            mc.player.getInventory().setSelectedSlot(xp);
+            mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+            mc.player.getInventory().setSelectedSlot(pickSlot);
+        }
+    }
+
+    // ------------------------------------------------------------------ Essen
+
+    private boolean needsFood() {
+        return mc.player.getHungerManager().getFoodLevel() <= eatAt.get() && findFood() >= 0;
+    }
+
+    private static boolean goodFood(ItemStack s) {
+        if (s.isEmpty() || s.get(DataComponentTypes.FOOD) == null) return false;
+        return !s.isOf(Items.ROTTEN_FLESH) && !s.isOf(Items.SPIDER_EYE) && !s.isOf(Items.POISONOUS_POTATO) && !s.isOf(Items.PUFFERFISH)
+            && !s.isOf(Items.CHICKEN) && !s.isOf(Items.SUSPICIOUS_STEW) && !s.isOf(Items.CHORUS_FRUIT)
+            && !s.isOf(Items.ENCHANTED_GOLDEN_APPLE) && !s.isOf(Items.GOLDEN_APPLE);
+    }
+
+    private int findFood() {
+        for (int i = 0; i < 36; i++) if (goodFood(mc.player.getInventory().getStack(i))) return i;
+        return -1;
+    }
+
+    private void startEating() {
+        mc.interactionManager.cancelBlockBreaking();
+        mc.options.forwardKey.setPressed(false);
+        int food = findFood();
+        if (food >= 9) {
+            int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+            InvUtils.move().from(food).toHotbar(spare);
+            food = spare;
+        }
+        mc.player.getInventory().setSelectedSlot(food);
+        foodBefore = mc.player.getHungerManager().getFoodLevel();
+        timer = EAT_TIMEOUT;
+        state = State.EAT;
+    }
+
+    private void eatTick() {
+        boolean done = mc.player.getHungerManager().getFoodLevel() > foodBefore || --timer <= 0 || !goodFood(mc.player.getMainHandStack());
+        if (done) {
+            mc.options.useKey.setPressed(false);
+            state = State.MINE;
+            return;
+        }
+        mc.options.useKey.setPressed(true);
+        if (!mc.player.isUsingItem()) mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+    }
+
+    // ------------------------------------------------------------------ Spieler-Melder
+
+    /** @return true, wenn ausgeloggt wurde */
+    private boolean checkPlayers() {
+        List<String> found = new ArrayList<>();
+        for (PlayerEntity p : mc.world.getPlayers()) {
+            if (p == mc.player || p.getUuid().equals(mc.player.getUuid())) continue;
+            found.add(p.getGameProfile().name());
+        }
+        if (found.isEmpty()) return false;
+
+        String account = mc.getSession().getUsername();
+        String names = String.join(", ", found);
+        sendWebhook(names + " found by " + account);
+        releaseKeys();
+        mc.interactionManager.cancelBlockBreaking();
+        toggle();
+        if (mc.getNetworkHandler() != null) {
+            mc.getNetworkHandler().getConnection().disconnect(Text.literal("Auto Miner: " + names + " gefunden - ausgeloggt."));
+        }
+        return true;
+    }
+
+    private void sendWebhook(String message) {
+        String url = webhook.get().trim();
+        if (url.isEmpty()) return;
+        String json = "{\"content\":\"" + message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json))
+                .build();
+            HTTP.sendAsync(request, HttpResponse.BodyHandlers.discarding());
+        } catch (IllegalArgumentException e) {
+            warning("Webhook-URL ungueltig.");
+        }
+    }
+
+    // ------------------------------------------------------------------ Helfer
+
+    private void stop(String why) {
+        warning("Gestoppt: %s", why);
+        releaseKeys();
+        mc.interactionManager.cancelBlockBreaking();
+        toggle();
+    }
+
+    private static String dirName(Direction d) {
+        return switch (d) {
+            case NORTH -> "Norden";
+            case SOUTH -> "Sueden";
+            case EAST -> "Osten";
+            default -> "Westen";
+        };
+    }
+
+    @Override
+    public String getInfoString() {
+        return dir == null ? null : dirName(dir) + " y" + laneY;
+    }
+}
