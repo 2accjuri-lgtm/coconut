@@ -11,6 +11,7 @@ import coconut.event.events.world.TickEvent;
 import coconut.module.Modules;
 import coconut.license.LicenseGate;
 import coconut.modules.combat.AutoMace;
+import coconut.modules.macros.AutoMiner;
 import coconut.modules.render.Freecam;
 import coconut.modules.render.EntityESP;
 import coconut.modules.render.EspBase;
@@ -133,6 +134,8 @@ public abstract class MinecraftClientMixin {
 
     @WrapWithCondition(method = "handleInputEvents", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/MinecraftClient;handleBlockBreaking(Z)V"))
     private boolean wrapHandleBlockBreaking(MinecraftClient instance, boolean breaking) {
-        return !Modules.isActive(Freecam.class);
+        // Auto Miner baut selbst ab wie mit gehaltener Maustaste - ohne gedrueckte Angriffstaste wuerde
+        // Vanilla den Abbau sonst jeden Tick abbrechen (ABORT zwischen START und STOP)
+        return !Modules.isActive(Freecam.class) && !Modules.isActive(AutoMiner.class);
     }
 }

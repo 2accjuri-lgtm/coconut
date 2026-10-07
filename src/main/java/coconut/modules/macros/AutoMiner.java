@@ -42,6 +42,9 @@ import net.minecraft.util.math.Vec3d;
  * hineinstellen, zwei Felder 1 hoch davor, Perle auf deren Boden werfen - nach dem Teleport passt
  * er nur noch kriechend hinein und graebt kriechend weiter. Ohne {@code crawl}: 2 hoch, aufrecht.
  *
+ * <p>Geradeaus bleiben Laufen und Abbauen durchgehend gedrueckt wie bei einem Spieler mit W + Maustaste:
+ * der naechste Block voraus wird im Laufen abgebaut, angehalten wird nur fuer eine Gefahr.
+ *
  * <p>Gefahren: geprueft werden nur die naechsten 3 Bloecke vor dir - die Welt ist obfuskiert, weiter
  * weg zeigt der Server falsche Bloecke. Kies/Sand (auch ueber dem Kopf), Lava und Wasser (auch
  * daneben, darueber, darunter) und Hoehlen (Luft daneben, darueber, kein Boden) werden umgangen:
@@ -100,6 +103,8 @@ public class AutoMiner extends Module {
     private static final int LOOKAHEAD = 3;
     /** So weit weicht er hoechstens seitlich aus. */
     private static final int MAX_SIDESTEP = 3;
+    /** Geradeaus wird hoechstens so viele Felder voraus abgebaut - der Rest passiert im Laufen. */
+    private static final int MINE_AHEAD = 2;
     private static final int STUCK_TICKS = 200;
     private static final int EAT_TIMEOUT = 80;
     private static final int REPAIR_TIMEOUT = 400;
@@ -178,6 +183,7 @@ public class AutoMiner extends Module {
     private void releaseKeys() {
         if (mc.options == null) return;
         mc.options.forwardKey.setPressed(false);
+        mc.options.backKey.setPressed(false);
         mc.options.useKey.setPressed(false);
         mc.options.leftKey.setPressed(false);
         mc.options.rightKey.setPressed(false);
@@ -239,23 +245,85 @@ public class AutoMiner extends Module {
         // Erreichtes Feld aus der Route nehmen
         while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
 
-        if (route.isEmpty() && !plan(feet)) return;
-        BlockPos target = route.peekFirst();
-
-        // Erst frei graben (2 hoch: oben zuerst), dann hineinlaufen bzw. -kriechen
-        BlockPos[] cells = crawl.get() ? new BlockPos[] {target} : new BlockPos[] {target.up(), target};
-        if (dig(cells)) return;
-        walkTo(target);
+        // Ausweichen: Feld fuer Feld erst frei graben (2 hoch: oben zuerst), dann hineinlaufen bzw. -kriechen
+        if (!route.isEmpty()) {
+            BlockPos target = route.peekFirst();
+            if (dig(false, cells(target))) return;
+            walkTo(target);
+            return;
+        }
+        runStraight(feet);
     }
 
     /**
-     * Die Felder frei graben. @return true, solange noch gegraben wird (oder abgebrochen wurde).
+     * Geradeaus: W und Abbauen bleiben gedrueckt - das naechste noch geschlossene Feld (hoechstens
+     * {@link #MINE_AHEAD} voraus) wird im Laufen abgebaut. Angehalten wird nur fuer eine Gefahr:
+     * dann vor dem Feld stehen bleiben und seitlich ausweichen.
+     */
+    private void runStraight(BlockPos feet) {
+        for (int k = 1; k <= MINE_AHEAD; k++) {
+            BlockPos cell = feet.offset(dir, k);
+            BlockPos stand = cell.offset(dir.getOpposite());
+            BlockPos[] cells = cells(cell);
+            if (open(cells)) {
+                // Schon frei: weiter, solange beim Graben nichts Gefaehrliches daneben aufgetaucht ist
+                if (safeCell(cell, dir, !crawl.get())) continue;
+                evade(stand);
+                return;
+            }
+            if (!safeAhead(stand, dir)) {
+                evade(stand);
+                return;
+            }
+            holdForward(feet);
+            dig(true, cells);
+            return;
+        }
+        holdForward(feet);
+    }
+
+    /** Fuss- und (aufrecht) Kopfblock eines Feldes - oben zuerst, damit der Kopf frei ist. */
+    private BlockPos[] cells(BlockPos cell) {
+        return crawl.get() ? new BlockPos[] {cell} : new BlockPos[] {cell.up(), cell};
+    }
+
+    /** Selbst frei gegraben (fremde Luft zaehlt nicht - das ist eine Hoehle). */
+    private boolean open(BlockPos... cells) {
+        for (BlockPos c : cells) {
+            BlockState s = mc.world.getBlockState(c);
+            if (!(s.isAir() || s.getCollisionShape(mc.world, c).isEmpty()) || !dug.contains(c)) return false;
+        }
+        return true;
+    }
+
+    /** Gefahr hinter {@code stand}: den Abbau abbrechen, dort anhalten und von dort seitlich ausweichen. */
+    private void evade(BlockPos stand) {
+        mc.interactionManager.cancelBlockBreaking();
+        breaking = null;
+        if (sidestep(stand) && !reached(stand)) route.addFirst(stand);
+    }
+
+    /** W gedrueckt halten, Blick fest geradeaus; seitliches Abdriften per Seitwaertsschritt ausgleichen. */
+    private void holdForward(BlockPos feet) {
+        setYawIfNeeded(dir.getPositiveHorizontalDegrees());
+        Vec3d center = Vec3d.ofBottomCenter(feet), pos = mc.player.getEntityPos();
+        Direction right = dir.rotateYClockwise();
+        double side = (center.x - pos.x) * right.getOffsetX() + (center.z - pos.z) * right.getOffsetZ();
+        mc.options.forwardKey.setPressed(true);
+        mc.options.backKey.setPressed(false);
+        mc.options.rightKey.setPressed(side > 0.1);
+        mc.options.leftKey.setPressed(side < -0.1);
+    }
+
+    /**
+     * Die Felder frei graben. {@code walking}: dabei weiterlaufen (geradeaus), sonst stehen bleiben.
+     * @return true, solange noch gegraben wird (oder abgebrochen wurde).
      * Ein unzerstoerbarer Block loescht die Route - dann wird neu geplant (und ausgewichen).
      */
-    private boolean dig(BlockPos... cells) {
+    private boolean dig(boolean walking, BlockPos... cells) {
         if (retryPause > 0) {
             retryPause--;
-            mc.options.forwardKey.setPressed(false);
+            releaseKeys();
             return true;
         }
         for (BlockPos cell : cells) {
@@ -269,9 +337,12 @@ public class AutoMiner extends Module {
                 failedAttempt(cell, "Server hat den Block zurueckgesetzt");
                 return true;
             }
-            mc.options.forwardKey.setPressed(false);
-            mc.options.leftKey.setPressed(false);
-            mc.options.rightKey.setPressed(false);
+            if (!walking) {
+                mc.options.forwardKey.setPressed(false);
+                mc.options.backKey.setPressed(false);
+                mc.options.leftKey.setPressed(false);
+                mc.options.rightKey.setPressed(false);
+            }
             if (s.getHardness(mc.world, cell) < 0) {
                 route.clear();
                 return true;
@@ -292,8 +363,11 @@ public class AutoMiner extends Module {
                 failedAttempt(cell, "nach " + breakingTicks + " Ticks nicht kaputt");
                 return true;
             }
-            mc.interactionManager.updateBlockBreakingProgress(cell, face);
-            mc.player.swingHand(Hand.MAIN_HAND);
+            // Wie Vanilla bei gehaltener Maustaste: Fortschritt, Partikel, Schwung
+            if (mc.interactionManager.updateBlockBreakingProgress(cell, face)) {
+                mc.world.spawnBlockBreakingParticle(cell, face);
+                mc.player.swingHand(Hand.MAIN_HAND);
+            }
             stuck = Math.max(0, stuck - 1);
             if (mc.world.getBlockState(cell).isAir()) dug.add(cell.toImmutable());
             return true;
@@ -304,7 +378,7 @@ public class AutoMiner extends Module {
     /** Ein Versuch ist fehlgeschlagen: abbrechen, 1 s warten, dann denselben Block neu anfangen. */
     private void failedAttempt(BlockPos cell, String why) {
         mc.interactionManager.cancelBlockBreaking();
-        mc.options.forwardKey.setPressed(false);
+        releaseKeys();
         breaking = null;
         if (fails.merge(cell.toImmutable(), 1, Integer::sum) >= 5) {
             info("Block bei %d %d %d laesst sich nicht abbauen - wird umgangen.", cell.getX(), cell.getY(), cell.getZ());
@@ -328,6 +402,7 @@ public class AutoMiner extends Module {
         setYawIfNeeded(step.getPositiveHorizontalDegrees());
         double along = dx * fwd.x + dz * fwd.z, side = dx * right.x + dz * right.z;
         mc.options.forwardKey.setPressed(along > 0.12);
+        mc.options.backKey.setPressed(along < -0.12);
         mc.options.rightKey.setPressed(side > 0.1);
         mc.options.leftKey.setPressed(side < -0.1);
     }
@@ -392,13 +467,14 @@ public class AutoMiner extends Module {
             return;
         }
 
-        if (dig(c1.up(), c1)) return;
+        if (dig(false, c1.up(), c1)) return;
         if (!reached(c1)) {
             walkTo(c1);
             return;
         }
         mc.options.forwardKey.setPressed(false);
-        if (dig(c2, c3)) return;
+        mc.options.backKey.setPressed(false);
+        if (dig(false, c2, c3)) return;
 
         // Die Landung kostet Herzen - mit wenig Leben nicht werfen, erst warten
         if (mc.player.getHealth() < 8) {
@@ -438,12 +514,8 @@ public class AutoMiner extends Module {
         return Math.hypot(c.x - p.x, c.z - p.z) < 0.25;
     }
 
-    /** Naechsten Schritt planen: geradeaus, wenn die 3 Bloecke voraus sicher sind - sonst seitlich ausweichen. */
-    private boolean plan(BlockPos feet) {
-        if (safeAhead(feet, dir)) {
-            route.add(feet.offset(dir));
-            return true;
-        }
+    /** Seitlich auf die naechste Spur ausweichen, auf der die 3 Bloecke voraus sicher sind. @return false = gestoppt */
+    private boolean sidestep(BlockPos feet) {
         Direction left = dir.rotateYCounterclockwise(), right = dir.rotateYClockwise();
         Direction[] sides = sideLeftFirst ? new Direction[] {left, right} : new Direction[] {right, left};
         for (int s = 1; s <= MAX_SIDESTEP; s++) {
@@ -635,7 +707,7 @@ public class AutoMiner extends Module {
 
     private void startEating() {
         mc.interactionManager.cancelBlockBreaking();
-        mc.options.forwardKey.setPressed(false);
+        releaseKeys();
         int food = findFood();
         if (food >= 9) {
             int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
