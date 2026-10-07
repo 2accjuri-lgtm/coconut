@@ -17,20 +17,29 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
 import net.minecraft.block.FallingBlock;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.world.ClientWorld;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.EntityPose;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
@@ -48,7 +57,13 @@ import net.minecraft.util.math.Vec3d;
  * <p>Gefahren: geprueft werden nur die naechsten 3 Bloecke vor dir - die Welt ist obfuskiert, weiter
  * weg zeigt der Server falsche Bloecke. Kies/Sand (auch ueber dem Kopf), Lava und Wasser (auch
  * daneben, darueber, darunter) und Hoehlen (Luft daneben, darueber, kein Boden) werden umgangen:
- * er weicht seitlich auf eine sichere Spur aus und graebt dort weiter. Findet er keine, haelt er an.
+ * er sucht einen Weg (bis 24 Bloecke zur Seite, notfalls ein Stueck zurueck) auf eine sichere Spur
+ * und graebt dort weiter. Findet er keinen, haelt er an.
+ *
+ * <p>Grenzzone: setzt der Server den Block vor dir immer wieder zurueck (Abbauverbot), baut er in der
+ * letzten freien Saeule senkrecht nach oben, laeuft oben ueber die Grenze (Ladescreen = anderer
+ * Server), laeuft dahinter so weit, wie die Zone davor breit war, und graebt wieder auf die
+ * Tunnelhoehe - nie mehr als einen Block fallend, also nie in eine Hoehle.
  *
  * <p>Isst von selbst und repariert die Spitzhacke (Reparatur-Verzauberung + Erfahrungsflaschen, oder
  * ein Server-Befehl). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
@@ -61,6 +76,12 @@ public class AutoMiner extends Module {
     private final Setting<Boolean> crawl = sgGeneral.add(new BoolSetting.Builder()
         .name("crawl")
         .description("1x1-Tunnel: mit einer Enderperle in den Gang springen und kriechend graben. Aus: 2 hoch, aufrecht.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> crossBorder = sgGeneral.add(new BoolSetting.Builder()
+        .name("cross-border")
+        .description("Sperrt der Server den Abbau vor dir (Grenzzone): senkrecht hochbauen, oben drueberlaufen, dahinter wieder auf die Tunnelhoehe graben. Braucht Bruchstein o. ae. zum Hochbauen.")
         .defaultValue(true)
         .build());
 
@@ -101,8 +122,12 @@ public class AutoMiner extends Module {
 
     /** So viele Bloecke vor dir werden geprueft - weiter weg luegt die obfuskierte Welt. */
     private static final int LOOKAHEAD = 3;
-    /** So weit weicht er hoechstens seitlich aus. */
-    private static final int MAX_SIDESTEP = 3;
+    /** So weit sucht er hoechstens seitlich einen Weg um eine Hoehle herum. */
+    private static final int MAX_DETOUR = 24;
+    /** So weit darf ein Umweg zurueck (liegt die Hoehle direkt vorne, geht es nur mit Abstand an ihr vorbei). */
+    private static final int DETOUR_BACK = 4;
+    private static final int DETOUR_AHEAD = 4;
+    private static final int MAX_REPLANS = 40;
     /** Geradeaus wird hoechstens so viele Felder voraus abgebaut - der Rest passiert im Laufen. */
     private static final int MINE_AHEAD = 2;
     private static final int STUCK_TICKS = 200;
@@ -114,15 +139,32 @@ public class AutoMiner extends Module {
     private static final int PEARL_TRIES = 3;
     /** Ging ein Block nach einem Versuch nicht kaputt: so lange Pause, dann neu (1 s). */
     private static final int RETRY_PAUSE = 20;
+    /** So oft hintereinander zurueckgesetzt, genau vor dir auf der Spur: Abbauverbot (Grenzzone) - oben drueber. */
+    private static final int ZONE_FAILS = 3;
+    /** Ohne Server-Wechsel wird so weit hinter dem ersten gesperrten Block oben getestet, ob man wieder graben darf. */
+    private static final int NO_TRANSFER_WALK = 24;
+    private static final int MAX_SHIFTS = 16;
+    private static final int SURFACE_DETOUR = 16;
+    private static final int SURFACE_STUCK = 400;
+    private static final int CROSS_IDLE = 600;
+    /** So lange muss der Testblock oben weg bleiben (Server-Antwort abwarten), bevor es dort runter geht. */
+    private static final int TEST_HOLD = 6;
+    private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
+    /** Damit wird hochgebaut: einfache Bloecke, die beim Graben anfallen - nichts Wertvolles, nichts, was rutscht. */
+    private static final Set<Item> BUILD_BLOCKS = Set.of(Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.DEEPSLATE,
+        Items.DIRT, Items.COARSE_DIRT, Items.NETHERRACK, Items.TUFF, Items.ANDESITE, Items.DIORITE, Items.GRANITE, Items.BLACKSTONE,
+        Items.CALCITE, Items.END_STONE, Items.SMOOTH_STONE, Items.STONE_BRICKS, Items.MOSSY_COBBLESTONE, Items.DRIPSTONE_BLOCK, Items.BASALT);
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    private enum State { MINE, EAT, REPAIR }
+    private enum State { MINE, EAT, REPAIR, ASCEND, SURFACE, DESCEND }
 
     private State state = State.MINE;
+    /** Dahin geht es nach dem Essen/Reparieren zurueck. */
+    private State afterBreak = State.MINE;
     private Direction dir;
     private int laneY;
-    /** Felder (Fusshoehe), die als naechstes betreten werden - normal eins geradeaus, beim Ausweichen die Seitenschritte. */
+    /** Felder (Fusshoehe), die als naechstes betreten werden - nur auf Umwegen (geradeaus laeuft er durch). */
     private final ArrayDeque<BlockPos> route = new ArrayDeque<>();
     /** Selbst gegrabene Luft - zaehlt nicht als Hoehle. */
     private final Set<BlockPos> dug = new HashSet<>();
@@ -141,7 +183,37 @@ public class AutoMiner extends Module {
     private int breakingTicks;
     private int retryPause;
     /** Fehlversuche je Block - nach 5 gilt er als nicht abbaubar und wird umgangen. */
-    private final java.util.Map<BlockPos, Integer> fails = new java.util.HashMap<>();
+    private final Map<BlockPos, Integer> fails = new HashMap<>();
+    /** Umweg: Stand vor der Gefahr (fuer Neuplanung), wie oft neu geplant, Seite des letzten Umwegs. */
+    private BlockPos detourStand;
+    private int replans;
+    private Direction lastDetourSide;
+
+    // Grenze ueberqueren
+    /** Erster gesperrter Block, Grenze (wo der Server wechselte) und ab wo es oben wieder runter geht - entlang der Grabrichtung. */
+    private int zoneAlong;
+    private Integer borderAlong;
+    private int descendAlong;
+    /** Saeule fuers Hoch-/Runtergraben; versetzt = erst frei graben und hinein. */
+    private BlockPos shaft;
+    private boolean shiftPending;
+    private int shifts;
+    /** Hochbauen: Hoehe, von der gesprungen wurde (null = steht), Block gesetzt, Ticks in der Luft. */
+    private Integer pillarBase;
+    private boolean placed;
+    private int airTicks;
+    private int jumpWait;
+    private int pillarFails;
+    private int buildSlot;
+    private int idleY;
+    private int idleTicks;
+    private int surfaceBest;
+    private int surfaceStuck;
+    private int testHeld;
+    /** Server-Wechsel erkennen: Welt beim letzten Tick bzw. beim Pausieren (Coconut startet Module dabei neu). */
+    private ClientWorld knownWorld, pausedWorld;
+    private Vec3d lastPos, pausedPos;
+    private long pausedAt;
 
     public AutoMiner() {
         super(Categories.Macros, "auto-miner", "Graebt einen Tunnel geradeaus, umgeht Kies, Lava und Hoehlen, isst, repariert, meldet Spieler.",
@@ -154,6 +226,14 @@ public class AutoMiner extends Module {
             toggle();
             return;
         }
+        // Server-Wechsel mitten beim Ueberqueren (Ladescreen): Coconut startet Module dabei neu - weitermachen
+        if (crossing() && pausedWorld != null && mc.world != pausedWorld && System.nanoTime() - pausedAt < 120_000_000_000L) {
+            knownWorld = mc.world;
+            breaking = null;
+            retryPause = 0;
+            onTransfer(pausedPos);
+            return;
+        }
         dir = mc.player.getHorizontalFacing();
         laneY = mc.player.getBlockPos().getY();
         route.clear();
@@ -162,6 +242,15 @@ public class AutoMiner extends Module {
         dug.add(feet);
         dug.add(feet.up());
         state = State.MINE;
+        afterBreak = State.MINE;
+        detourStand = null;
+        replans = 0;
+        lastDetourSide = null;
+        borderAlong = null;
+        pillarBase = null;
+        shiftPending = false;
+        knownWorld = mc.world;
+        pausedWorld = null;
         stuck = 0;
         lastFeet = feet;
         commandCooldown = 0;
@@ -178,6 +267,10 @@ public class AutoMiner extends Module {
     public void onDeactivate() {
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
+        // Fuer einen Server-Wechsel beim Ueberqueren merken, wo und in welcher Welt es aufhoerte
+        pausedWorld = mc.world;
+        pausedPos = mc.player != null ? mc.player.getEntityPos() : lastPos;
+        pausedAt = System.nanoTime();
     }
 
     private void releaseKeys() {
@@ -187,11 +280,18 @@ public class AutoMiner extends Module {
         mc.options.useKey.setPressed(false);
         mc.options.leftKey.setPressed(false);
         mc.options.rightKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
     }
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
         if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+        // Neue Welt ohne Modul-Neustart (Server schickt nur einen Respawn): auch ein Server-Wechsel
+        if (mc.world != knownWorld) {
+            if (knownWorld != null) onTransfer(lastPos);
+            knownWorld = mc.world;
+        }
+        lastPos = mc.player.getEntityPos();
         if (commandCooldown > 0) commandCooldown--;
 
         if (detector.get() && checkPlayers()) return;
@@ -208,16 +308,23 @@ public class AutoMiner extends Module {
         switch (state) {
             case EAT -> eatTick();
             case REPAIR -> repairTick();
-            case MINE -> {
-                if (needsFood()) {
+            default -> {
+                // Essen/Reparieren nur im Stehen (nicht mitten im Sprung beim Hochbauen)
+                boolean canPause = state == State.MINE || (mc.player.isOnGround() && pillarBase == null);
+                if (canPause && needsFood()) {
                     startEating();
                     return;
                 }
-                if (needsRepair()) {
+                if (canPause && needsRepair()) {
                     startRepair();
                     return;
                 }
-                mineTick();
+                switch (state) {
+                    case ASCEND -> ascendTick();
+                    case SURFACE -> surfaceTick();
+                    case DESCEND -> descendTick();
+                    default -> mineTick();
+                }
             }
         }
     }
@@ -245,13 +352,25 @@ public class AutoMiner extends Module {
         // Erreichtes Feld aus der Route nehmen
         while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
 
-        // Ausweichen: Feld fuer Feld erst frei graben (2 hoch: oben zuerst), dann hineinlaufen bzw. -kriechen
+        // Umweg: Feld fuer Feld erst frei graben (2 hoch: oben zuerst), dann hineinlaufen bzw. -kriechen
         if (!route.isEmpty()) {
             BlockPos target = route.peekFirst();
+            // Beim Graben ist auf dem Weg mehr von der Hoehle (oder Lava) aufgetaucht: von hier neu planen
+            if (!open(cells(target)) && !safeSpot(target)) {
+                route.clear();
+                if (detourStand == null || ++replans > MAX_REPLANS) {
+                    stop("Kein sicherer Weg um die Gefahr herum.");
+                    return;
+                }
+                planDetour(detourStand);
+                return;
+            }
             if (dig(false, cells(target))) return;
             walkTo(target);
             return;
         }
+        detourStand = null;
+        replans = 0;
         runStraight(feet);
     }
 
@@ -296,11 +415,12 @@ public class AutoMiner extends Module {
         return true;
     }
 
-    /** Gefahr hinter {@code stand}: den Abbau abbrechen, dort anhalten und von dort seitlich ausweichen. */
+    /** Gefahr hinter {@code stand}: den Abbau abbrechen und einen Weg drumherum suchen. */
     private void evade(BlockPos stand) {
         mc.interactionManager.cancelBlockBreaking();
         breaking = null;
-        if (sidestep(stand) && !reached(stand)) route.addFirst(stand);
+        replans = 0;
+        planDetour(stand);
     }
 
     /** W gedrueckt halten, Blick fest geradeaus; seitliches Abdriften per Seitwaertsschritt ausgleichen. */
@@ -380,7 +500,13 @@ public class AutoMiner extends Module {
         mc.interactionManager.cancelBlockBreaking();
         releaseKeys();
         breaking = null;
-        if (fails.merge(cell.toImmutable(), 1, Integer::sum) >= 5) {
+        int n = fails.merge(cell.toImmutable(), 1, Integer::sum);
+        // Immer wieder zurueckgesetzt, genau da, wo der Tunnel weiter muss: Abbauverbot (Grenzzone) - oben drueber
+        if (n >= ZONE_FAILS && state == State.MINE && crossBorder.get() && route.isEmpty() && aheadOnLane(cell)) {
+            startCrossing(cell);
+            return;
+        }
+        if (n >= 5) {
             info("Block bei %d %d %d laesst sich nicht abbauen - wird umgangen.", cell.getX(), cell.getY(), cell.getZ());
             route.clear();
             return;
@@ -514,23 +640,90 @@ public class AutoMiner extends Module {
         return Math.hypot(c.x - p.x, c.z - p.z) < 0.25;
     }
 
-    /** Seitlich auf die naechste Spur ausweichen, auf der die 3 Bloecke voraus sicher sind. @return false = gestoppt */
-    private boolean sidestep(BlockPos feet) {
-        Direction left = dir.rotateYCounterclockwise(), right = dir.rotateYClockwise();
-        Direction[] sides = sideLeftFirst ? new Direction[] {left, right} : new Direction[] {right, left};
-        for (int s = 1; s <= MAX_SIDESTEP; s++) {
-            for (Direction side : sides) {
-                boolean ok = true;
-                for (int j = 1; j <= s && ok; j++) ok = safeCell(feet.offset(side, j), side, !crawl.get());
-                if (!ok || !safeAhead(feet.offset(side, s), dir)) continue;
-                for (int j = 1; j <= s; j++) route.add(feet.offset(side, j));
-                sideLeftFirst = side == right; // naechstes Mal zuerst die andere Seite
-                info("Gefahr voraus - weiche %d nach %s aus.", s, side == left ? "links" : "rechts");
-                return true;
+    /**
+     * Umweg um die Gefahr vor {@code stand}: Breitensuche ueber die Felder der Tunnelhoehe, bis
+     * {@link #MAX_DETOUR} zur Seite und {@link #DETOUR_BACK} zurueck. Ziel ist das naechste Feld auf
+     * einer anderen Spur, von dem aus es geradeaus sicher weitergeht (bis hinter die Gefahr) - dort
+     * geht es auf der neuen Spur weiter. Unbekanntes zaehlt als sicher; taucht beim Graben mehr von
+     * der Hoehle auf, wird neu geplant. Zuerst wird zur Seite des letzten Umwegs gesucht - so folgt
+     * er einer grossen Hoehle an ihrer Wand entlang.
+     * @return false = kein Weg, gestoppt
+     */
+    private boolean planDetour(BlockPos stand) {
+        detourStand = stand;
+        int laneP = lateral(stand), standA = along(stand);
+        int hazardA = standA + 1;
+        for (int k = 1; k <= LOOKAHEAD; k++) {
+            if (!safeCell(stand.offset(dir, k), dir, !crawl.get())) {
+                hazardA = standA + k;
+                break;
             }
         }
-        stop("Gefahr voraus und kein sicherer Weg daneben.");
-        return false;
+        Direction left = dir.rotateYCounterclockwise(), right = dir.rotateYClockwise();
+        Direction first = lastDetourSide != null ? lastDetourSide : sideLeftFirst ? left : right;
+        Direction[] order = {first, first.getOpposite(), dir.getOpposite(), dir};
+
+        BlockPos start = laneFeet();
+        Map<BlockPos, BlockPos> parent = new HashMap<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        parent.put(start, start);
+        queue.add(start);
+        BlockPos goal = null;
+        while (!queue.isEmpty()) {
+            BlockPos c = queue.poll();
+            if (lateral(c) != laneP && laneClear(c, hazardA)) {
+                goal = c;
+                break;
+            }
+            for (Direction d : order) {
+                BlockPos n = c.offset(d);
+                if (parent.containsKey(n)) continue;
+                if (Math.abs(lateral(n) - laneP) > MAX_DETOUR || along(n) < standA - DETOUR_BACK || along(n) > hazardA + DETOUR_AHEAD) continue;
+                if (!open(cells(n)) && !safeSpot(n)) continue;
+                parent.put(n, c);
+                queue.add(n);
+            }
+        }
+        if (goal == null) {
+            stop("Gefahr voraus und kein sicherer Weg daneben.");
+            return false;
+        }
+        route.clear();
+        for (BlockPos c = goal; !c.equals(start); c = parent.get(c)) route.addFirst(c);
+        Direction side = lateral(goal) > laneP ? right : left;
+        lastDetourSide = side;
+        sideLeftFirst = side == right;
+        info("Gefahr voraus - Umweg %d nach %s.", Math.abs(lateral(goal) - laneP), side == left ? "links" : "rechts");
+        return true;
+    }
+
+    /** Geht es von {@code from} geradeaus sicher weiter - mindestens {@link #LOOKAHEAD} Felder und bis hinter die Gefahr? */
+    private boolean laneClear(BlockPos from, int hazardA) {
+        int until = Math.max(LOOKAHEAD, hazardA + 1 - along(from));
+        for (int k = 1; k <= until; k++) {
+            if (!safeCell(from.offset(dir, k), dir, !crawl.get())) return false;
+        }
+        return true;
+    }
+
+    /** Wie {@link #safeCell}, aber in alle vier Richtungen geprueft - fuer Umwege, die abbiegen. */
+    private boolean safeSpot(BlockPos pos) {
+        return safeCell(pos, null, !crawl.get());
+    }
+
+    /** Position entlang der Grabrichtung bzw. quer dazu (nach rechts positiv). */
+    private int along(BlockPos p) {
+        return p.getX() * dir.getOffsetX() + p.getZ() * dir.getOffsetZ();
+    }
+
+    private int lateral(BlockPos p) {
+        Direction r = dir.rotateYClockwise();
+        return p.getX() * r.getOffsetX() + p.getZ() * r.getOffsetZ();
+    }
+
+    /** Dein Feld auf der Tunnelhoehe. */
+    private BlockPos laneFeet() {
+        return new BlockPos(mc.player.getBlockX(), laneY, mc.player.getBlockZ());
     }
 
     private boolean safeAhead(BlockPos feet, Direction d) {
@@ -546,6 +739,7 @@ public class AutoMiner extends Module {
      * Luft daneben/darueber (Hoehle) oder kein Boden darunter, unzerstoerbare Bloecke.
      */
     private boolean safeCell(BlockPos pos, Direction moving, boolean tall) {
+        // moving == null: alle vier Seiten pruefen (Umwege), sonst nur links/rechts der Laufrichtung
         BlockPos head = tall ? pos.up() : pos;
         for (BlockPos c : tall ? new BlockPos[] {pos, head} : new BlockPos[] {pos}) {
             BlockState s = mc.world.getBlockState(c);
@@ -562,11 +756,13 @@ public class AutoMiner extends Module {
         BlockState floor = mc.world.getBlockState(pos.down());
         if (!floor.getFluidState().isEmpty() || floor.isAir() || !floor.isSideSolidFullSquare(mc.world, pos.down(), Direction.UP)) return false;
 
-        Direction l = moving.rotateYCounterclockwise(), r = moving.rotateYClockwise();
-        for (BlockPos c : tall ? new BlockPos[] {pos.offset(l), pos.offset(r), head.offset(l), head.offset(r)} : new BlockPos[] {pos.offset(l), pos.offset(r)}) {
-            BlockState s = mc.world.getBlockState(c);
-            if (!s.getFluidState().isEmpty()) return false;
-            if (s.isAir() && !dug.contains(c)) return false;
+        Direction[] sides = moving == null ? HORIZONTAL : new Direction[] {moving.rotateYCounterclockwise(), moving.rotateYClockwise()};
+        for (Direction side : sides) {
+            for (BlockPos c : tall ? new BlockPos[] {pos.offset(side), head.offset(side)} : new BlockPos[] {pos.offset(side)}) {
+                BlockState s = mc.world.getBlockState(c);
+                if (!s.getFluidState().isEmpty()) return false;
+                if (s.isAir() && !dug.contains(c)) return false;
+            }
         }
         return true;
     }
@@ -581,6 +777,471 @@ public class AutoMiner extends Module {
         Vec3d d = target.subtract(mc.player.getEyePos());
         mc.player.setYaw((float) Math.toDegrees(Math.atan2(-d.x, d.z)));
         mc.player.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
+    }
+
+    // ------------------------------------------------------------------ Grenze ueberqueren
+
+    /** Gehoert der Zustand (auch beim Essen/Reparieren zwischendurch) zum Ueberqueren der Grenze? */
+    private boolean crossing() {
+        State s = state == State.EAT || state == State.REPAIR ? afterBreak : state;
+        return s == State.ASCEND || s == State.SURFACE || s == State.DESCEND;
+    }
+
+    /** Liegt der Block genau vor dir auf deiner Spur - da, wo der Tunnel weiter muss? */
+    private boolean aheadOnLane(BlockPos cell) {
+        BlockPos feet = laneFeet();
+        int a = along(cell) - along(feet);
+        return lateral(cell) == lateral(feet) && a >= 1 && a <= MINE_AHEAD && cell.getY() >= laneY && cell.getY() <= laneY + 1;
+    }
+
+    /**
+     * Abbau vor dir gesperrt (Grenzzone): in der letzten freien Saeule davor senkrecht hochbauen,
+     * oben drueberlaufen und hinter der Grenze wieder auf die Tunnelhoehe graben.
+     */
+    private void startCrossing(BlockPos blocked) {
+        route.clear();
+        retryPause = 0;
+        if (findBuildBlock() < 0) {
+            stop("Abbau voraus gesperrt (Grenzzone?) - keine Bloecke zum Hochbauen im Inventar.");
+            return;
+        }
+        zoneAlong = along(blocked);
+        borderAlong = null;
+        descendAlong = zoneAlong + NO_TRANSFER_WALK;
+        shaft = new BlockPos(blocked.getX(), laneY, blocked.getZ()).offset(dir.getOpposite());
+        shiftPending = false;
+        shifts = 0;
+        pillarBase = null;
+        pillarFails = 0;
+        idleY = Integer.MIN_VALUE;
+        state = State.ASCEND;
+        info("Abbau voraus gesperrt (Grenzzone) - baue nach oben und laufe oben drueber.");
+    }
+
+    /**
+     * Senkrecht hochbauen: Decke ueber dem Kopf abbauen, springen, im Sprung einen Block unter sich
+     * setzen. Rutscht danach Kies/Sand nach oder laeuft Fluessigkeit herein, wird die Saeule ein Feld
+     * versetzt (nie Richtung Grenze). Oben ist es, wenn darueber nur noch Himmel ist.
+     */
+    private void ascendTick() {
+        ClientPlayerEntity p = mc.player;
+        if (pillarBase != null) {
+            if (!p.isOnGround()) {
+                airTicks++;
+                mc.options.jumpKey.setPressed(false);
+                if (!placed && p.getY() >= pillarBase + 1) placePillar();
+                if (airTicks > 60) pillarBase = null; // haengt irgendwo fest
+                return;
+            }
+            if (airTicks == 0) {
+                // Sprung noch nicht losgegangen (Abklingzeit) - Taste weiter halten
+                if (++jumpWait > 20) {
+                    pillarBase = null;
+                    mc.options.jumpKey.setPressed(false);
+                }
+                return;
+            }
+            mc.options.jumpKey.setPressed(false);
+            boolean up = p.getBlockPos().getY() > pillarBase;
+            pillarBase = null;
+            if (up) {
+                pillarFails = 0;
+            } else if (++pillarFails > 5) {
+                stop("Hochbauen klappt nicht - der Block unter dir wird nicht gesetzt.");
+                return;
+            }
+        }
+        if (idle(p)) return;
+
+        BlockPos at = new BlockPos(shaft.getX(), p.getBlockPos().getY(), shaft.getZ());
+        if (!reached(at)) {
+            if (shiftPending && dig(false, at.up(), at)) return;
+            walkTo(at);
+            return;
+        }
+        shiftPending = false;
+        releaseKeys();
+        if (surfaceReached(at)) {
+            startSurface();
+            return;
+        }
+        BlockPos head = at.up(), ceil = at.up(2);
+        for (BlockPos c : new BlockPos[] {head, ceil}) {
+            if (passable(c)) continue;
+            if (!safeToOpen(c)) {
+                shiftColumn(at, true);
+                return;
+            }
+            dig(false, c);
+            return;
+        }
+        if (!dry(head) || !dry(ceil)) {
+            shiftColumn(at, true);
+            return;
+        }
+        // Baublock im Stehen in die Schnellleiste (im Sprung verwirft der Server Inventarklicks), dann springen
+        buildSlot = hotbarBuildBlock();
+        if (buildSlot < 0) {
+            stop("Keine Bloecke mehr zum Hochbauen.");
+            return;
+        }
+        pillarBase = at.getY();
+        placed = false;
+        airTicks = 0;
+        jumpWait = 0;
+        mc.player.setPitch(90);
+        mc.options.jumpKey.setPressed(true);
+    }
+
+    /** Im Sprung: Baublock auf den Block setzen, von dem gesprungen wurde (Blick senkrecht nach unten). */
+    private void placePillar() {
+        placed = true;
+        if (buildSlot < 0 || !BUILD_BLOCKS.contains(mc.player.getInventory().getStack(buildSlot).getItem())) return;
+        mc.player.getInventory().setSelectedSlot(buildSlot);
+        BlockPos below = new BlockPos(shaft.getX(), pillarBase - 1, shaft.getZ());
+        mc.player.setPitch(90);
+        BlockHitResult hit = new BlockHitResult(new Vec3d(below.getX() + 0.5, below.getY() + 1, below.getZ() + 0.5), Direction.UP, below, false);
+        if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
+    }
+
+    private int findBuildBlock() {
+        for (int i = 0; i < 36; i++) if (BUILD_BLOCKS.contains(mc.player.getInventory().getStack(i).getItem())) return i;
+        return -1;
+    }
+
+    /** Baublock in die Schnellleiste holen (nur im Stehen aufrufen). @return Schnellleisten-Slot oder -1 */
+    private int hotbarBuildBlock() {
+        int slot = findBuildBlock();
+        if (slot < 9) return slot;
+        int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+        InvUtils.move().from(slot).toHotbar(spare);
+        return spare;
+    }
+
+    /** Darf dieser Block ueber dir weg? Nicht, wenn danach Kies/Sand nachrutscht oder Fluessigkeit hereinlaeuft. */
+    private boolean safeToOpen(BlockPos c) {
+        BlockState s = mc.world.getBlockState(c);
+        if (!s.getFluidState().isEmpty() || s.getHardness(mc.world, c) < 0 || fails.getOrDefault(c, 0) >= ZONE_FAILS) return false;
+        BlockState above = mc.world.getBlockState(c.up());
+        if (above.getBlock() instanceof FallingBlock || !above.getFluidState().isEmpty()) return false;
+        for (Direction d : HORIZONTAL) {
+            if (!mc.world.getBlockState(c.offset(d)).getFluidState().isEmpty()) return false;
+        }
+        return true;
+    }
+
+    /** Oben: ueber dir nur noch Himmel (Blaetter zaehlen nicht) und man kommt zur Seite heraus, steckt also nicht in einem Loch. */
+    private boolean surfaceReached(BlockPos at) {
+        if (!passable(at.up())) return false;
+        for (int y = at.getY() + 2; y <= mc.world.getTopYInclusive(); y++) {
+            BlockPos c = new BlockPos(at.getX(), y, at.getZ());
+            BlockState s = mc.world.getBlockState(c);
+            if (!s.getFluidState().isEmpty()) return false;
+            if (!s.getCollisionShape(mc.world, c).isEmpty() && !s.isIn(BlockTags.LEAVES)) return false;
+        }
+        for (Direction d : new Direction[] {dir, dir.rotateYCounterclockwise(), dir.rotateYClockwise()}) {
+            if (standY(at.offset(d), at.getY()) != null) return true;
+        }
+        return false;
+    }
+
+    private void startSurface() {
+        state = State.SURFACE;
+        route.clear();
+        releaseKeys();
+        mc.player.setPitch(0);
+        surfaceBest = along(mc.player.getBlockPos());
+        surfaceStuck = 0;
+        testHeld = 0;
+        info("Oben angekommen - laufe ueber die Grenze.");
+    }
+
+    /**
+     * Oben in Grabrichtung laufen: Stufen hochspringen, bis 3 Bloecke runter, durch Wasser schwimmen;
+     * geht es geradeaus nicht weiter, aussen herum. Hinter der Grenze (Server-Wechsel) so weit, wie die
+     * Sperrzone davor breit war - dann wieder runter.
+     */
+    private void surfaceTick() {
+        ClientPlayerEntity p = mc.player;
+        BlockPos feet = p.getBlockPos();
+        int a = along(feet);
+        if (a > surfaceBest) {
+            surfaceBest = a;
+            surfaceStuck = 0;
+        } else if (++surfaceStuck > SURFACE_STUCK) {
+            stop("Oben seit 20 s kein Weiterkommen.");
+            return;
+        }
+
+        boolean standing = p.isOnGround() && !p.isTouchingWater();
+        if (a >= descendAlong && route.isEmpty() && standing && tryDescent(feet)) return;
+
+        while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
+        if (!route.isEmpty()) {
+            walkTo(route.peekFirst());
+            jumpIfNeeded(p);
+            return;
+        }
+        if (!p.isOnGround() && !p.isTouchingWater()) return; // in der Luft: Tasten bleiben wie sie sind
+        if (standY(feet.offset(dir), feet.getY()) != null) {
+            holdForward(feet);
+            jumpIfNeeded(p);
+            return;
+        }
+        if (!planSurfaceDetour(feet)) stop("Oben kein Weg ueber die Grenze.");
+    }
+
+    private void jumpIfNeeded(ClientPlayerEntity p) {
+        mc.options.jumpKey.setPressed(p.isTouchingWater() || (p.horizontalCollision && p.isOnGround()));
+    }
+
+    /** Oben geht es geradeaus nicht weiter (Wand, Schlucht, Lava): Breitensuche ueber begehbare Felder bis 2 Felder weiter. */
+    private boolean planSurfaceDetour(BlockPos feet) {
+        int laneP = lateral(feet), startA = along(feet);
+        Direction first = lastDetourSide != null ? lastDetourSide : dir.rotateYClockwise();
+        Direction[] order = {dir, first, first.getOpposite(), dir.getOpposite()};
+        Map<BlockPos, BlockPos> parent = new HashMap<>();
+        Set<BlockPos> seen = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        parent.put(feet, feet);
+        seen.add(new BlockPos(feet.getX(), 0, feet.getZ()));
+        queue.add(feet);
+        BlockPos goal = null;
+        while (!queue.isEmpty()) {
+            BlockPos c = queue.poll();
+            if (along(c) >= startA + 2) {
+                goal = c;
+                break;
+            }
+            for (Direction d : order) {
+                BlockPos col = c.offset(d);
+                if (Math.abs(lateral(col) - laneP) > SURFACE_DETOUR || along(col) < startA - 6 || along(col) > startA + 6) continue;
+                if (seen.contains(new BlockPos(col.getX(), 0, col.getZ()))) continue;
+                Integer y = standY(col, c.getY());
+                if (y == null) continue;
+                BlockPos n = new BlockPos(col.getX(), y, col.getZ());
+                seen.add(new BlockPos(col.getX(), 0, col.getZ()));
+                parent.put(n, c);
+                queue.add(n);
+            }
+        }
+        if (goal == null) return false;
+        route.clear();
+        for (BlockPos c = goal; !c.equals(feet); c = parent.get(c)) route.addFirst(c);
+        info("Oben im Weg - gehe aussen herum.");
+        return true;
+    }
+
+    /**
+     * Wo man in dieser Saeule stehen kann, von Fusshoehe {@code fromY} aus erreichbar: hoechstens 1 hoch
+     * (Sprung), hoechstens 3 runter (kein Fallschaden). Wasser zaehlt als begehbar (schwimmen).
+     * @return Fusshoehe oder null
+     */
+    private Integer standY(BlockPos column, int fromY) {
+        int x = column.getX(), z = column.getZ();
+        for (int y = fromY + 1; y >= fromY - 3; y--) {
+            BlockPos at = new BlockPos(x, y, z);
+            if (!freeSpace(at) || !freeSpace(at.up())) continue;
+            // Runter nur, wenn man auf eigener Hoehe hineinlaufen kann
+            if (y < fromY && (!freeSpace(new BlockPos(x, fromY, z)) || !freeSpace(new BlockPos(x, fromY + 1, z)))) return null;
+            BlockPos below = at.down();
+            BlockState ground = mc.world.getBlockState(below);
+            if (ground.getFluidState().isIn(FluidTags.WATER) || mc.world.getBlockState(at).getFluidState().isIn(FluidTags.WATER)) return y;
+            if (!ground.getCollisionShape(mc.world, below).isEmpty() && ground.getFluidState().isEmpty() && !hurts(ground)) return y;
+        }
+        return null;
+    }
+
+    /** Frei zum Durchlaufen (Luft, Gras, Wasser) und nichts, was weh tut oder festhaelt. */
+    private boolean freeSpace(BlockPos pos) {
+        BlockState s = mc.world.getBlockState(pos);
+        if (!s.getCollisionShape(mc.world, pos).isEmpty() || s.getFluidState().isIn(FluidTags.LAVA)) return false;
+        return !hurts(s) && !s.isOf(Blocks.COBWEB) && !s.isOf(Blocks.POWDER_SNOW);
+    }
+
+    private static boolean hurts(BlockState s) {
+        return s.isIn(BlockTags.FIRE) || s.isIn(BlockTags.CAMPFIRES) || s.isOf(Blocks.MAGMA_BLOCK) || s.isOf(Blocks.CACTUS)
+            || s.isOf(Blocks.SWEET_BERRY_BUSH) || s.isOf(Blocks.WITHER_ROSE) || s.isOf(Blocks.POINTED_DRIPSTONE);
+    }
+
+    /**
+     * Hier wieder runter? Getestet wird am Boden des Feldes vor dir, nicht unter den Fuessen (setzt der
+     * Server ihn zurueck, steckte man sonst darin): bleibt er weg, geht es dort hinein und runter.
+     * Setzt der Server ihn zurueck, ist hier noch Sperrzone - dann 2 Felder weiter nochmal.
+     * @return true, solange hier getestet wird
+     */
+    private boolean tryDescent(BlockPos feet) {
+        BlockPos col = feet.offset(dir), test = col.down();
+        // Schon selbst abgebaut: das ist das eigene Testloch, keine Stufe im Gelaende
+        boolean ours = passable(test) && dug.contains(test);
+        if (!ours) {
+            Integer y = standY(col, feet.getY());
+            if (y == null || y != feet.getY() || !descendSafe(col)) {
+                testHeld = 0;
+                return false; // Stufe, Wasser oder Hoehle - ein Feld weiter
+            }
+            if (fails.getOrDefault(test, 0) >= 2) {
+                descendAlong = along(feet) + 2;
+                testHeld = 0;
+                info("Hier ist Graben noch gesperrt - ein Stueck weiter.");
+                return false;
+            }
+        }
+        if (!reached(feet)) {
+            walkTo(feet);
+            return true;
+        }
+        releaseKeys();
+        if (ours) {
+            // Abgebaut und der Server laesst es so: hinein und runter
+            if (++testHeld >= TEST_HOLD) startDescent(col);
+            return true;
+        }
+        testHeld = 0;
+        dig(false, test);
+        return true;
+    }
+
+    private void startDescent(BlockPos col) {
+        state = State.DESCEND;
+        route.clear();
+        releaseKeys();
+        shaft = col;
+        shiftPending = false;
+        shifts = 0;
+        idleY = Integer.MIN_VALUE;
+        info("Grabe wieder runter auf Hoehe %d.", laneY);
+    }
+
+    /**
+     * Wieder runter auf die Tunnelhoehe, Block fuer Block unter den Fuessen. Gegraben wird nur, wenn
+     * darunter fester Boden ist - so faellt er nie mehr als einen Block und nie in eine Hoehle. Ist
+     * darunter Luft oder Fluessigkeit, wird der Schacht ein Feld versetzt.
+     */
+    private void descendTick() {
+        ClientPlayerEntity p = mc.player;
+        if (!p.isOnGround()) return; // faellt gerade ein Feld tiefer
+        if (idle(p)) return;
+        BlockPos at = new BlockPos(shaft.getX(), p.getBlockPos().getY(), shaft.getZ());
+        if (!reached(at)) {
+            if (shiftPending && dig(false, at.up(), at)) return;
+            walkTo(at);
+            return;
+        }
+        shiftPending = false;
+        releaseKeys();
+        if (at.getY() <= laneY) {
+            finishCrossing(at);
+            return;
+        }
+        BlockPos below = at.down();
+        if (fails.getOrDefault(below, 0) >= ZONE_FAILS) {
+            stop("Unter der Oberflaeche ist das Graben gesperrt.");
+            return;
+        }
+        if (!descendSafe(at)) {
+            shiftColumn(at, false);
+            return;
+        }
+        dig(false, below);
+    }
+
+    /** Darf der Block unter {@code at} weg? Darunter muss fester Boden sein (sonst Hoehle), nirgends Fluessigkeit. */
+    private boolean descendSafe(BlockPos at) {
+        BlockPos b = at.down(), land = b.down();
+        BlockState bs = mc.world.getBlockState(b), ls = mc.world.getBlockState(land);
+        if (!bs.getFluidState().isEmpty() || bs.getHardness(mc.world, b) < 0) return false;
+        if (!ls.getFluidState().isEmpty() || ls.getCollisionShape(mc.world, land).isEmpty()) return false;
+        for (Direction d : HORIZONTAL) {
+            if (!mc.world.getBlockState(b.offset(d)).getFluidState().isEmpty()) return false;
+        }
+        return true;
+    }
+
+    private void finishCrossing(BlockPos at) {
+        state = State.MINE;
+        route.clear();
+        entry = null;
+        detourStand = null;
+        lastDetourSide = null;
+        borderAlong = null;
+        dug.add(at);
+        dug.add(at.up());
+        lastFeet = at;
+        stuck = 0;
+        info("Wieder auf Hoehe %d - grabe weiter.", laneY);
+    }
+
+    /** Saeule ein Feld versetzen - beim Hochbauen nie Richtung Grenze, beim Runtergraben nie zurueck. */
+    private void shiftColumn(BlockPos at, boolean up) {
+        String fail = up ? "Kein sicherer Weg nach oben (Kies/Sand oder Fluessigkeit ringsum)." : "Kein sicherer Weg nach unten (Hoehle oder Fluessigkeit ringsum).";
+        if (++shifts > MAX_SHIFTS) {
+            stop(fail);
+            return;
+        }
+        Direction left = dir.rotateYCounterclockwise(), right = dir.rotateYClockwise();
+        for (Direction d : up ? new Direction[] {dir.getOpposite(), left, right} : new Direction[] {dir, left, right}) {
+            BlockPos n = at.offset(d);
+            if (!shiftSafe(n)) continue;
+            shaft = n;
+            shiftPending = true;
+            info("%s: Saeule ein Feld versetzt.", up ? "Hochbauen" : "Runtergraben");
+            return;
+        }
+        stop(fail);
+    }
+
+    /** Kann man hier 2 hoch hineingraben und stehen - ohne Fluessigkeit, ohne nachrutschenden Kies/Sand? */
+    private boolean shiftSafe(BlockPos n) {
+        for (BlockPos c : new BlockPos[] {n, n.up()}) {
+            BlockState s = mc.world.getBlockState(c);
+            if (!s.getFluidState().isEmpty() || s.getHardness(mc.world, c) < 0 || fails.getOrDefault(c, 0) >= ZONE_FAILS) return false;
+            for (Direction d : HORIZONTAL) {
+                if (!mc.world.getBlockState(c.offset(d)).getFluidState().isEmpty()) return false;
+            }
+        }
+        BlockState above = mc.world.getBlockState(n.up(2));
+        if (above.getBlock() instanceof FallingBlock || !above.getFluidState().isEmpty()) return false;
+        BlockState floor = mc.world.getBlockState(n.down());
+        return floor.getFluidState().isEmpty() && !floor.getCollisionShape(mc.world, n.down()).isEmpty();
+    }
+
+    /** Haengt das Hoch-/Runtergraben seit 30 s auf derselben Hoehe? Dann aufhoeren. */
+    private boolean idle(ClientPlayerEntity p) {
+        int y = p.getBlockPos().getY();
+        if (y != idleY) {
+            idleY = y;
+            idleTicks = 0;
+            return false;
+        }
+        if (++idleTicks > CROSS_IDLE) {
+            stop("Kommt seit 30 s nicht weiter.");
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Server-Wechsel (Ladescreen) beim Ueberqueren: hier war die Grenze. Dahinter ist die Sperrzone
+     * vermutlich so breit wie davor - so weit wird oben noch gelaufen.
+     */
+    private void onTransfer(Vec3d pos) {
+        State s = state == State.EAT || state == State.REPAIR ? afterBreak : state;
+        if (s != State.SURFACE || borderAlong != null || pos == null) return;
+        borderAlong = along(BlockPos.ofFloored(pos));
+        int width = MathHelper.clamp(borderAlong - zoneAlong, 4, 64);
+        descendAlong = borderAlong + width + 1;
+        route.clear();
+        surfaceStuck = 0;
+        info("Ueber die Grenze - nach %d Bloecken geht es wieder runter.", width + 1);
+    }
+
+    private boolean passable(BlockPos pos) {
+        return mc.world.getBlockState(pos).getCollisionShape(mc.world, pos).isEmpty();
+    }
+
+    private boolean dry(BlockPos pos) {
+        return mc.world.getBlockState(pos).getFluidState().isEmpty();
     }
 
     // ------------------------------------------------------------------ Spitzhacke
@@ -656,6 +1317,7 @@ public class AutoMiner extends Module {
             return;
         }
         info("Repariere die Spitzhacke mit Erfahrungsflaschen.");
+        afterBreak = state;
         state = State.REPAIR;
         timer = REPAIR_TIMEOUT;
     }
@@ -664,13 +1326,13 @@ public class AutoMiner extends Module {
     private void repairTick() {
         ItemStack pick = mc.player.getMainHandStack();
         if (!isPickaxe(pick) || durability(pick) >= 0.97 || --timer <= 0) {
-            state = State.MINE;
+            state = afterBreak;
             return;
         }
         int xp = findXp();
         if (xp < 0) {
             info("Keine Erfahrungsflaschen mehr.");
-            state = State.MINE;
+            state = afterBreak;
             return;
         }
         int pickSlot = mc.player.getInventory().getSelectedSlot();
@@ -717,6 +1379,7 @@ public class AutoMiner extends Module {
         mc.player.getInventory().setSelectedSlot(food);
         foodBefore = mc.player.getHungerManager().getFoodLevel();
         timer = EAT_TIMEOUT;
+        afterBreak = state;
         state = State.EAT;
     }
 
@@ -724,7 +1387,7 @@ public class AutoMiner extends Module {
         boolean done = mc.player.getHungerManager().getFoodLevel() > foodBefore || --timer <= 0 || !goodFood(mc.player.getMainHandStack());
         if (done) {
             mc.options.useKey.setPressed(false);
-            state = State.MINE;
+            state = afterBreak;
             return;
         }
         mc.options.useKey.setPressed(true);
@@ -774,6 +1437,7 @@ public class AutoMiner extends Module {
 
     private void stop(String why) {
         warning("Gestoppt: %s", why);
+        state = State.MINE; // beim naechsten Einschalten frisch anfangen, nicht als Server-Wechsel weitermachen
         releaseKeys();
         mc.interactionManager.cancelBlockBreaking();
         toggle();
@@ -790,6 +1454,7 @@ public class AutoMiner extends Module {
 
     @Override
     public String getInfoString() {
-        return dir == null ? null : dirName(dir) + " y" + laneY;
+        if (dir == null) return null;
+        return dirName(dir) + " y" + laneY + (crossing() ? " (Grenze)" : "");
     }
 }
