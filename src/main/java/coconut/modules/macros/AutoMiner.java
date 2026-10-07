@@ -27,6 +27,7 @@ import net.minecraft.block.Blocks;
 import net.minecraft.block.FallingBlock;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.FallingBlockEntity;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.EntityPose;
@@ -42,6 +43,7 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
@@ -63,7 +65,9 @@ import net.minecraft.util.math.Vec3d;
  * <p>Grenzzone: setzt der Server den Block vor dir immer wieder zurueck (Abbauverbot), baut er in der
  * letzten freien Saeule senkrecht nach oben, laeuft oben ueber die Grenze (Ladescreen = anderer
  * Server), laeuft dahinter so weit, wie die Zone davor breit war, und graebt wieder auf die
- * Tunnelhoehe - nie mehr als einen Block fallend, also nie in eine Hoehle.
+ * Tunnelhoehe - nie mehr als einen Block fallend, also nie in eine Hoehle. Beim Hochbauen achtet er
+ * auf Kies/Sand: liegt er ueber der naechsten Decke, sucht er eine andere Saeule; rutscht er doch
+ * nach, macht er die Decke wieder zu bzw. graebt sich frei (Schaufel, falls da).
  *
  * <p>Isst von selbst und repariert die Spitzhacke (Reparatur-Verzauberung + Erfahrungsflaschen, oder
  * ein Server-Befehl). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
@@ -149,6 +153,15 @@ public class AutoMiner extends Module {
     private static final int CROSS_IDLE = 600;
     /** So lange muss der Testblock oben weg bleiben (Server-Antwort abwarten), bevor es dort runter geht. */
     private static final int TEST_HOLD = 6;
+    /** Nach jedem Deckenblock so lange schauen, ob von oben Kies/Sand nachkommt, bevor gesprungen wird. */
+    private static final int SETTLE_TICKS = 5;
+    /** So weit (je Richtung) wird eine Saeule ohne Kies/Sand darueber gesucht. */
+    private static final int SHIFT_RADIUS = 4;
+    /** Nach jedem Block abwaerts kurz warten, bis der Server die echten Bloecke darunter geschickt hat. */
+    private static final int DESCEND_SETTLE = 4;
+    /** Nach dem Server-Wechsel so lange stehen bleiben (Gegend laedt), und so lange oben einen Weg suchen, bevor aufgegeben wird. */
+    private static final int TRANSFER_WAIT = 40;
+    private static final int NO_PATH_WAIT = 60;
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
     /** Damit wird hochgebaut: einfache Bloecke, die beim Graben anfallen - nichts Wertvolles, nichts, was rutscht. */
     private static final Set<Item> BUILD_BLOCKS = Set.of(Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.DEEPSLATE,
@@ -196,7 +209,12 @@ public class AutoMiner extends Module {
     private int descendAlong;
     /** Saeule fuers Hoch-/Runtergraben; versetzt = erst frei graben und hinein. */
     private BlockPos shaft;
-    private boolean shiftPending;
+    /** Hochbauen: zuletzt geoeffneter Deckenblock und wie lange schon offen; Kies ist in die Saeule gefallen. */
+    private BlockPos opening;
+    private int settle;
+    private boolean buried;
+    private int transferWait;
+    private int noPath;
     private int shifts;
     /** Hochbauen: Hoehe, von der gesprungen wurde (null = steht), Block gesetzt, Ticks in der Luft. */
     private Integer pillarBase;
@@ -248,7 +266,8 @@ public class AutoMiner extends Module {
         lastDetourSide = null;
         borderAlong = null;
         pillarBase = null;
-        shiftPending = false;
+        opening = null;
+        buried = false;
         knownWorld = mc.world;
         pausedWorld = null;
         stuck = 0;
@@ -467,7 +486,7 @@ public class AutoMiner extends Module {
                 route.clear();
                 return true;
             }
-            if (!selectPickaxe()) {
+            if (!selectTool(s)) {
                 stop("Keine brauchbare Spitzhacke mehr.");
                 return true;
             }
@@ -809,7 +828,8 @@ public class AutoMiner extends Module {
         borderAlong = null;
         descendAlong = zoneAlong + NO_TRANSFER_WALK;
         shaft = new BlockPos(blocked.getX(), laneY, blocked.getZ()).offset(dir.getOpposite());
-        shiftPending = false;
+        opening = null;
+        buried = false;
         shifts = 0;
         pillarBase = null;
         pillarFails = 0;
@@ -853,14 +873,40 @@ public class AutoMiner extends Module {
         }
         if (idle(p)) return;
 
-        BlockPos at = new BlockPos(shaft.getX(), p.getBlockPos().getY(), shaft.getZ());
+        BlockPos me = p.getBlockPos();
+        BlockPos at = new BlockPos(shaft.getX(), me.getY(), shaft.getZ());
+        // Doch Kies/Sand in die Saeule gefallen: erst Kopf, dann Fuesse frei graben (sonst erstickst du), dann woanders hoch
+        for (BlockPos c : new BlockPos[] {me.up(), me}) {
+            if (mc.world.getBlockState(c).getBlock() instanceof FallingBlock) {
+                opening = null;
+                buried = true;
+                dig(false, c);
+                return;
+            }
+        }
+        if (buried) {
+            // Von da aus, wo du wirklich stehst - ein angefangenes Versetzen ist evtl. noch nicht frei gegraben
+            buried = false;
+            shiftColumn(me, true);
+            return;
+        }
+        if (followShift(me)) return;
         if (!reached(at)) {
-            if (shiftPending && dig(false, at.up(), at)) return;
             walkTo(at);
             return;
         }
-        shiftPending = false;
         releaseKeys();
+        // Frisch geoeffnete Decke: kurz schauen, ob von oben etwas nachrutscht - manches zeigt der Server erst jetzt
+        if (opening != null && passable(opening)) {
+            if (gravelThreat(at)) {
+                opening = null;
+                closeCeiling(at);
+                shiftColumn(at, true);
+                return;
+            }
+            if (++settle < SETTLE_TICKS) return;
+            opening = null;
+        }
         if (surfaceReached(at)) {
             startSurface();
             return;
@@ -871,6 +917,10 @@ public class AutoMiner extends Module {
             if (!safeToOpen(c)) {
                 shiftColumn(at, true);
                 return;
+            }
+            if (!c.equals(opening)) {
+                opening = c;
+                settle = 0;
             }
             dig(false, c);
             return;
@@ -918,6 +968,34 @@ public class AutoMiner extends Module {
         return spare;
     }
 
+    /** Kommt von oben etwas? Fallender Block ueber dir in der Saeule oder Kies/Sand direkt ueber der frisch geoeffneten Decke. */
+    private boolean gravelThreat(BlockPos at) {
+        Box column = new Box(at.getX(), at.getY(), at.getZ(), at.getX() + 1, at.getY() + 12, at.getZ() + 1);
+        if (!mc.world.getEntitiesByClass(FallingBlockEntity.class, column, e -> true).isEmpty()) return true;
+        return mc.world.getBlockState(at.up(3)).getBlock() instanceof FallingBlock || mc.world.getBlockState(at.up(2)).getBlock() instanceof FallingBlock;
+    }
+
+    /** Kies kommt: die frisch geoeffnete Decke sofort wieder zumachen - der Kies bleibt oben liegen bzw. landet auf dem Block. */
+    private void closeCeiling(BlockPos at) {
+        BlockPos ceil = at.up(2);
+        if (!passable(ceil) || !mc.world.getEntitiesByClass(FallingBlockEntity.class, new Box(ceil), e -> true).isEmpty()) return;
+        int slot = hotbarBuildBlock();
+        if (slot < 0) return;
+        for (Direction d : HORIZONTAL) {
+            BlockPos wall = ceil.offset(d);
+            if (passable(wall)) continue;
+            Direction face = d.getOpposite();
+            Vec3d hitPos = Vec3d.ofCenter(wall).add(face.getOffsetX() * 0.5, 0, face.getOffsetZ() * 0.5);
+            look(hitPos);
+            mc.player.getInventory().setSelectedSlot(slot);
+            if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hitPos, face, wall, false)).isAccepted()) {
+                mc.player.swingHand(Hand.MAIN_HAND);
+            }
+            info("Kies/Sand ueber dir - Decke wieder zu, Saeule wird versetzt.");
+            return;
+        }
+    }
+
     /** Darf dieser Block ueber dir weg? Nicht, wenn danach Kies/Sand nachrutscht oder Fluessigkeit hereinlaeuft. */
     private boolean safeToOpen(BlockPos c) {
         BlockState s = mc.world.getBlockState(c);
@@ -932,17 +1010,25 @@ public class AutoMiner extends Module {
 
     /** Oben: ueber dir nur noch Himmel (Blaetter zaehlen nicht) und man kommt zur Seite heraus, steckt also nicht in einem Loch. */
     private boolean surfaceReached(BlockPos at) {
-        if (!passable(at.up())) return false;
-        for (int y = at.getY() + 2; y <= mc.world.getTopYInclusive(); y++) {
-            BlockPos c = new BlockPos(at.getX(), y, at.getZ());
+        if (!passable(at.up()) || !openSky(at.up(2))) return false;
+        // Ausgang nur dorthin, wo auch Himmel ist - nicht in ein Loch daneben (z. B. eine verlassene Saeule)
+        for (Direction d : new Direction[] {dir, dir.rotateYCounterclockwise(), dir.rotateYClockwise()}) {
+            BlockPos n = at.offset(d);
+            Integer y = standY(n, at.getY());
+            if (y != null && openSky(new BlockPos(n.getX(), y + 2, n.getZ()))) return true;
+        }
+        return false;
+    }
+
+    /** Ab hier nach oben nur noch Himmel (Blaetter zaehlen nicht, Fluessigkeit schon)? */
+    private boolean openSky(BlockPos from) {
+        for (int y = from.getY(); y <= mc.world.getTopYInclusive(); y++) {
+            BlockPos c = new BlockPos(from.getX(), y, from.getZ());
             BlockState s = mc.world.getBlockState(c);
             if (!s.getFluidState().isEmpty()) return false;
             if (!s.getCollisionShape(mc.world, c).isEmpty() && !s.isIn(BlockTags.LEAVES)) return false;
         }
-        for (Direction d : new Direction[] {dir, dir.rotateYCounterclockwise(), dir.rotateYClockwise()}) {
-            if (standY(at.offset(d), at.getY()) != null) return true;
-        }
-        return false;
+        return true;
     }
 
     private void startSurface() {
@@ -953,6 +1039,8 @@ public class AutoMiner extends Module {
         surfaceBest = along(mc.player.getBlockPos());
         surfaceStuck = 0;
         testHeld = 0;
+        noPath = 0;
+        transferWait = 0;
         info("Oben angekommen - laufe ueber die Grenze.");
     }
 
@@ -964,6 +1052,13 @@ public class AutoMiner extends Module {
     private void surfaceTick() {
         ClientPlayerEntity p = mc.player;
         BlockPos feet = p.getBlockPos();
+        // Nach dem Server-Wechsel erst warten, bis die Gegend da ist - vorher ist ringsum alles Luft
+        if (transferWait > 0 || !areaLoaded(feet)) {
+            if (transferWait > 0) transferWait--;
+            releaseKeys();
+            surfaceStuck = 0;
+            return;
+        }
         int a = along(feet);
         if (a > surfaceBest) {
             surfaceBest = a;
@@ -988,7 +1083,24 @@ public class AutoMiner extends Module {
             jumpIfNeeded(p);
             return;
         }
-        if (!planSurfaceDetour(feet)) stop("Oben kein Weg ueber die Grenze.");
+        if (planSurfaceDetour(feet)) {
+            noPath = 0;
+            return;
+        }
+        // Kein Weg: kurz warten und nochmal suchen (Gegend laedt noch, Tier im Weg), dann aufgeben
+        releaseKeys();
+        if (++noPath > NO_PATH_WAIT) stop("Oben kein Weg ueber die Grenze.");
+    }
+
+    /** Sind die Chunks um dich geladen? */
+    private boolean areaLoaded(BlockPos pos) {
+        int cx = pos.getX() >> 4, cz = pos.getZ() >> 4;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (!mc.world.getChunkManager().isChunkLoaded(cx + dx, cz + dz)) return false;
+            }
+        }
+        return true;
     }
 
     private void jumpIfNeeded(ClientPlayerEntity p) {
@@ -1107,7 +1219,6 @@ public class AutoMiner extends Module {
         route.clear();
         releaseKeys();
         shaft = col;
-        shiftPending = false;
         shifts = 0;
         idleY = Integer.MIN_VALUE;
         info("Grabe wieder runter auf Hoehe %d.", laneY);
@@ -1122,14 +1233,16 @@ public class AutoMiner extends Module {
         ClientPlayerEntity p = mc.player;
         if (!p.isOnGround()) return; // faellt gerade ein Feld tiefer
         if (idle(p)) return;
-        BlockPos at = new BlockPos(shaft.getX(), p.getBlockPos().getY(), shaft.getZ());
+        BlockPos me = p.getBlockPos();
+        BlockPos at = new BlockPos(shaft.getX(), me.getY(), shaft.getZ());
+        if (followShift(me)) return;
         if (!reached(at)) {
-            if (shiftPending && dig(false, at.up(), at)) return;
             walkTo(at);
             return;
         }
-        shiftPending = false;
         releaseKeys();
+        // Nach jedem Block kurz warten: unter Y 32 schickt der Server erst nahe am Spieler die echten Bloecke
+        if (idleTicks < DESCEND_SETTLE) return;
         if (at.getY() <= laneY) {
             finishCrossing(at);
             return;
@@ -1172,7 +1285,11 @@ public class AutoMiner extends Module {
         info("Wieder auf Hoehe %d - grabe weiter.", laneY);
     }
 
-    /** Saeule ein Feld versetzen - beim Hochbauen nie Richtung Grenze, beim Runtergraben nie zurueck. */
+    /**
+     * Saeule versetzen: im Umkreis von {@link #SHIFT_RADIUS} Feldern auf derselben Hoehe die naechste
+     * Stelle suchen, an der es sicher weitergeht - hoch: 2 Bloecke darueber kein Kies/Sand, nie Richtung
+     * Grenze; runter: fester Boden darunter, nie zurueck. Der Weg dorthin wird 2 hoch frei gegraben.
+     */
     private void shiftColumn(BlockPos at, boolean up) {
         String fail = up ? "Kein sicherer Weg nach oben (Kies/Sand oder Fluessigkeit ringsum)." : "Kein sicherer Weg nach unten (Hoehle oder Fluessigkeit ringsum).";
         if (++shifts > MAX_SHIFTS) {
@@ -1180,15 +1297,53 @@ public class AutoMiner extends Module {
             return;
         }
         Direction left = dir.rotateYCounterclockwise(), right = dir.rotateYClockwise();
-        for (Direction d : up ? new Direction[] {dir.getOpposite(), left, right} : new Direction[] {dir, left, right}) {
-            BlockPos n = at.offset(d);
-            if (!shiftSafe(n)) continue;
-            shaft = n;
-            shiftPending = true;
-            info("%s: Saeule ein Feld versetzt.", up ? "Hochbauen" : "Runtergraben");
+        Direction[] order = up ? new Direction[] {dir.getOpposite(), left, right, dir} : new Direction[] {dir, left, right, dir.getOpposite()};
+        int startA = along(at), startP = lateral(at);
+        Map<BlockPos, BlockPos> parent = new HashMap<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        parent.put(at, at);
+        queue.add(at);
+        BlockPos goal = null;
+        while (!queue.isEmpty()) {
+            BlockPos c = queue.poll();
+            if (!c.equals(at) && (up ? climbSafe(c) : descendSafe(c))) {
+                goal = c;
+                break;
+            }
+            for (Direction d : order) {
+                BlockPos n = c.offset(d);
+                if (parent.containsKey(n)) continue;
+                if (Math.abs(along(n) - startA) > SHIFT_RADIUS || Math.abs(lateral(n) - startP) > SHIFT_RADIUS) continue;
+                if (up ? along(n) >= zoneAlong : along(n) < startA) continue; // hoch nie in die Zone, runter nie zurueck
+                if (!shiftSafe(n)) continue;
+                parent.put(n, c);
+                queue.add(n);
+            }
+        }
+        if (goal == null) {
+            stop(fail);
             return;
         }
-        stop(fail);
+        route.clear();
+        for (BlockPos c = goal; !c.equals(at); c = parent.get(c)) route.addFirst(c);
+        shaft = goal;
+        opening = null;
+        info("%s: Saeule um %s versetzt.", up ? "Hochbauen" : "Runtergraben", route.size() == 1 ? "1 Feld" : route.size() + " Felder");
+    }
+
+    /** Versetzen: Weg Feld fuer Feld 2 hoch frei graben und hinein. @return true, solange unterwegs */
+    private boolean followShift(BlockPos me) {
+        while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
+        if (route.isEmpty()) return false;
+        BlockPos t = route.peekFirst();
+        BlockPos at = new BlockPos(t.getX(), me.getY(), t.getZ());
+        if (!dig(false, at.up(), at)) walkTo(at);
+        return true;
+    }
+
+    /** Hier laesst sich hochbauen: 2 hoch hinein und auch ueber der naechsten Decke kein Kies/Sand. */
+    private boolean climbSafe(BlockPos n) {
+        return shiftSafe(n) && !(mc.world.getBlockState(n.up(3)).getBlock() instanceof FallingBlock);
     }
 
     /** Kann man hier 2 hoch hineingraben und stehen - ohne Fluessigkeit, ohne nachrutschenden Kies/Sand? */
@@ -1233,6 +1388,8 @@ public class AutoMiner extends Module {
         descendAlong = borderAlong + width + 1;
         route.clear();
         surfaceStuck = 0;
+        noPath = 0;
+        transferWait = TRANSFER_WAIT;
         info("Ueber die Grenze - nach %d Bloecken geht es wieder runter.", width + 1);
     }
 
@@ -1271,6 +1428,29 @@ public class AutoMiner extends Module {
             }
         }
         return best;
+    }
+
+    /**
+     * Kies, Sand, Erde mit der Schaufel, falls eine da ist (viel schneller - wichtig, wenn Kies
+     * nachrutscht), sonst die Spitzhacke. Aus dem Inventar holen nur im Stehen, nicht im Tunnel-Lauf.
+     */
+    private boolean selectTool(BlockState s) {
+        if (s.isIn(BlockTags.SHOVEL_MINEABLE)) {
+            int shovel = -1;
+            for (int i = 0; i < (state == State.MINE ? 9 : 36) && shovel < 0; i++) {
+                if (mc.player.getInventory().getStack(i).isIn(ItemTags.SHOVELS)) shovel = i;
+            }
+            if (shovel >= 9) {
+                int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+                InvUtils.move().from(shovel).toHotbar(spare);
+                shovel = spare;
+            }
+            if (shovel >= 0) {
+                mc.player.getInventory().setSelectedSlot(shovel);
+                return true;
+            }
+        }
+        return selectPickaxe();
     }
 
     private boolean selectPickaxe() {
