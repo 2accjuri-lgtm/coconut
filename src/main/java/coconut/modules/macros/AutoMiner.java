@@ -162,6 +162,8 @@ public class AutoMiner extends Module {
     /** Nach dem Server-Wechsel so lange stehen bleiben (Gegend laedt), und so lange oben einen Weg suchen, bevor aufgegeben wird. */
     private static final int TRANSFER_WAIT = 40;
     private static final int NO_PATH_WAIT = 60;
+    /** Will er oben laufen, kommt aber so lange nicht vom Fleck: haengt fest (Blatt, Ast, Zaun). */
+    private static final int WALK_STUCK = 30;
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
     /** Damit wird hochgebaut: einfache Bloecke, die beim Graben anfallen - nichts Wertvolles, nichts, was rutscht. */
     private static final Set<Item> BUILD_BLOCKS = Set.of(Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.DEEPSLATE,
@@ -215,6 +217,10 @@ public class AutoMiner extends Module {
     private boolean buried;
     private int transferWait;
     private int noPath;
+    /** Oben: Felder (x/z), an denen er festhing - werden umgangen; Blatt, das gerade weggemacht wird. */
+    private final Set<BlockPos> surfaceBlocked = new HashSet<>();
+    private BlockPos clearLeaf;
+    private int moveStuck;
     private int shifts;
     /** Hochbauen: Hoehe, von der gesprungen wurde (null = steht), Block gesetzt, Ticks in der Luft. */
     private Integer pillarBase;
@@ -1014,7 +1020,7 @@ public class AutoMiner extends Module {
         // Ausgang nur dorthin, wo auch Himmel ist - nicht in ein Loch daneben (z. B. eine verlassene Saeule)
         for (Direction d : new Direction[] {dir, dir.rotateYCounterclockwise(), dir.rotateYClockwise()}) {
             BlockPos n = at.offset(d);
-            Integer y = standY(n, at.getY());
+            Integer y = standY(n, at);
             if (y != null && openSky(new BlockPos(n.getX(), y + 2, n.getZ()))) return true;
         }
         return false;
@@ -1041,6 +1047,9 @@ public class AutoMiner extends Module {
         testHeld = 0;
         noPath = 0;
         transferWait = 0;
+        surfaceBlocked.clear();
+        clearLeaf = null;
+        moveStuck = 0;
         info("Oben angekommen - laufe ueber die Grenze.");
     }
 
@@ -1072,13 +1081,33 @@ public class AutoMiner extends Module {
         if (a >= descendAlong && route.isEmpty() && standing && tryDescent(feet)) return;
 
         while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
+        BlockPos next = route.isEmpty() ? feet.offset(dir) : route.peekFirst();
+        // Haengt fest, obwohl der Weg frei aussah: blockierendes Blatt weg (geht ausserhalb der Sperrzone), sonst das Feld meiden
+        if (walkingStuck(p)) {
+            BlockPos leaf = blockingLeaf(feet, next);
+            if (leaf != null && fails.getOrDefault(leaf, 0) < 2) {
+                clearLeaf = leaf;
+            } else {
+                surfaceBlocked.add(new BlockPos(next.getX(), 0, next.getZ()));
+                route.clear();
+                info("Oben haengt er fest - gehe aussen herum.");
+            }
+        }
+        if (clearLeaf != null) {
+            if (passable(clearLeaf) || fails.getOrDefault(clearLeaf, 0) >= 2) {
+                clearLeaf = null;
+            } else {
+                dig(false, clearLeaf);
+                return;
+            }
+        }
         if (!route.isEmpty()) {
             walkTo(route.peekFirst());
             jumpIfNeeded(p);
             return;
         }
         if (!p.isOnGround() && !p.isTouchingWater()) return; // in der Luft: Tasten bleiben wie sie sind
-        if (standY(feet.offset(dir), feet.getY()) != null) {
+        if (standY(feet.offset(dir), feet) != null) {
             holdForward(feet);
             jumpIfNeeded(p);
             return;
@@ -1101,6 +1130,29 @@ public class AutoMiner extends Module {
             }
         }
         return true;
+    }
+
+    /** Will er laufen (Taste gedrueckt), kommt aber seit {@link #WALK_STUCK} Ticks nicht vom Fleck? */
+    private boolean walkingStuck(ClientPlayerEntity p) {
+        boolean pressing = mc.options.forwardKey.isPressed() || mc.options.backKey.isPressed()
+            || mc.options.leftKey.isPressed() || mc.options.rightKey.isPressed();
+        Vec3d v = p.getVelocity();
+        if (pressing && Math.hypot(v.x, v.z) < 0.01) {
+            if (++moveStuck <= WALK_STUCK) return false;
+            moveStuck = 0;
+            return true;
+        }
+        moveStuck = 0;
+        return false;
+    }
+
+    /** Blatt im Weg: im naechsten Feld auf Kopf-/Fusshoehe bzw. knapp darueber, oder ueber dir (blockiert den Sprung). */
+    private BlockPos blockingLeaf(BlockPos feet, BlockPos next) {
+        BlockPos col = new BlockPos(next.getX(), feet.getY(), next.getZ());
+        for (BlockPos c : new BlockPos[] {col.up(), col, col.up(2), feet.up(2)}) {
+            if (mc.world.getBlockState(c).isIn(BlockTags.LEAVES)) return c;
+        }
+        return null;
     }
 
     private void jumpIfNeeded(ClientPlayerEntity p) {
@@ -1129,7 +1181,7 @@ public class AutoMiner extends Module {
                 BlockPos col = c.offset(d);
                 if (Math.abs(lateral(col) - laneP) > SURFACE_DETOUR || along(col) < startA - 6 || along(col) > startA + 6) continue;
                 if (seen.contains(new BlockPos(col.getX(), 0, col.getZ()))) continue;
-                Integer y = standY(col, c.getY());
+                Integer y = standY(col, c);
                 if (y == null) continue;
                 BlockPos n = new BlockPos(col.getX(), y, col.getZ());
                 seen.add(new BlockPos(col.getX(), 0, col.getZ()));
@@ -1145,15 +1197,18 @@ public class AutoMiner extends Module {
     }
 
     /**
-     * Wo man in dieser Saeule stehen kann, von Fusshoehe {@code fromY} aus erreichbar: hoechstens 1 hoch
-     * (Sprung), hoechstens 3 runter (kein Fallschaden). Wasser zaehlt als begehbar (schwimmen).
+     * Wo man in dieser Saeule stehen kann, von {@code from} aus erreichbar: hoechstens 1 hoch (Sprung -
+     * dafuer muss ueber dir Platz sein, ein Blatt 2 ueber dem Boden reicht zum Blockieren), hoechstens
+     * 3 runter (kein Fallschaden). Wasser zaehlt als begehbar (schwimmen).
      * @return Fusshoehe oder null
      */
-    private Integer standY(BlockPos column, int fromY) {
-        int x = column.getX(), z = column.getZ();
+    private Integer standY(BlockPos column, BlockPos from) {
+        int x = column.getX(), z = column.getZ(), fromY = from.getY();
+        if (surfaceBlocked.contains(new BlockPos(x, 0, z))) return null;
         for (int y = fromY + 1; y >= fromY - 3; y--) {
             BlockPos at = new BlockPos(x, y, z);
             if (!freeSpace(at) || !freeSpace(at.up())) continue;
+            if (y > fromY && !freeSpace(from.up(2))) continue; // kein Platz zum Springen
             // Runter nur, wenn man auf eigener Hoehe hineinlaufen kann
             if (y < fromY && (!freeSpace(new BlockPos(x, fromY, z)) || !freeSpace(new BlockPos(x, fromY + 1, z)))) return null;
             BlockPos below = at.down();
@@ -1187,7 +1242,7 @@ public class AutoMiner extends Module {
         // Schon selbst abgebaut: das ist das eigene Testloch, keine Stufe im Gelaende
         boolean ours = passable(test) && dug.contains(test);
         if (!ours) {
-            Integer y = standY(col, feet.getY());
+            Integer y = standY(col, feet);
             if (y == null || y != feet.getY() || !descendSafe(col)) {
                 testHeld = 0;
                 return false; // Stufe, Wasser oder Hoehle - ein Feld weiter
@@ -1390,6 +1445,8 @@ public class AutoMiner extends Module {
         surfaceStuck = 0;
         noPath = 0;
         transferWait = TRANSFER_WAIT;
+        surfaceBlocked.clear(); // andere Welt
+        clearLeaf = null;
         info("Ueber die Grenze - nach %d Bloecken geht es wieder runter.", width + 1);
     }
 
