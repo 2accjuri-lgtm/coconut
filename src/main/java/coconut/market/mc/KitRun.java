@@ -156,6 +156,21 @@ public final class KitRun {
     private final Map<String, ShopItem> catalog = new HashMap<>();
     private int countBefore;
     private int buyAmount;
+    /**
+     * Mengenwahl im Kaufen-Menue: manche Shops zeigen bei +1/+10/=64 weder einen neuen Gesamtpreis noch eine
+     * neue Stueckzahl (der Knopf zeigt nur den Stueckpreis). Aendert sich nach einem Klick nichts Sichtbares,
+     * wird blind weitergeklickt und die Menge mitgerechnet; gekauft wird nach dem, was im Inventar ankommt.
+     */
+    private boolean noFeedback;
+    private boolean clickedQty;
+    private int assumedQty = 1;
+    private int pendingQty = 1;
+    private double sigTotal;
+    private int sigCount;
+    /** Die Mengenknoepfe wirken nicht: pro Klick auf Kaufen kommt nur {@code perClick} an - dann einfach so oft klicken. */
+    private boolean justClosed;
+    private boolean qtyBroken;
+    private int perClick = 1;
     private double buyTotal;
 
     // Auktionshaus
@@ -476,6 +491,10 @@ public final class KitRun {
             return;
         }
         clicks = 0;
+        noFeedback = false;
+        clickedQty = false;
+        qtyBroken = false;
+        assumedQty = 1;
         phase = Phase.SHOP_BUY;
         click(mc, handled, slot, 0);
     }
@@ -501,9 +520,19 @@ public final class KitRun {
             return;
         }
 
-        int amount = (int) Math.round(total / item.price());
+        int shown = centerCount(handled);
+        if (clickedQty) {
+            clickedQty = false;
+            if (!noFeedback && total == sigTotal && shown == sigCount) {
+                noFeedback = true;
+                assumedQty = pendingQty;
+                note.accept("Kaufen-Menue zeigt die Menge nicht an - rechne selbst mit.");
+            }
+        }
+        int fromLabel = (int) Math.round(total / item.price());
+        int amount = qtyBroken ? perClick : noFeedback ? assumedQty : Math.max(fromLabel, shown);
         int target = Math.min(need.missing, 64);
-        if (amount != target) {
+        if (!qtyBroken && amount != target) {
             if (++clicks > MAX_AMOUNT_CLICKS) {
                 say.accept(need.name + ": Menge laesst sich nicht einstellen" + orAh());
                 closeAny(mc);
@@ -524,12 +553,29 @@ public final class KitRun {
                 nextShopNeed(mc);
                 return;
             }
+            int next = switch (name) {
+                case "=64" -> 64;
+                case "+10" -> amount + 10;
+                case "+1" -> amount + 1;
+                case "-10" -> Math.max(1, amount - 10);
+                default -> Math.max(1, amount - 1);
+            };
+            if (noFeedback) {
+                assumedQty = next;
+            } else {
+                clickedQty = true;
+                pendingQty = next;
+                sigTotal = total;
+                sigCount = shown;
+            }
             reread(Phase.SHOP_BUY);
             clickRaw(mc, handled, button);
             return;
         }
 
-        if (Math.abs(total - item.price() * amount) > 1 || total > need.maxUnit * amount + 0.5) {
+        // Zeigt der Knopf den Gesamtpreis, muss er zur Menge passen; sonst reicht die Obergrenze (Stueckpreis x Menge)
+        boolean labelDynamic = !noFeedback && fromLabel == amount;
+        if (labelDynamic && Math.abs(total - item.price() * amount) > 1 || total > need.maxUnit * amount + 0.5) {
             record(handled);
             say.accept(String.format(Locale.ROOT, "%s: Gesamtpreis %s passt nicht zu %dx %s - nicht gekauft.", need.name,
                 Money.format(total), amount, Money.format(item.price())));
@@ -555,26 +601,44 @@ public final class KitRun {
         clickRaw(mc, handled, buy);
     }
 
+    /** Stueckzahl der Ware in der Mitte des Kaufen-Menues (zeigt manchmal die gewaehlte Menge). */
+    private int centerCount(HandledScreen<?> handled) {
+        for (Slot slot : handled.getScreenHandler().slots) {
+            if (slot.inventory instanceof PlayerInventory || slot.getStack().isEmpty()) continue;
+            if (need.shopKey.equals(ItemRecognizer.key(slot.getStack()))) return slot.getStack().getCount();
+        }
+        return 0;
+    }
+
     private void waitShopArrival(MinecraftClient mc) {
         int got = count(mc, need.matches, KitEntry.OFFHAND) - countBefore;
-        if (got >= buyAmount) {
-            need.missing -= got;
-            spent += buyTotal;
-            say.accept(String.format(Locale.ROOT, "Shop: %dx %s fuer %s gekauft.", got, need.name, Money.format(buyTotal)));
-            if (need.missing > 0) {
-                clicks = 0;
-                reread(Phase.SHOP_BUY);
-            } else {
+        boolean partial = false;
+        if (got < buyAmount) {
+            if (--timeout > 0) return;
+            if (got <= 0) {
+                if (mc.currentScreen instanceof HandledScreen<?> h) record(h);
+                say.accept(need.name + ": Shop-Kauf kam nicht an (Geld? Inventar voll?) - weiter mit dem Rest.");
                 closeAny(mc);
                 nextShopNeed(mc);
+                return;
             }
-            return;
+            // Es kam etwas an, aber weniger als eingestellt: die Mengenknoepfe wirken nicht - ab jetzt pro Klick so viel
+            partial = true;
+            qtyBroken = true;
+            perClick = got;
+            note.accept("Mengenknoepfe wirken nicht - kaufe " + got + " pro Klick.");
         }
-        if (--timeout > 0) return;
-        if (mc.currentScreen instanceof HandledScreen<?> h) record(h);
-        say.accept(need.name + ": Shop-Kauf kam nicht an (Geld? Inventar voll?) - weiter mit dem Rest.");
-        closeAny(mc);
-        nextShopNeed(mc);
+        double paid = catalog.get(need.shopKey).price() * got;
+        need.missing -= got;
+        spent += paid;
+        say.accept(String.format(Locale.ROOT, "Shop: %dx %s fuer %s gekauft.", got, need.name, Money.format(paid)));
+        if (need.missing > 0) {
+            clicks = 0;
+            reread(Phase.SHOP_BUY);
+        } else {
+            closeAny(mc);
+            nextShopNeed(mc);
+        }
     }
 
     // ------------------------------------------------------------------ Auktionshaus
@@ -1002,7 +1066,10 @@ public final class KitRun {
     }
 
     private void closeAny(MinecraftClient mc) {
-        if (mc.player != null && mc.currentScreen instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+        if (mc.player != null && mc.currentScreen instanceof HandledScreen<?>) {
+            mc.player.closeHandledScreen();
+            justClosed = true;
+        }
     }
 
     /** Befehle nie bei offenem Menue - HugoSMP fuehrt sie dann nicht aus. Erst schliessen, kurz warten. */
@@ -1016,7 +1083,10 @@ public final class KitRun {
         if (mc.currentScreen instanceof HandledScreen<?>) {
             mc.player.closeHandledScreen();
             pendingDelay = AFTER_CLOSE;
+        } else if (justClosed) {
+            pendingDelay = AFTER_CLOSE; // gerade erst geschlossen: der Server fuehrt den Befehl sonst vor dem Schliessen aus
         }
+        justClosed = false;
     }
 
     private boolean sendPending(MinecraftClient mc) {
