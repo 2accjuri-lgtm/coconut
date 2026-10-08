@@ -84,7 +84,12 @@ import net.minecraft.util.math.Vec3d;
  *
  * <p>Isst von selbst und repariert die Spitzhacke (Reparatur-Verzauberung + Erfahrungsflaschen, oder
  * ein Server-Befehl). Ist das Essen alle oder fehlen Flaschen zum Reparieren, kauft er im {@code /shop}
- * nach (Ablauf wie beim Kit-Einkauf, {@link KitRun}). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
+ * nach (Ablauf wie beim Kit-Einkauf, {@link KitRun}), ebenso Enderperlen (fuer den Einstieg in den
+ * 1x1-Gang) und ein Totem, falls keins da ist.
+ *
+ * <p>Bleibt an, bis du es selbst ausschaltest - auch ueber einen Kick und Reconnect: steht man danach
+ * wieder an der alten Stelle, geht es dort weiter; sonst wartet er, bis man dort ist (oder du ihn aus-
+ * und wieder einschaltest, dann startet er an der neuen Stelle). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
  * schickt "(Spieler) found by (Account)" an eine Discord-Webhook.
  */
 public class AutoMiner extends Module {
@@ -127,7 +132,7 @@ public class AutoMiner extends Module {
 
     private final Setting<Boolean> buyInShop = sgGeneral.add(new BoolSetting.Builder()
         .name("buy-in-shop")
-        .description("Ist das Essen alle oder fehlen Erfahrungsflaschen zum Reparieren: im /shop je 64 nachkaufen. Essen nimmt er das, was am meisten satt macht pro Dollar.")
+        .description("Im /shop nachkaufen, wenn es fehlt: Essen und Erfahrungsflaschen (je 64), Enderperlen (fuer den Einstieg in den 1x1-Gang) und ein Totem. Essen nimmt er das, was am meisten satt macht pro Dollar.")
         .defaultValue(true)
         .build());
 
@@ -198,6 +203,17 @@ public class AutoMiner extends Module {
     private static final int SHOP_RETRY = 6000;
     /** Nach dem Reparieren hoechstens so lange warten, bis alle Erfahrung eingesammelt ist. */
     private static final int ORB_WAIT = 120;
+    private static final int PEARL_STOCK = 8;
+    private static final int TOTEM_STOCK = 2;
+    private static final double PEARL_MAX_PRICE = 1000;
+    private static final double TOTEM_MAX_PRICE = 1000;
+    /** Sackgasse: so viele Felder auf einmal zurueck, so oft hintereinander. */
+    private static final int RETREAT_STEP = 4;
+    private static final int MAX_RETREATS = 3;
+    /** Nach einem Reconnect: so nah an der alten Stelle geht es dort weiter (Bloecke), so lange erst warten (Ticks). */
+    private static final double RESUME_RADIUS = 10;
+    private static final int RESUME_SETTLE = 40;
+    private static final long RESUME_WINDOW_NS = 30L * 60 * 1_000_000_000L;
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
     /** Damit wird hochgebaut: einfache Bloecke, die beim Graben anfallen - nichts Wertvolles, nichts, was rutscht. */
     private static final Set<Item> BUILD_BLOCKS = Set.of(Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.DEEPSLATE,
@@ -240,6 +256,21 @@ public class AutoMiner extends Module {
     private int homeLane;
     /** Zurueck zur Startlinie erst hinter dieser Stelle (entlang) - sonst landet er wieder vor derselben Gefahr. */
     private int returnAfter = Integer.MIN_VALUE;
+    /** Sackgasse: Rueckzug laeuft, danach von dort neu planen; so oft schon, wie weit die Gefahr voraus lag. */
+    private int retreats;
+    private int retreatHazard = Integer.MIN_VALUE;
+    private boolean retreating;
+    private boolean replanAfterRoute;
+    private Integer hazardOverride;
+
+    // Reconnect
+    private boolean manualOff;
+    private boolean resumable;
+    private boolean awaitingPlace;
+    private int settleTicks;
+    private long savedAt;
+    private String savedServer = "";
+    private Vec3d savedPos;
     /** Davon die, bei denen der Server den Block zurueckgesetzt hat - nur die zeigen eine Sperrzone an. */
     private final Map<BlockPos, Integer> resets = new HashMap<>();
     private int orbWait;
@@ -288,12 +319,41 @@ public class AutoMiner extends Module {
             "miner", "tunnel", "strip mining", "auto mine");
     }
 
+    /** Von Hand (oder durch stop/Melder) aus- bzw. eingeschaltet - dann wird nach einem Reconnect nichts fortgesetzt. */
+    @Override
+    public void toggle() {
+        manualOff = isActive();
+        resumable = false;
+        awaitingPlace = false;
+        super.toggle();
+        manualOff = false;
+    }
+
+    private String serverKey() {
+        var entry = mc.getCurrentServerEntry();
+        return entry == null ? "local" : entry.address;
+    }
+
     @Override
     public void onActivate() {
         if (mc.player == null) {
             toggle();
             return;
         }
+        // Wieder drin nach Kick/Reconnect (das Modul blieb an): an der alten Stelle weitermachen, sonst warten
+        if (resumable && dir != null && serverKey().equals(savedServer) && System.nanoTime() - savedAt < RESUME_WINDOW_NS) {
+            resumable = false;
+            knownWorld = mc.world;
+            if (nearSavedPlace()) {
+                resumeHere();
+            } else {
+                awaitingPlace = true;
+                info("Reconnect - du bist nicht mehr an der Stelle im Tunnel. Ich warte; geh zurueck oder schalte mich aus und wieder ein, dann starte ich hier.");
+            }
+            return;
+        }
+        resumable = false;
+        awaitingPlace = false;
         // Server-Wechsel mitten beim Ueberqueren (Ladescreen): Coconut startet Module dabei neu - weitermachen
         if (crossing() && pausedWorld != null && mc.world != pausedWorld && System.nanoTime() - pausedAt < 120_000_000_000L) {
             knownWorld = mc.world;
@@ -307,6 +367,12 @@ public class AutoMiner extends Module {
         laneY = mc.player.getBlockPos().getY();
         homeLane = lateral(mc.player.getBlockPos());
         returnAfter = Integer.MIN_VALUE;
+        retreats = 0;
+        retreatHazard = Integer.MIN_VALUE;
+        retreating = false;
+        replanAfterRoute = false;
+        hazardOverride = null;
+        settleTicks = 0;
         head.reset();
         route.clear();
         dug.clear();
@@ -343,12 +409,47 @@ public class AutoMiner extends Module {
     public void onDeactivate() {
         shopRun.abort(mc, "Auto Miner aus");
         head.reset();
+        // Nicht von Hand ausgeschaltet (Verbindung weg, Welt gewechselt): merken, wo es aufhoerte
+        if (!manualOff && dir != null) {
+            resumable = true;
+            savedAt = System.nanoTime();
+            savedServer = serverKey();
+            savedPos = mc.player != null ? mc.player.getEntityPos() : lastPos;
+        }
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
         // Fuer einen Server-Wechsel beim Ueberqueren merken, wo und in welcher Welt es aufhoerte
         pausedWorld = mc.world;
         pausedPos = mc.player != null ? mc.player.getEntityPos() : lastPos;
         pausedAt = System.nanoTime();
+    }
+
+    private boolean nearSavedPlace() {
+        if (savedPos == null) return false;
+        Vec3d p = mc.player.getEntityPos();
+        return Math.hypot(p.x - savedPos.x, p.z - savedPos.z) <= RESUME_RADIUS && Math.abs(p.y - savedPos.y) <= 4;
+    }
+
+    /** Nach dem Reconnect im Tunnel weitermachen: Richtung, Hoehe und Startlinie bleiben, alles Laufende wird neu angefangen. */
+    private void resumeHere() {
+        awaitingPlace = false;
+        route.clear();
+        breaking = null;
+        retryPause = 0;
+        stuck = 0;
+        lastFeet = mc.player.getBlockPos();
+        pearlWait = 0;
+        entry = null;
+        pillarBase = null;
+        opening = null;
+        buried = false;
+        replanAfterRoute = false;
+        retreating = false;
+        hazardOverride = null;
+        if (state == State.EAT || state == State.REPAIR || state == State.SHOP) state = afterBreak;
+        head.reset();
+        settleTicks = RESUME_SETTLE;
+        info("Reconnect - mache nach %s auf Hoehe %d weiter.", dirName(dir), laneY);
     }
 
     private void releaseKeys() {
@@ -387,6 +488,18 @@ public class AutoMiner extends Module {
             releaseKeys();
             return;
         }
+        if (awaitingPlace) {
+            releaseKeys();
+            if (nearSavedPlace()) resumeHere();
+            return;
+        }
+        // Gerade beigetreten: warten, bis die Gegend da ist - vorher ist ringsum alles Luft
+        if (settleTicks > 0 || !areaLoaded(mc.player.getBlockPos())) {
+            if (settleTicks > 0) settleTicks--;
+            releaseKeys();
+            stuck = 0;
+            return;
+        }
         if (mc.player.getBlockPos().getY() < laneY - 1) {
             stop("Gefallen - Tunnel verlassen.");
             return;
@@ -399,7 +512,7 @@ public class AutoMiner extends Module {
                 // Essen/Reparieren nur im Stehen (nicht mitten im Sprung beim Hochbauen)
                 boolean canPause = state == State.MINE || (mc.player.isOnGround() && pillarBase == null);
                 // Essen alle / keine Flaschen zum Reparieren: im /shop nachkaufen (nur im Tunnel, nicht mitten im Perlenwurf)
-                if (state == State.MINE && pearlWait == 0 && shopCooldown == 0 && (shopFoodNeeded() || shopXpNeeded())) {
+                if (state == State.MINE && pearlWait == 0 && shopCooldown == 0 && shopNeeded()) {
                     startShopping();
                     return;
                 }
@@ -470,6 +583,12 @@ public class AutoMiner extends Module {
             walkTo(target);
             return;
         }
+        retreating = false;
+        if (replanAfterRoute) {
+            replanAfterRoute = false;
+            planDetour(laneFeet());
+            return;
+        }
         detourStand = null;
         replans = 0;
         runStraight(feet);
@@ -482,6 +601,7 @@ public class AutoMiner extends Module {
      */
     private void runStraight(BlockPos feet) {
         // Zu weit von der Startlinie weg (nach Umwegen): ein Feld zurueck zur Linie, sobald dort geradeaus alles sicher ist
+        if (retreats > 0 && along(feet) > retreatHazard + 2) retreats = 0; // Sackgasse hinter sich
         int off = lateral(feet) - homeLane;
         if (Math.abs(off) > MAX_DRIFT && along(feet) > returnAfter) {
             BlockPos back = feet.offset(off > 0 ? dir.rotateYCounterclockwise() : dir.rotateYClockwise());
@@ -653,7 +773,11 @@ public class AutoMiner extends Module {
         Vec3d goal = Vec3d.ofBottomCenter(target);
         Vec3d pos = mc.player.getEntityPos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
-        if (Math.hypot(dx, dz) > 0.3) head.yaw(Direction.getFacing(dx, 0, dz).getPositiveHorizontalDegrees());
+        if (Math.hypot(dx, dz) > 0.3) {
+            Direction step = Direction.getFacing(dx, 0, dz);
+            // Rueckzug im Tunnel: rueckwaerts gehen, den Kopf nicht umdrehen
+            head.yaw((retreating && step == dir.getOpposite() ? dir : step).getPositiveHorizontalDegrees());
+        }
         double rad = Math.toRadians(mc.player.getYaw());
         double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
         double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
@@ -807,6 +931,10 @@ public class AutoMiner extends Module {
         Direction first = lastDetourSide != null ? lastDetourSide : sideLeftFirst ? left : right;
         Direction[] order = {first, first.getOpposite(), dir.getOpposite(), dir};
 
+        if (hazardOverride != null) {
+            hazardA = Math.max(hazardA, hazardOverride);
+            hazardOverride = null;
+        }
         // Alle erreichbaren Ziele ansehen; genommen wird das mit dem kuerzesten Weg - Abstand zur Startlinie zaehlt mit,
         // damit die Spur nicht immer weiter abwandert
         BlockPos start = laneFeet();
@@ -841,16 +969,44 @@ public class AutoMiner extends Module {
             }
         }
         if (goal == null) {
+            if (retreat(hazardA)) return true;
             stop("Gefahr voraus und kein sicherer Weg daneben.");
             return false;
         }
         returnAfter = Math.max(returnAfter, hazardA);
+        retreating = false;
         route.clear();
         for (BlockPos c = goal; !c.equals(start); c = parent.get(c)) route.addFirst(c);
         Direction side = lateral(goal) > laneP ? right : left;
         lastDetourSide = side;
         sideLeftFirst = side == right;
         info("Gefahr voraus - Umweg %d nach %s.", Math.abs(lateral(goal) - laneP), side == left ? "links" : "rechts");
+        return true;
+    }
+
+    /**
+     * Sackgasse: ein Stueck durch den eigenen Tunnel zurueck und von dort einen Weg drumherum suchen
+     * (weiter hinten sind die Seiten oft noch frei, weiter vorn schliesst die Hoehle sie ein).
+     * @return false = geht nicht mehr zurueck oder schon zu oft versucht
+     */
+    private boolean retreat(int hazardA) {
+        if (retreats >= MAX_RETREATS) return false;
+        BlockPos here = laneFeet();
+        List<BlockPos> path = new ArrayList<>();
+        for (int k = 1; k <= RETREAT_STEP; k++) {
+            BlockPos b = here.offset(dir.getOpposite(), k);
+            if (!open(cells(b))) break;
+            path.add(b);
+        }
+        if (path.size() < 2) return false;
+        retreats++;
+        retreatHazard = Math.max(retreatHazard, hazardA);
+        route.clear();
+        route.addAll(path);
+        hazardOverride = hazardA;
+        replanAfterRoute = true;
+        retreating = true;
+        info("Sackgasse - gehe %d Felder zurueck und suche von dort einen Weg.", path.size());
         return true;
     }
 
@@ -1781,13 +1937,43 @@ public class AutoMiner extends Module {
         return held.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
     }
 
+    /** Keine Enderperle fuer den Einstieg in den 1x1-Gang? (Beim Kriechen wird keine gebraucht.) */
+    private boolean shopPearlNeeded() {
+        return buyInShop.get() && crawl.get() && !crawling() && findPearl() < 0;
+    }
+
+    /** Kein Totem im Inventar und nicht in der Nebenhand? */
+    private boolean shopTotemNeeded() {
+        if (!buyInShop.get()) return false;
+        for (int i = 0; i <= KitEntry.OFFHAND; i++) if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) return false;
+        return true;
+    }
+
+    private boolean shopNeeded() {
+        return shopFoodNeeded() || shopXpNeeded() || shopPearlNeeded() || shopTotemNeeded();
+    }
+
     private void startShopping() {
-        boolean food = shopFoodNeeded(), xp = shopXpNeeded();
+        boolean food = shopFoodNeeded(), xp = shopXpNeeded(), pearl = shopPearlNeeded(), totem = shopTotemNeeded();
         mc.interactionManager.cancelBlockBreaking();
         releaseKeys();
-        List<KitEntry> kit = xp ? List.of(new KitEntry(-1, "minecraft:experience_bottle", SHOP_AMOUNT, XP_MAX_PRICE)) : List.of();
+        List<KitEntry> kit = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        if (xp) {
+            kit.add(new KitEntry(-1, "minecraft:experience_bottle", SHOP_AMOUNT, XP_MAX_PRICE));
+            names.add("Erfahrungsflaschen");
+        }
+        if (pearl) {
+            kit.add(new KitEntry(-1, "minecraft:ender_pearl", PEARL_STOCK, PEARL_MAX_PRICE));
+            names.add("Enderperlen");
+        }
+        if (totem) {
+            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", TOTEM_STOCK, TOTEM_MAX_PRICE));
+            names.add("Totem");
+        }
         List<KitRun.AnyOf> any = food ? List.of(new KitRun.AnyOf("Essen", AutoMiner::shopFood, AutoMiner::foodWorth, SHOP_AMOUNT, FOOD_MAX_PRICE)) : List.of();
-        info("%s alle - kaufe im /shop nach.", food && xp ? "Essen und Erfahrungsflaschen" : food ? "Essen" : "Erfahrungsflaschen");
+        if (food) names.add(0, "Essen");
+        info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
         afterBreak = state;
         state = State.SHOP;
         shopRun.start(mc, new KitRun.Plan(kit, any, true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), true));
@@ -1798,7 +1984,7 @@ public class AutoMiner extends Module {
         state = afterBreak;
         if (shopRun.spent() > 0) info("Im Shop ausgegeben: %s.", Money.format(shopRun.spent()));
         // Hat nicht geklappt (kein Geld, Inventar voll, Shop anders): erst in 5 min wieder versuchen
-        if (shopFoodNeeded() || shopXpNeeded()) {
+        if (shopNeeded()) {
             shopCooldown = SHOP_RETRY;
             info("Nachkauf hat nicht geklappt - neuer Versuch in 5 min.");
         }
