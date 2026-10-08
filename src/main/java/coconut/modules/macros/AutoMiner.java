@@ -2,6 +2,7 @@ package coconut.modules.macros;
 
 import coconut.Coconut;
 import coconut.event.EventHandler;
+import coconut.event.events.render.Render3DEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.market.KitEntry;
 import coconut.market.Money;
@@ -14,6 +15,7 @@ import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.setting.StringSetting;
 import coconut.util.player.InvUtils;
+import coconut.util.player.SmoothLook;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -62,7 +64,10 @@ import net.minecraft.util.math.Vec3d;
  * er nur noch kriechend hinein und graebt kriechend weiter. Ohne {@code crawl}: 2 hoch, aufrecht.
  *
  * <p>Geradeaus bleiben Laufen und Abbauen durchgehend gedrueckt wie bei einem Spieler mit W + Maustaste:
- * der naechste Block voraus wird im Laufen abgebaut, angehalten wird nur fuer eine Gefahr.
+ * der naechste Block voraus wird im Laufen abgebaut, angehalten wird nur fuer eine Gefahr. Der Kopf
+ * dreht weich wie mit der Maus ({@link SmoothLook}); abgebaut, gesetzt und geworfen wird erst, wenn
+ * der Blick angekommen ist. Von der Startlinie entfernt er sich hoechstens {@link #MAX_DRIFT} Bloecke
+ * auf Dauer - nach einem Umweg geht er zurueck, sobald es sicher geht.
  *
  * <p>Gefahren: geprueft werden nur die naechsten 3 Bloecke vor dir - die Welt ist obfuskiert, weiter
  * weg zeigt der Server falsche Bloecke. Kies/Sand (auch ueber dem Kopf), Lava und Wasser (auch
@@ -147,6 +152,12 @@ public class AutoMiner extends Module {
     private static final int DETOUR_BACK = 4;
     private static final int DETOUR_AHEAD = 4;
     private static final int MAX_REPLANS = 40;
+    /** So weit darf die Spur auf Dauer neben der Startlinie liegen; weiter weg geht er zurueck, sobald es sicher ist. */
+    private static final int MAX_DRIFT = 2;
+    /** Ein Block Abstand zur Startlinie zaehlt beim Umweg so viel wie so viele Schritte mehr. */
+    private static final int DRIFT_WEIGHT = 2;
+    /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
+    private static final float AIM_TOLERANCE = 6;
     /** Geradeaus wird hoechstens so viele Felder voraus abgebaut - der Rest passiert im Laufen. */
     private static final int MINE_AHEAD = 2;
     private static final int STUCK_TICKS = 200;
@@ -224,6 +235,11 @@ public class AutoMiner extends Module {
     private int retryPause;
     /** Fehlversuche je Block - nach 5 gilt er als nicht abbaubar und wird umgangen. */
     private final Map<BlockPos, Integer> fails = new HashMap<>();
+    /** Weicher Kopf; Startlinie (quer zur Grabrichtung). */
+    private final SmoothLook head = new SmoothLook();
+    private int homeLane;
+    /** Zurueck zur Startlinie erst hinter dieser Stelle (entlang) - sonst landet er wieder vor derselben Gefahr. */
+    private int returnAfter = Integer.MIN_VALUE;
     /** Davon die, bei denen der Server den Block zurueckgesetzt hat - nur die zeigen eine Sperrzone an. */
     private final Map<BlockPos, Integer> resets = new HashMap<>();
     private int orbWait;
@@ -281,6 +297,7 @@ public class AutoMiner extends Module {
         // Server-Wechsel mitten beim Ueberqueren (Ladescreen): Coconut startet Module dabei neu - weitermachen
         if (crossing() && pausedWorld != null && mc.world != pausedWorld && System.nanoTime() - pausedAt < 120_000_000_000L) {
             knownWorld = mc.world;
+            head.reset();
             breaking = null;
             retryPause = 0;
             onTransfer(pausedPos);
@@ -288,6 +305,9 @@ public class AutoMiner extends Module {
         }
         dir = mc.player.getHorizontalFacing();
         laneY = mc.player.getBlockPos().getY();
+        homeLane = lateral(mc.player.getBlockPos());
+        returnAfter = Integer.MIN_VALUE;
+        head.reset();
         route.clear();
         dug.clear();
         BlockPos feet = mc.player.getBlockPos();
@@ -322,6 +342,7 @@ public class AutoMiner extends Module {
     @Override
     public void onDeactivate() {
         shopRun.abort(mc, "Auto Miner aus");
+        head.reset();
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
         // Fuer einen Server-Wechsel beim Ueberqueren merken, wo und in welcher Welt es aufhoerte
@@ -349,6 +370,7 @@ public class AutoMiner extends Module {
             knownWorld = mc.world;
         }
         lastPos = mc.player.getEntityPos();
+        head.update(mc.player);
         if (commandCooldown > 0) commandCooldown--;
         if (shopCooldown > 0) shopCooldown--;
 
@@ -399,6 +421,12 @@ public class AutoMiner extends Module {
         }
     }
 
+    /** Jedes Bild ein Stueck weiterdrehen - so ist die Kopfbewegung glatt statt in Tick-Schritten. */
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (mc.player != null) head.update(mc.player);
+    }
+
     // ------------------------------------------------------------------ Graben
 
     private void mineTick() {
@@ -419,8 +447,10 @@ public class AutoMiner extends Module {
         }
         entry = null;
 
-        // Erreichtes Feld aus der Route nehmen
-        while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
+        // Erreichtes Feld aus der Route nehmen - ist das naechste schon frei, nicht in der Mitte anhalten
+        while (!route.isEmpty() && (reached(route.peekFirst()) || route.size() > 1 && near(route.peekFirst(), 0.35) && open(cells(nextAfterFirst())))) {
+            route.removeFirst();
+        }
 
         // Umweg: Feld fuer Feld erst frei graben (2 hoch: oben zuerst), dann hineinlaufen bzw. -kriechen
         if (!route.isEmpty()) {
@@ -428,7 +458,8 @@ public class AutoMiner extends Module {
             // Beim Graben ist auf dem Weg mehr von der Hoehle (oder Lava) aufgetaucht: von hier neu planen
             if (!open(cells(target)) && !safeSpot(target)) {
                 route.clear();
-                if (detourStand == null || ++replans > MAX_REPLANS) {
+                if (detourStand == null) return; // Schritt zurueck zur Startlinie geht hier nicht - geradeaus weiter
+                if (++replans > MAX_REPLANS) {
                     stop("Kein sicherer Weg um die Gefahr herum.");
                     return;
                 }
@@ -450,6 +481,17 @@ public class AutoMiner extends Module {
      * dann vor dem Feld stehen bleiben und seitlich ausweichen.
      */
     private void runStraight(BlockPos feet) {
+        // Zu weit von der Startlinie weg (nach Umwegen): ein Feld zurueck zur Linie, sobald dort geradeaus alles sicher ist
+        int off = lateral(feet) - homeLane;
+        if (Math.abs(off) > MAX_DRIFT && along(feet) > returnAfter) {
+            BlockPos back = feet.offset(off > 0 ? dir.rotateYCounterclockwise() : dir.rotateYClockwise());
+            if ((open(cells(back)) || safeSpot(back)) && laneClear(back, along(back))) {
+                mc.interactionManager.cancelBlockBreaking();
+                breaking = null;
+                route.add(back);
+                return;
+            }
+        }
         for (int k = 1; k <= MINE_AHEAD; k++) {
             BlockPos cell = feet.offset(dir, k);
             BlockPos stand = cell.offset(dir.getOpposite());
@@ -493,16 +535,29 @@ public class AutoMiner extends Module {
         planDetour(stand);
     }
 
-    /** W gedrueckt halten, Blick fest geradeaus; seitliches Abdriften per Seitwaertsschritt ausgleichen. */
+    /**
+     * Geradeaus laufen, Blick dreht weich in Grabrichtung. Die Tasten richten sich nach dem aktuellen
+     * Blick - dreht der Kopf noch, laeuft er trotzdem schon richtig. Seitliches Abdriften wird erst ab
+     * einem Stueck ausgeglichen (sonst zappelt er).
+     */
     private void holdForward(BlockPos feet) {
-        setYawIfNeeded(dir.getPositiveHorizontalDegrees());
+        head.yaw(dir.getPositiveHorizontalDegrees());
         Vec3d center = Vec3d.ofBottomCenter(feet), pos = mc.player.getEntityPos();
         Direction right = dir.rotateYClockwise();
         double side = (center.x - pos.x) * right.getOffsetX() + (center.z - pos.z) * right.getOffsetZ();
-        mc.options.forwardKey.setPressed(true);
-        mc.options.backKey.setPressed(false);
-        mc.options.rightKey.setPressed(side > 0.1);
-        mc.options.leftKey.setPressed(side < -0.1);
+        double pull = Math.abs(side) > 0.15 ? MathHelper.clamp(side * 2, -1, 1) : 0;
+        press(dir.getOffsetX() + right.getOffsetX() * pull, dir.getOffsetZ() + right.getOffsetZ() * pull, 0.3, 0.3);
+    }
+
+    /** Tasten so druecken, dass es in Richtung (wx, wz) geht - bezogen auf die aktuelle Blickrichtung. */
+    private void press(double wx, double wz, double forwardMin, double sideMin) {
+        double rad = Math.toRadians(mc.player.getYaw());
+        double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
+        double a = wx * fx + wz * fz, s = wx * rx + wz * rz;
+        mc.options.forwardKey.setPressed(a > forwardMin);
+        mc.options.backKey.setPressed(a < -forwardMin);
+        mc.options.rightKey.setPressed(s > sideMin);
+        mc.options.leftKey.setPressed(s < -sideMin);
     }
 
     /**
@@ -543,6 +598,8 @@ public class AutoMiner extends Module {
                 return true;
             }
             Direction face = aimAt(cell);
+            // Erst abbauen, wenn der Blick auf dem Block ist - der Kopf dreht weich dorthin
+            if (!crosshairOn(cell) && !head.aligned(mc.player, AIM_TOLERANCE)) return true;
             if (!cell.equals(breaking)) {
                 breaking = cell.toImmutable();
                 breakingTicks = 0;
@@ -588,26 +645,35 @@ public class AutoMiner extends Module {
         info("Block bei %d %d %d: %s - 1 s Pause, dann neu.", cell.getX(), cell.getY(), cell.getZ(), why);
     }
 
-    /** Zur Mitte des Feldes laufen bzw. kriechen. */
+    /**
+     * Zur Mitte des Feldes laufen bzw. kriechen. Der Blick dreht weich in die Schrittrichtung (fester
+     * Gierwinkel, kein Kopfwackeln); die Tasten richten sich nach dem aktuellen Blick.
+     */
     private void walkTo(BlockPos target) {
         Vec3d goal = Vec3d.ofBottomCenter(target);
         Vec3d pos = mc.player.getEntityPos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
-        // Blick fest geradeaus in die Schrittrichtung - abweichen wird seitlich ausgeglichen, nicht mit dem Kopf
-        Direction step = Direction.getFacing(dx, 0, dz);
-        Vec3d fwd = new Vec3d(step.getOffsetX(), 0, step.getOffsetZ());
-        Vec3d right = new Vec3d(-fwd.z, 0, fwd.x);
-        setYawIfNeeded(step.getPositiveHorizontalDegrees());
-        double along = dx * fwd.x + dz * fwd.z, side = dx * right.x + dz * right.z;
+        if (Math.hypot(dx, dz) > 0.3) head.yaw(Direction.getFacing(dx, 0, dz).getPositiveHorizontalDegrees());
+        double rad = Math.toRadians(mc.player.getYaw());
+        double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
+        double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
         mc.options.forwardKey.setPressed(along > 0.12);
         mc.options.backKey.setPressed(along < -0.12);
         mc.options.rightKey.setPressed(side > 0.1);
         mc.options.leftKey.setPressed(side < -0.1);
     }
 
-    /** Gierwinkel nur setzen, wenn er spuerbar abweicht - sonst bleibt der Kopf ruhig. */
-    private void setYawIfNeeded(float yaw) {
-        if (Math.abs(MathHelper.wrapDegrees(mc.player.getYaw() - yaw)) > 1) mc.player.setYaw(yaw);
+    /** Waagerecht hoechstens {@code r} von der Feldmitte entfernt? */
+    private boolean near(BlockPos cell, double r) {
+        Vec3d c = Vec3d.ofBottomCenter(cell), p = mc.player.getEntityPos();
+        return Math.hypot(c.x - p.x, c.z - p.z) < r;
+    }
+
+    /** Das zweite Feld der Route. */
+    private BlockPos nextAfterFirst() {
+        var it = route.iterator();
+        it.next();
+        return it.next();
     }
 
     /**
@@ -617,18 +683,22 @@ public class AutoMiner extends Module {
      * @return die Seite, an der abgebaut wird
      */
     private Direction aimAt(BlockPos cell) {
-        if (mc.crosshairTarget instanceof net.minecraft.util.hit.BlockHitResult hit
-            && hit.getType() == net.minecraft.util.hit.HitResult.Type.BLOCK && hit.getBlockPos().equals(cell)) {
-            return hit.getSide();
+        if (crosshairOn(cell)) {
+            head.hold(mc.player);
+            return ((net.minecraft.util.hit.BlockHitResult) mc.crosshairTarget).getSide();
         }
         Direction face = facing(cell);
         Vec3d point = Vec3d.ofCenter(cell).add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
         Vec3d d = point.subtract(mc.player.getEyePos());
         Direction horizontal = Direction.getFacing(d.x, 0, d.z);
-        setYawIfNeeded(horizontal.getPositiveHorizontalDegrees());
-        float pitch = (float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z)));
-        if (Math.abs(mc.player.getPitch() - pitch) > 3) mc.player.setPitch(pitch);
+        head.look(horizontal.getPositiveHorizontalDegrees(), (float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
         return face;
+    }
+
+    /** Trifft das Fadenkreuz diesen Block? */
+    private boolean crosshairOn(BlockPos cell) {
+        return mc.crosshairTarget instanceof net.minecraft.util.hit.BlockHitResult hit
+            && hit.getType() == net.minecraft.util.hit.HitResult.Type.BLOCK && hit.getBlockPos().equals(cell);
     }
 
     private boolean crawling() {
@@ -693,7 +763,9 @@ public class AutoMiner extends Module {
             InvUtils.move().from(pearl).toHotbar(spare);
             pearl = spare;
         }
-        look(Vec3d.ofBottomCenter(c2).add(0, -0.05, 0));
+        // Erst werfen, wenn der Blick genau stimmt - der Server nimmt die Wurfrichtung aus dem Blick
+        head.lookAt(mc.player, Vec3d.ofBottomCenter(c2).add(0, -0.05, 0));
+        if (!head.aligned(mc.player, 0.5f)) return;
         mc.player.getInventory().setSelectedSlot(pearl);
         mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
         mc.player.swingHand(Hand.MAIN_HAND);
@@ -735,17 +807,28 @@ public class AutoMiner extends Module {
         Direction first = lastDetourSide != null ? lastDetourSide : sideLeftFirst ? left : right;
         Direction[] order = {first, first.getOpposite(), dir.getOpposite(), dir};
 
+        // Alle erreichbaren Ziele ansehen; genommen wird das mit dem kuerzesten Weg - Abstand zur Startlinie zaehlt mit,
+        // damit die Spur nicht immer weiter abwandert
         BlockPos start = laneFeet();
         Map<BlockPos, BlockPos> parent = new HashMap<>();
+        Map<BlockPos, Integer> depth = new HashMap<>();
         ArrayDeque<BlockPos> queue = new ArrayDeque<>();
         parent.put(start, start);
+        depth.put(start, 0);
         queue.add(start);
         BlockPos goal = null;
+        int bestScore = Integer.MAX_VALUE;
         while (!queue.isEmpty()) {
             BlockPos c = queue.poll();
+            int dist = depth.get(c);
+            if (dist >= bestScore) break; // weiter weg wird es nicht besser
             if (lateral(c) != laneP && laneClear(c, hazardA)) {
-                goal = c;
-                break;
+                int score = dist + DRIFT_WEIGHT * Math.abs(lateral(c) - homeLane);
+                if (score < bestScore) {
+                    bestScore = score;
+                    goal = c;
+                }
+                continue;
             }
             for (Direction d : order) {
                 BlockPos n = c.offset(d);
@@ -753,6 +836,7 @@ public class AutoMiner extends Module {
                 if (Math.abs(lateral(n) - laneP) > MAX_DETOUR || along(n) < standA - DETOUR_BACK || along(n) > hazardA + DETOUR_AHEAD) continue;
                 if (!open(cells(n)) && !safeSpot(n)) continue;
                 parent.put(n, c);
+                depth.put(n, dist + 1);
                 queue.add(n);
             }
         }
@@ -760,6 +844,7 @@ public class AutoMiner extends Module {
             stop("Gefahr voraus und kein sicherer Weg daneben.");
             return false;
         }
+        returnAfter = Math.max(returnAfter, hazardA);
         route.clear();
         for (BlockPos c = goal; !c.equals(start); c = parent.get(c)) route.addFirst(c);
         Direction side = lateral(goal) > laneP ? right : left;
@@ -845,11 +930,6 @@ public class AutoMiner extends Module {
         return Direction.getFacing(-d.x, -d.y, -d.z);
     }
 
-    private void look(Vec3d target) {
-        Vec3d d = target.subtract(mc.player.getEyePos());
-        mc.player.setYaw((float) Math.toDegrees(Math.atan2(-d.x, d.z)));
-        mc.player.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
-    }
 
     // ------------------------------------------------------------------ Grenze ueberqueren
 
@@ -902,7 +982,7 @@ public class AutoMiner extends Module {
             if (!p.isOnGround()) {
                 airTicks++;
                 mc.options.jumpKey.setPressed(false);
-                if (!placed && p.getY() >= pillarBase + 1) placePillar();
+                if (!placed && p.getY() >= pillarBase + 1 && p.getPitch() >= 75) placePillar();
                 if (airTicks > 60) pillarBase = null; // haengt irgendwo fest
                 return;
             }
@@ -964,8 +1044,8 @@ public class AutoMiner extends Module {
             startSurface();
             return;
         }
-        BlockPos head = at.up(), ceil = at.up(2);
-        for (BlockPos c : new BlockPos[] {head, ceil}) {
+        BlockPos above = at.up(), ceil = at.up(2);
+        for (BlockPos c : new BlockPos[] {above, ceil}) {
             if (passable(c)) continue;
             if (!safeToOpen(c)) {
                 shiftColumn(at, true);
@@ -978,7 +1058,7 @@ public class AutoMiner extends Module {
             dig(false, c);
             return;
         }
-        if (!dry(head) || !dry(ceil)) {
+        if (!dry(above) || !dry(ceil)) {
             shiftColumn(at, true);
             return;
         }
@@ -988,11 +1068,13 @@ public class AutoMiner extends Module {
             stop("Keine Bloecke mehr zum Hochbauen.");
             return;
         }
+        // Blick weich nach unten; gesprungen wird ab halbem Weg, gesetzt erst mit Blick nach unten (placePillar)
+        head.pitch(90);
+        if (mc.player.getPitch() < 45) return;
         pillarBase = at.getY();
         placed = false;
         airTicks = 0;
         jumpWait = 0;
-        mc.player.setPitch(90);
         mc.options.jumpKey.setPressed(true);
     }
 
@@ -1002,7 +1084,6 @@ public class AutoMiner extends Module {
         if (buildSlot < 0 || !BUILD_BLOCKS.contains(mc.player.getInventory().getStack(buildSlot).getItem())) return;
         mc.player.getInventory().setSelectedSlot(buildSlot);
         BlockPos below = new BlockPos(shaft.getX(), pillarBase - 1, shaft.getZ());
-        mc.player.setPitch(90);
         BlockHitResult hit = new BlockHitResult(new Vec3d(below.getX() + 0.5, below.getY() + 1, below.getZ() + 0.5), Direction.UP, below, false);
         if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
     }
@@ -1039,7 +1120,7 @@ public class AutoMiner extends Module {
             if (passable(wall)) continue;
             Direction face = d.getOpposite();
             Vec3d hitPos = Vec3d.ofCenter(wall).add(face.getOffsetX() * 0.5, 0, face.getOffsetZ() * 0.5);
-            look(hitPos);
+            head.snap(mc.player, hitPos); // Notfall - keine Zeit fuer weiches Drehen
             mc.player.getInventory().setSelectedSlot(slot);
             if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hitPos, face, wall, false)).isAccepted()) {
                 mc.player.swingHand(Hand.MAIN_HAND);
@@ -1088,7 +1169,7 @@ public class AutoMiner extends Module {
         state = State.SURFACE;
         route.clear();
         releaseKeys();
-        mc.player.setPitch(0);
+        head.pitch(0);
         surfaceBest = along(mc.player.getBlockPos());
         surfaceStuck = 0;
         testHeld = 0;
@@ -1127,7 +1208,7 @@ public class AutoMiner extends Module {
         boolean standing = p.isOnGround() && !p.isTouchingWater();
         if (a >= descendAlong && route.isEmpty() && standing && tryDescent(feet)) return;
 
-        while (!route.isEmpty() && reached(route.peekFirst())) route.removeFirst();
+        while (!route.isEmpty() && (reached(route.peekFirst()) || route.size() > 1 && near(route.peekFirst(), 0.45))) route.removeFirst();
         BlockPos next = route.isEmpty() ? feet.offset(dir) : route.peekFirst();
         // Haengt fest, obwohl der Weg frei aussah: blockierendes Blatt weg (geht ausserhalb der Sperrzone), sonst das Feld meiden
         if (walkingStuck(p)) {
@@ -1625,8 +1706,8 @@ public class AutoMiner extends Module {
             InvUtils.move().from(xp).toHotbar(spare);
             xp = spare;
         }
-        mc.player.setPitch(90);
-        if (timer % 2 == 0) {
+        head.pitch(90);
+        if (mc.player.getPitch() >= 80 && timer % 2 == 0) {
             mc.player.getInventory().setSelectedSlot(xp);
             mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
             mc.player.getInventory().setSelectedSlot(pickSlot);
