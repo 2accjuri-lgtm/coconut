@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.ToDoubleFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import net.minecraft.block.Block;
@@ -78,8 +79,23 @@ public final class KitRun {
         PACK_PLACE, PACK_OPEN, PACK_FILL, PACK_BREAK, PACK_PICKUP
     }
 
-    /** Was ein Einkauf tun soll. {@code shulkerMax} = Hoechstpreis fuer eine fehlende Shulkerkiste. */
-    public record Plan(List<KitEntry> kit, boolean live, boolean pack, double shulkerMax, int clickDelayTicks, String self) {}
+    /**
+     * Was ein Einkauf tun soll. {@code shulkerMax} = Hoechstpreis fuer eine fehlende Shulkerkiste.
+     * {@code anyOf}: Waren, bei denen irgendeine passende Sorte reicht (z. B. Essen). {@code shopOnly}:
+     * nur im Shop kaufen - kein Auktionshaus, danach nichts einraeumen.
+     */
+    public record Plan(List<KitEntry> kit, List<AnyOf> anyOf, boolean live, boolean pack, double shulkerMax, int clickDelayTicks, String self,
+                       boolean shopOnly) {
+        public Plan(List<KitEntry> kit, boolean live, boolean pack, double shulkerMax, int clickDelayTicks, String self) {
+            this(kit, List.of(), live, pack, shulkerMax, clickDelayTicks, self, false);
+        }
+    }
+
+    /**
+     * Irgendeine passende Ware: {@code accepts} entscheidet am Schluessel, {@code worth} sagt, was ein Stueck
+     * wert ist - im Shop wird die Sorte mit dem meisten Wert pro Dollar genommen (nur Shop, nicht im AH).
+     */
+    public record AnyOf(String name, Predicate<String> accepts, ToDoubleFunction<String> worth, int count, double maxUnit) {}
 
     /** Eine Ware, von der noch etwas fehlt. */
     private static final class Need {
@@ -90,6 +106,9 @@ public final class KitRun {
         final double maxUnit;
         final List<String> queries;
         int missing;
+        /** Was im Shop dafuer gekauft wird - die Ware selbst, bei "irgendeine passende" die gewaehlte Sorte. */
+        String shopKey;
+        AnyOf any;
 
         Need(String key, String name, ItemStack sample, Predicate<String> matches, double maxUnit, List<String> queries, int missing) {
             this.key = key;
@@ -99,6 +118,7 @@ public final class KitRun {
             this.maxUnit = maxUnit;
             this.queries = queries;
             this.missing = missing;
+            this.shopKey = key;
         }
     }
 
@@ -197,6 +217,12 @@ public final class KitRun {
             ItemSpec spec = p.spec();
             Need n = byKey.computeIfAbsent(spec.key(), k -> new Need(k, spec.name(), spec.stack(), k::equals, e.maxUnit(), spec.queries(), 0));
             n.missing += e.count();
+        }
+        for (AnyOf a : plan.anyOf()) {
+            Need n = new Need("any:" + a.name(), a.name(), ItemStack.EMPTY, a.accepts(), a.maxUnit(), List.of(), a.count());
+            n.any = a;
+            n.shopKey = null;
+            byKey.put(n.key, n);
         }
         for (Need n : byKey.values()) {
             n.missing -= count(mc, n.matches, plan.pack() ? 35 : KitEntry.OFFHAND);
@@ -331,11 +357,11 @@ public final class KitRun {
     private void timedOut(MinecraftClient mc) {
         switch (phase) {
             case SHOP_OPEN, SHOP_CATEGORY -> {
-                say.accept("Shop nicht lesbar - alles aus dem Auktionshaus.");
+                say.accept("Shop nicht lesbar" + (plan.shopOnly() ? "." : " - alles aus dem Auktionshaus."));
                 startAh(mc);
             }
             case SHOP_NAV_MAIN, SHOP_NAV_CATEGORY, SHOP_BUY -> {
-                say.accept(need.name + ": Shop kam nicht weiter - versuche das Auktionshaus.");
+                say.accept(need.name + ": Shop kam nicht weiter" + (plan.shopOnly() ? "." : " - versuche das Auktionshaus."));
                 nextShopNeed(mc);
             }
             case AH_SEARCH -> {
@@ -365,7 +391,7 @@ public final class KitRun {
             categoryIndex = 0;
             if (categories.isEmpty()) {
                 record(handled);
-                say.accept("Shop ohne Kategorien - alles aus dem Auktionshaus.");
+                say.accept("Shop ohne Kategorien" + (plan.shopOnly() ? "." : " - alles aus dem Auktionshaus."));
                 startAh(mc);
                 return;
             }
@@ -408,11 +434,18 @@ public final class KitRun {
         while (++needIndex < needs.size()) {
             Need n = needs.get(needIndex);
             if (n.missing <= 0) continue;
-            ShopItem item = catalog.get(n.key);
+            if (n.any != null) {
+                n.shopKey = bestSort(n);
+                if (n.shopKey == null) {
+                    say.accept(String.format(Locale.ROOT, "%s: im Shop nichts Passendes bis %s/Stk.", n.name, Money.format(n.maxUnit)));
+                    continue;
+                }
+            }
+            ShopItem item = catalog.get(n.shopKey);
             if (item == null) continue;
             if (item.price() > n.maxUnit) {
-                say.accept(String.format(Locale.ROOT, "%s: Shop %s/Stk ueber dem Hoechstpreis %s - Auktionshaus.", n.name,
-                    Money.format(item.price()), Money.format(n.maxUnit)));
+                say.accept(String.format(Locale.ROOT, "%s: Shop %s/Stk ueber dem Hoechstpreis %s%s", n.name,
+                    Money.format(item.price()), Money.format(n.maxUnit), orAh()));
                 continue;
             }
             need = n;
@@ -424,7 +457,7 @@ public final class KitRun {
     }
 
     private void navMain(MinecraftClient mc, HandledScreen<?> handled) {
-        ShopItem item = catalog.get(need.key);
+        ShopItem item = catalog.get(need.shopKey);
         if (item.category() >= categories.size()) {
             nextShopNeed(mc);
             return;
@@ -434,11 +467,11 @@ public final class KitRun {
     }
 
     private void navCategory(MinecraftClient mc, HandledScreen<?> handled) {
-        ShopItem item = catalog.get(need.key);
+        ShopItem item = catalog.get(need.shopKey);
         Slot slot = handled.getScreenHandler().getSlot(item.slot());
-        if (!need.key.equals(ItemRecognizer.key(slot.getStack()))) {
+        if (!need.shopKey.equals(ItemRecognizer.key(slot.getStack()))) {
             record(handled);
-            say.accept(need.name + ": im Shop an anderer Stelle - Auktionshaus.");
+            say.accept(need.name + ": im Shop an anderer Stelle" + orAh());
             nextShopNeed(mc);
             return;
         }
@@ -449,7 +482,7 @@ public final class KitRun {
 
     /** "Kaufen": Menge einstellen, Gesamtpreis pruefen, kaufen. */
     private void shopBuy(MinecraftClient mc, HandledScreen<?> handled) {
-        ShopItem item = catalog.get(need.key);
+        ShopItem item = catalog.get(need.shopKey);
         Slot buy = null;
         double total = -1;
         for (Slot slot : handled.getScreenHandler().slots) {
@@ -462,7 +495,7 @@ public final class KitRun {
         }
         if (buy == null || total <= 0) {
             record(handled);
-            say.accept(need.name + ": Kaufen-Menue nicht erkannt - Auktionshaus.");
+            say.accept(need.name + ": Kaufen-Menue nicht erkannt" + orAh());
             closeAny(mc);
             nextShopNeed(mc);
             return;
@@ -472,7 +505,7 @@ public final class KitRun {
         int target = Math.min(need.missing, 64);
         if (amount != target) {
             if (++clicks > MAX_AMOUNT_CLICKS) {
-                say.accept(need.name + ": Menge laesst sich nicht einstellen - Auktionshaus.");
+                say.accept(need.name + ": Menge laesst sich nicht einstellen" + orAh());
                 closeAny(mc);
                 nextShopNeed(mc);
                 return;
@@ -486,7 +519,7 @@ public final class KitRun {
             else name = "-1";
             Slot button = findButton(handled, name);
             if (button == null) {
-                say.accept(need.name + ": Knopf \"" + name + "\" fehlt - Auktionshaus.");
+                say.accept(need.name + ": Knopf \"" + name + "\" fehlt" + orAh());
                 closeAny(mc);
                 nextShopNeed(mc);
                 return;
@@ -546,7 +579,31 @@ public final class KitRun {
 
     // ------------------------------------------------------------------ Auktionshaus
 
+    /** Beste Sorte im Shop fuer "irgendeine passende Ware": meister Wert pro Dollar, nicht ueber dem Hoechstpreis. */
+    private String bestSort(Need n) {
+        String best = null;
+        double bestScore = 0;
+        for (Map.Entry<String, ShopItem> e : catalog.entrySet()) {
+            double price = e.getValue().price();
+            if (price <= 0 || price > n.maxUnit || !n.any.accepts().test(e.getKey())) continue;
+            double score = n.any.worth().applyAsDouble(e.getKey()) / price;
+            if (score > bestScore) {
+                bestScore = score;
+                best = e.getKey();
+            }
+        }
+        return best;
+    }
+
+    private String orAh() {
+        return plan.shopOnly() ? "." : " - Auktionshaus.";
+    }
+
     private void startAh(MinecraftClient mc) {
+        if (plan.shopOnly()) {
+            afterBuying(mc);
+            return;
+        }
         needIndex = -1;
         nextAhNeed(mc);
     }
@@ -708,7 +765,7 @@ public final class KitRun {
     private void afterBuying(MinecraftClient mc) {
         closeAny(mc);
         for (Need n : needs) if (n.missing > 0) say.accept("Fehlt noch: " + n.missing + "x " + n.name);
-        if (!plan.live()) {
+        if (!plan.live() || plan.shopOnly()) {
             finish(false);
             return;
         }

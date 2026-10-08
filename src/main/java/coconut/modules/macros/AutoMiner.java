@@ -1,7 +1,11 @@
 package coconut.modules.macros;
 
+import coconut.Coconut;
 import coconut.event.EventHandler;
 import coconut.event.events.world.TickEvent;
+import coconut.market.KitEntry;
+import coconut.market.Money;
+import coconut.market.mc.KitRun;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
@@ -31,15 +35,19 @@ import net.minecraft.entity.FallingBlockEntity;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.EntityPose;
+import net.minecraft.entity.ExperienceOrbEntity;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.projectile.thrown.ExperienceBottleEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -70,7 +78,8 @@ import net.minecraft.util.math.Vec3d;
  * nach, macht er die Decke wieder zu bzw. graebt sich frei (Schaufel, falls da).
  *
  * <p>Isst von selbst und repariert die Spitzhacke (Reparatur-Verzauberung + Erfahrungsflaschen, oder
- * ein Server-Befehl). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
+ * ein Server-Befehl). Ist das Essen alle oder fehlen Flaschen zum Reparieren, kauft er im {@code /shop}
+ * nach (Ablauf wie beim Kit-Einkauf, {@link KitRun}). Der Spieler-Melder loggt aus, sobald ein anderer Spieler geladen wird, und
  * schickt "(Spieler) found by (Account)" an eine Discord-Webhook.
  */
 public class AutoMiner extends Module {
@@ -109,6 +118,12 @@ public class AutoMiner extends Module {
         .name("repair-command")
         .description("Leer: Erfahrungsflaschen werfen (Spitzhacke braucht Reparatur). Sonst dieser Befehl, z. B. /repair.")
         .defaultValue("")
+        .build());
+
+    private final Setting<Boolean> buyInShop = sgGeneral.add(new BoolSetting.Builder()
+        .name("buy-in-shop")
+        .description("Ist das Essen alle oder fehlen Erfahrungsflaschen zum Reparieren: im /shop je 64 nachkaufen. Essen nimmt er das, was am meisten satt macht pro Dollar.")
+        .defaultValue(true)
         .build());
 
     private final Setting<Boolean> detector = sgDetector.add(new BoolSetting.Builder()
@@ -164,6 +179,14 @@ public class AutoMiner extends Module {
     private static final int NO_PATH_WAIT = 60;
     /** Will er oben laufen, kommt aber so lange nicht vom Fleck: haengt fest (Blatt, Ast, Zaun). */
     private static final int WALK_STUCK = 30;
+    /** Nachkauf im /shop: so viele Stueck, hoechstens so teuer pro Stueck, Klick-Pause, nach einem Fehlschlag so lange warten (5 min). */
+    private static final int SHOP_AMOUNT = 64;
+    private static final double FOOD_MAX_PRICE = 500;
+    private static final double XP_MAX_PRICE = 500;
+    private static final int SHOP_CLICK_DELAY = 4;
+    private static final int SHOP_RETRY = 6000;
+    /** Nach dem Reparieren hoechstens so lange warten, bis alle Erfahrung eingesammelt ist. */
+    private static final int ORB_WAIT = 120;
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
     /** Damit wird hochgebaut: einfache Bloecke, die beim Graben anfallen - nichts Wertvolles, nichts, was rutscht. */
     private static final Set<Item> BUILD_BLOCKS = Set.of(Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.DEEPSLATE,
@@ -172,11 +195,13 @@ public class AutoMiner extends Module {
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    private enum State { MINE, EAT, REPAIR, ASCEND, SURFACE, DESCEND }
+    private enum State { MINE, EAT, REPAIR, SHOP, ASCEND, SURFACE, DESCEND }
 
     private State state = State.MINE;
-    /** Dahin geht es nach dem Essen/Reparieren zurueck. */
+    /** Dahin geht es nach dem Essen/Reparieren/Einkaufen zurueck. */
     private State afterBreak = State.MINE;
+    private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
+    private int shopCooldown;
     private Direction dir;
     private int laneY;
     /** Felder (Fusshoehe), die als naechstes betreten werden - nur auf Umwegen (geradeaus laeuft er durch). */
@@ -199,6 +224,9 @@ public class AutoMiner extends Module {
     private int retryPause;
     /** Fehlversuche je Block - nach 5 gilt er als nicht abbaubar und wird umgangen. */
     private final Map<BlockPos, Integer> fails = new HashMap<>();
+    /** Davon die, bei denen der Server den Block zurueckgesetzt hat - nur die zeigen eine Sperrzone an. */
+    private final Map<BlockPos, Integer> resets = new HashMap<>();
+    private int orbWait;
     /** Umweg: Stand vor der Gefahr (fuer Neuplanung), wie oft neu geplant, Seite des letzten Umwegs. */
     private BlockPos detourStand;
     private int replans;
@@ -279,17 +307,21 @@ public class AutoMiner extends Module {
         stuck = 0;
         lastFeet = feet;
         commandCooldown = 0;
+        shopCooldown = 0;
         entry = null;
         pearlWait = 0;
         pearlTries = 0;
         breaking = null;
         retryPause = 0;
         fails.clear();
+        resets.clear();
+        orbWait = 0;
         info("Grabe nach %s auf Hoehe %d (%s).", dirName(dir), laneY, crawl.get() ? "1x1, kriechend" : "2 hoch");
     }
 
     @Override
     public void onDeactivate() {
+        shopRun.abort(mc, "Auto Miner aus");
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
         // Fuer einen Server-Wechsel beim Ueberqueren merken, wo und in welcher Welt es aufhoerte
@@ -318,8 +350,16 @@ public class AutoMiner extends Module {
         }
         lastPos = mc.player.getEntityPos();
         if (commandCooldown > 0) commandCooldown--;
+        if (shopCooldown > 0) shopCooldown--;
 
         if (detector.get() && checkPlayers()) return;
+
+        // Einkauf im /shop: der Ablauf braucht die Menues, also vor dem "Fenster offen"-Halt
+        if (state == State.SHOP) {
+            shopRun.tick(mc);
+            if (!shopRun.running()) finishShopping();
+            return;
+        }
 
         if (mc.currentScreen != null) {
             releaseKeys();
@@ -336,6 +376,11 @@ public class AutoMiner extends Module {
             default -> {
                 // Essen/Reparieren nur im Stehen (nicht mitten im Sprung beim Hochbauen)
                 boolean canPause = state == State.MINE || (mc.player.isOnGround() && pillarBase == null);
+                // Essen alle / keine Flaschen zum Reparieren: im /shop nachkaufen (nur im Tunnel, nicht mitten im Perlenwurf)
+                if (state == State.MINE && pearlWait == 0 && shopCooldown == 0 && (shopFoodNeeded() || shopXpNeeded())) {
+                    startShopping();
+                    return;
+                }
                 if (canPause && needsFood()) {
                     startEating();
                     return;
@@ -479,6 +524,7 @@ public class AutoMiner extends Module {
             }
             // Schon einmal als abgebaut gesehen, jetzt wieder da: der Server hat den Versuch nicht angenommen
             if (dug.remove(cell)) {
+                resets.merge(cell.toImmutable(), 1, Integer::sum);
                 failedAttempt(cell, "Server hat den Block zurueckgesetzt");
                 return true;
             }
@@ -526,8 +572,9 @@ public class AutoMiner extends Module {
         releaseKeys();
         breaking = null;
         int n = fails.merge(cell.toImmutable(), 1, Integer::sum);
-        // Immer wieder zurueckgesetzt, genau da, wo der Tunnel weiter muss: Abbauverbot (Grenzzone) - oben drueber
-        if (n >= ZONE_FAILS && state == State.MINE && crossBorder.get() && route.isEmpty() && aheadOnLane(cell)) {
+        // Immer wieder vom Server zurueckgesetzt, genau da, wo der Tunnel weiter muss: Abbauverbot (Grenzzone) - oben drueber.
+        // Nur echte Ruecksetzer zaehlen - "dauert zu lange" kommt auch von Erfahrung, die die Spitzhacke mitten im Abbau repariert.
+        if (resets.getOrDefault(cell, 0) >= ZONE_FAILS && state == State.MINE && crossBorder.get() && route.isEmpty() && aheadOnLane(cell)) {
             startCrossing(cell);
             return;
         }
@@ -1562,13 +1609,13 @@ public class AutoMiner extends Module {
     /** Nach unten schauen und Flaschen werfen - die Spitzhacke bleibt in der Hand, damit die Erfahrung sie repariert. */
     private void repairTick() {
         ItemStack pick = mc.player.getMainHandStack();
-        if (!isPickaxe(pick) || durability(pick) >= 0.97 || --timer <= 0) {
-            state = afterBreak;
-            return;
-        }
         int xp = findXp();
-        if (xp < 0) {
-            info("Keine Erfahrungsflaschen mehr.");
+        if (!isPickaxe(pick) || durability(pick) >= 0.97 || --timer <= 0 || xp < 0) {
+            if (xp < 0 && orbWait == 0) info("Keine Erfahrungsflaschen mehr.");
+            // Erst weiter, wenn alle Erfahrung eingesammelt ist: jede Kugel repariert die Spitzhacke, das aendert sie
+            // und Minecraft faengt den Block, an dem gerade gegraben wird, von vorn an
+            if (xpFlying() && ++orbWait < ORB_WAIT) return;
+            orbWait = 0;
             state = afterBreak;
             return;
         }
@@ -1584,6 +1631,13 @@ public class AutoMiner extends Module {
             mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
             mc.player.getInventory().setSelectedSlot(pickSlot);
         }
+    }
+
+    /** Fliegen noch Flaschen oder liegen Erfahrungskugeln in der Naehe? */
+    private boolean xpFlying() {
+        var box = mc.player.getBoundingBox().expand(8);
+        return !mc.world.getEntitiesByClass(ExperienceOrbEntity.class, box, e -> true).isEmpty()
+            || !mc.world.getEntitiesByClass(ExperienceBottleEntity.class, box, e -> true).isEmpty();
     }
 
     // ------------------------------------------------------------------ Essen
@@ -1629,6 +1683,66 @@ public class AutoMiner extends Module {
         }
         mc.options.useKey.setPressed(true);
         if (!mc.player.isUsingItem()) mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+    }
+
+    // ------------------------------------------------------------------ Nachkauf im /shop
+
+    /** Hungrig und kein Essen mehr dabei? */
+    private boolean shopFoodNeeded() {
+        return buyInShop.get() && mc.player.getHungerManager().getFoodLevel() <= eatAt.get() && findFood() < 0;
+    }
+
+    /** Spitzhacke muss repariert werden (Reparatur-Verzauberung, kein Befehl), aber keine Flaschen dabei? */
+    private boolean shopXpNeeded() {
+        if (!buyInShop.get() || !repairCommand.get().isBlank() || findXp() >= 0) return false;
+        ItemStack held = mc.player.getMainHandStack();
+        if (!isPickaxe(held) || durability(held) >= repairAt.get() / 100.0 || bestPickaxe(false) >= 0) return false;
+        return held.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
+    }
+
+    private void startShopping() {
+        boolean food = shopFoodNeeded(), xp = shopXpNeeded();
+        mc.interactionManager.cancelBlockBreaking();
+        releaseKeys();
+        List<KitEntry> kit = xp ? List.of(new KitEntry(-1, "minecraft:experience_bottle", SHOP_AMOUNT, XP_MAX_PRICE)) : List.of();
+        List<KitRun.AnyOf> any = food ? List.of(new KitRun.AnyOf("Essen", AutoMiner::shopFood, AutoMiner::foodWorth, SHOP_AMOUNT, FOOD_MAX_PRICE)) : List.of();
+        info("%s alle - kaufe im /shop nach.", food && xp ? "Essen und Erfahrungsflaschen" : food ? "Essen" : "Erfahrungsflaschen");
+        afterBreak = state;
+        state = State.SHOP;
+        shopRun.start(mc, new KitRun.Plan(kit, any, true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), true));
+        if (!shopRun.running()) finishShopping();
+    }
+
+    private void finishShopping() {
+        state = afterBreak;
+        if (shopRun.spent() > 0) info("Im Shop ausgegeben: %s.", Money.format(shopRun.spent()));
+        // Hat nicht geklappt (kein Geld, Inventar voll, Shop anders): erst in 5 min wieder versuchen
+        if (shopFoodNeeded() || shopXpNeeded()) {
+            shopCooldown = SHOP_RETRY;
+            info("Nachkauf hat nicht geklappt - neuer Versuch in 5 min.");
+        }
+    }
+
+    private void shopSay(String line) {
+        info("%s", line.startsWith("Shop") ? line : "Shop: " + line);
+    }
+
+    /** Essen aus dem Shop: alles, was er auch isst (kein Gammelfleisch, keine Goldaepfel ...). */
+    private static boolean shopFood(String key) {
+        Item item = itemOf(key);
+        return item != null && goodFood(new ItemStack(item));
+    }
+
+    /** Wie satt ein Stueck macht: Hunger + Saettigung. */
+    private static double foodWorth(String key) {
+        Item item = itemOf(key);
+        var food = item == null ? null : item.getComponents().get(DataComponentTypes.FOOD);
+        return food == null ? 0 : food.nutrition() + food.saturation();
+    }
+
+    private static Item itemOf(String key) {
+        Identifier id = Identifier.tryParse(key);
+        return id != null && Registries.ITEM.containsId(id) ? Registries.ITEM.get(id) : null;
     }
 
     // ------------------------------------------------------------------ Spieler-Melder
