@@ -63,7 +63,12 @@ import org.lwjgl.glfw.GLFW;
  * wieder in der Schlange ({@code requeue-on-esc}).
  */
 public class AutoInvsee extends Module {
-    private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_]{3,16}");
+    /** Spielername - Bedrock-Spieler (Geyser/Floodgate) haben einen Punkt davor, der gehoert dazu. */
+    private static final Pattern NAME = Pattern.compile("\\.?[A-Za-z0-9_]{3,16}");
+
+    /** Standardmuster der Queue-Meldung; das alte ohne Punkt vor dem Namen wird automatisch ersetzt. */
+    private static final String QUEUE_PATTERN = "(?i)gegner gefunden:?\\s+(\\.?\\w{3,16})";
+    private static final String OLD_QUEUE_PATTERN = "(?i)gegner gefunden:?\\s+(\\w{3,16})";
 
     /** Alte Farbcodes, die manche Plugins noch in den Text schreiben. */
     private static final Pattern LEGACY_CODES = Pattern.compile("\u00a7.");
@@ -143,7 +148,7 @@ public class AutoInvsee extends Module {
     private final Setting<String> queuePattern = sgAdvanced.add(new StringSetting.Builder()
         .name("queue-pattern")
         .description("Muster der Server-Meldung; die Klammer ist der Spielername. Standard passt auf \"Gegner gefunden: Name.\"")
-        .defaultValue("(?i)gegner gefunden:?\\s+(\\w{3,16})")
+        .defaultValue(QUEUE_PATTERN)
         .visible(queueEnabled::get)
         .build());
 
@@ -222,6 +227,13 @@ public class AutoInvsee extends Module {
     /** Das offene Menue aus der Queue, sonst {@code null}. */
     private Screen queueMenu;
 
+    /** Das zuletzt per /invsee geoeffnete Menue und fuer wen. */
+    private Screen openMenu;
+    private String menuFor;
+
+    /** Namen, deren Menue schon offen war und wieder zu ist - kommt derselbe Gegner erneut, ist das ein neues Match. */
+    private final Set<String> handled = new HashSet<>();
+
     /** Wann das Modul zuletzt (auch durch einen Weltwechsel) aus ging. */
     private long deactivatedAt;
 
@@ -247,6 +259,7 @@ public class AutoInvsee extends Module {
 
         pending.clear();
         fromMessage.clear();
+        handled.clear();
         fromQueue.clear();
         current = null;
         retrying = null;
@@ -319,13 +332,14 @@ public class AutoInvsee extends Module {
         if (queueEnabled.get()) {
             Matcher matcher = matcher(text);
             if (matcher != null && matcher.find()) {
-                String name = matcher.group(1);
+                String name = withDot(text, matcher);
                 long now = System.currentTimeMillis();
 
                 // Jede Queue-Meldung ist ein neuer Gegner, auch wenn man ihn schon mal hatte -
-                // nur dieselbe Zeile mehrfach hintereinander (Actionbar, Countdown) zaehlt einmal
+                // nur dieselbe Zeile mehrfach hintereinander (Actionbar, Countdown) zaehlt einmal.
+                // War sein Menue schon offen und ist wieder zu, ist es ein neues Match (gleicher Gegner nochmal).
                 Long last = fromMessage.put(key(name), now);
-                if (last == null || now - last >= QUEUE_REPEAT_MS) {
+                if (last == null || now - last >= QUEUE_REPEAT_MS || handled.remove(key(name))) {
                     fromQueue.add(name);
                     queue(name);
                 }
@@ -385,6 +399,17 @@ public class AutoInvsee extends Module {
         }
     }
 
+    /**
+     * Der Name aus der Queue-Meldung - mit dem Punkt der Bedrock-Spieler, auch wenn ein eigenes
+     * (altes) Muster ihn nicht mitfaengt.
+     */
+    private static String withDot(String text, Matcher matcher) {
+        String name = matcher.group(1);
+        int start = matcher.start(1);
+        if (!name.startsWith(".") && start > 0 && text.charAt(start - 1) == '.') name = "." + name;
+        return name;
+    }
+
     /** Die Namen einer Seite: alles vor dem letzten Doppelpunkt, am Kaufmanns-Und geteilt. */
     private static List<String> namesIn(String side) {
         int colon = side.lastIndexOf(':');
@@ -407,6 +432,8 @@ public class AutoInvsee extends Module {
         if (!(event.screen instanceof HandledScreen<?>)) return;
         if (event.screen instanceof InventoryScreen || event.screen instanceof CreativeInventoryScreen) return;
 
+        menuFor = current;
+        openMenu = event.screen;
         finish();
 
         if (menuWait > 0) {
@@ -441,6 +468,12 @@ public class AutoInvsee extends Module {
         }
 
         if (menuWait > 0) menuWait--;
+        // Menue wieder zu: kommt derselbe Gegner gleich nochmal aus der Queue, wird er neu angeschaut
+        if (openMenu != null && mc.currentScreen != openMenu) {
+            if (menuFor != null) handled.add(key(menuFor));
+            openMenu = null;
+            menuFor = null;
+        }
         // Anders geschlossen (E-Taste, Server) - dann ist es auch kein Queue-Menue mehr
         if (queueMenu != null && mc.currentScreen != queueMenu) queueMenu = null;
 
@@ -521,8 +554,11 @@ public class AutoInvsee extends Module {
     }
 
     private Matcher matcher(String text) {
+        String pattern = queuePattern.get();
+        // Altes Standardmuster (gespeichert) kennt den Punkt der Bedrock-Spieler nicht - durch das neue ersetzen
+        if (pattern.equals(OLD_QUEUE_PATTERN)) pattern = QUEUE_PATTERN;
         try {
-            return Pattern.compile(queuePattern.get()).matcher(text);
+            return Pattern.compile(pattern).matcher(text);
         } catch (PatternSyntaxException e) {
             return null;
         }
