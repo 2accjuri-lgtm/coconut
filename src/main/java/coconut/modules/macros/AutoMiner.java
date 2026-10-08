@@ -7,6 +7,7 @@ import coconut.event.events.world.TickEvent;
 import coconut.market.KitEntry;
 import coconut.market.Money;
 import coconut.market.mc.KitRun;
+import coconut.market.mc.SellRun;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
@@ -39,6 +40,7 @@ import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.EntityPose;
 import net.minecraft.entity.ExperienceOrbEntity;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.entity.projectile.thrown.ExperienceBottleEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -85,7 +87,8 @@ import net.minecraft.util.math.Vec3d;
  * <p>Isst von selbst und repariert die Spitzhacke (Reparatur-Verzauberung + Erfahrungsflaschen, oder
  * ein Server-Befehl). Ist das Essen alle oder fehlen Flaschen zum Reparieren, kauft er im {@code /shop}
  * nach (Ablauf wie beim Kit-Einkauf, {@link KitRun}), ebenso Enderperlen (fuer den Einstieg in den
- * 1x1-Gang) und ein Totem, falls keins da ist.
+ * 1x1-Gang) und ein Totem, falls keins da ist. Ist das Inventar voll oder fuer den Nachkauf zu wenig frei,
+ * verkauft er vorher alles Unnoetige per {@code /sell} ({@link SellRun}) - das macht Platz und bringt das Geld.
  *
  * <p>Bleibt an, bis du es selbst ausschaltest - auch ueber einen Kick und Reconnect: steht man danach
  * wieder an der alten Stelle, geht es dort weiter; sonst wartet er, bis man dort ist (oder du ihn aus-
@@ -133,6 +136,12 @@ public class AutoMiner extends Module {
     private final Setting<Boolean> buyInShop = sgGeneral.add(new BoolSetting.Builder()
         .name("buy-in-shop")
         .description("Im /shop nachkaufen, wenn es fehlt: Essen und Erfahrungsflaschen (je 64), Enderperlen (fuer den Einstieg in den 1x1-Gang) und ein Totem. Essen nimmt er das, was am meisten satt macht pro Dollar.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Boolean> sellWhenFull = sgGeneral.add(new BoolSetting.Builder()
+        .name("sell-when-full")
+        .description("Inventar voll oder kein Platz fuer den Nachkauf: alles Unnoetige per /sell verkaufen (Geld fuer Erfahrungsflaschen & Co.). Bleibt: Werkzeug, Ruestung, Essen, Erfahrungsflaschen, Perlen, Totems, Shulkerkisten, Verzaubertes, Umbenanntes und ein Stapel Bruchstein o. ae. zum Hochbauen.")
         .defaultValue(true)
         .build());
 
@@ -201,6 +210,13 @@ public class AutoMiner extends Module {
     private static final double XP_MAX_PRICE = 500;
     private static final int SHOP_CLICK_DELAY = 4;
     private static final int SHOP_RETRY = 6000;
+    /** /sell: Klick-Pause; nach einem Verkauf so lange Ruhe (10 s), ohne Verkaufsfenster so lange (5 min). */
+    private static final int SELL_CLICK_DELAY = 2;
+    private static final int SELL_GAP = 200;
+    private static final int SELL_RETRY = 6000;
+    /** Nie verkaufen (zusaetzlich zu Werkzeug, Ruestung, Essen, Verzaubertem ...). */
+    private static final Set<Item> SELL_KEEP = Set.of(Items.EXPERIENCE_BOTTLE, Items.ENDER_PEARL, Items.TOTEM_OF_UNDYING,
+        Items.ENCHANTED_BOOK, Items.TORCH, Items.BUCKET, Items.WATER_BUCKET, Items.LAVA_BUCKET);
     /** Nach dem Reparieren hoechstens so lange warten, bis alle Erfahrung eingesammelt ist. */
     private static final int ORB_WAIT = 120;
     private static final int PEARL_STOCK = 8;
@@ -222,13 +238,17 @@ public class AutoMiner extends Module {
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    private enum State { MINE, EAT, REPAIR, SHOP, ASCEND, SURFACE, DESCEND }
+    private enum State { MINE, EAT, REPAIR, SHOP, SELL, ASCEND, SURFACE, DESCEND }
 
     private State state = State.MINE;
     /** Dahin geht es nach dem Essen/Reparieren/Einkaufen zurueck. */
     private State afterBreak = State.MINE;
     private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
     private int shopCooldown;
+    private final SellRun sellRun = new SellRun();
+    private int sellCooldown;
+    /** Sorten, die /sell nicht nahm - nicht nochmal hineinlegen (bis zum naechsten Einschalten). */
+    private final Set<Item> sellRefused = new HashSet<>();
     private Direction dir;
     private int laneY;
     /** Felder (Fusshoehe), die als naechstes betreten werden - nur auf Umwegen (geradeaus laeuft er durch). */
@@ -394,6 +414,8 @@ public class AutoMiner extends Module {
         lastFeet = feet;
         commandCooldown = 0;
         shopCooldown = 0;
+        sellCooldown = 0;
+        sellRefused.clear();
         entry = null;
         pearlWait = 0;
         pearlTries = 0;
@@ -408,6 +430,7 @@ public class AutoMiner extends Module {
     @Override
     public void onDeactivate() {
         shopRun.abort(mc, "Auto Miner aus");
+        sellRun.abort(mc);
         head.reset();
         // Nicht von Hand ausgeschaltet (Verbindung weg, Welt gewechselt): merken, wo es aufhoerte
         if (!manualOff && dir != null) {
@@ -446,7 +469,7 @@ public class AutoMiner extends Module {
         replanAfterRoute = false;
         retreating = false;
         hazardOverride = null;
-        if (state == State.EAT || state == State.REPAIR || state == State.SHOP) state = afterBreak;
+        if (state == State.EAT || state == State.REPAIR || state == State.SHOP || state == State.SELL) state = afterBreak;
         head.reset();
         settleTicks = RESUME_SETTLE;
         info("Reconnect - mache nach %s auf Hoehe %d weiter.", dirName(dir), laneY);
@@ -474,8 +497,16 @@ public class AutoMiner extends Module {
         head.update(mc.player);
         if (commandCooldown > 0) commandCooldown--;
         if (shopCooldown > 0) shopCooldown--;
+        if (sellCooldown > 0) sellCooldown--;
 
         if (detector.get() && checkPlayers()) return;
+
+        // Verkauf per /sell: braucht das Verkaufsfenster, also ebenfalls vor dem "Fenster offen"-Halt
+        if (state == State.SELL) {
+            sellRun.tick(mc);
+            if (!sellRun.running()) finishSelling();
+            return;
+        }
 
         // Einkauf im /shop: der Ablauf braucht die Menues, also vor dem "Fenster offen"-Halt
         if (state == State.SHOP) {
@@ -511,6 +542,11 @@ public class AutoMiner extends Module {
             default -> {
                 // Essen/Reparieren nur im Stehen (nicht mitten im Sprung beim Hochbauen)
                 boolean canPause = state == State.MINE || (mc.player.isOnGround() && pillarBase == null);
+                // Kein Platz (Inventar voll, oder zu wenig frei fuer den Nachkauf): erst Unnoetiges per /sell verkaufen
+                if (state == State.MINE && pearlWait == 0 && sellCooldown == 0 && sellWhenFull.get() && needsRoom() && hasSellable()) {
+                    startSelling();
+                    return;
+                }
                 // Essen alle / keine Flaschen zum Reparieren: im /shop nachkaufen (nur im Tunnel, nicht mitten im Perlenwurf)
                 if (state == State.MINE && pearlWait == 0 && shopCooldown == 0 && shopNeeded()) {
                     startShopping();
@@ -2010,6 +2046,86 @@ public class AutoMiner extends Module {
     private static Item itemOf(String key) {
         Identifier id = Identifier.tryParse(key);
         return id != null && Registries.ITEM.containsId(id) ? Registries.ITEM.get(id) : null;
+    }
+
+    // ------------------------------------------------------------------ Verkauf per /sell
+
+    private int freeSlots() {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isEmpty()) n++;
+        return n;
+    }
+
+    /** So viele freie Plaetze braucht der anstehende Nachkauf (einer Reserve, weil der Shop beim Kaufen umraeumt). */
+    private int shopSlotsNeeded() {
+        int n = 1;
+        if (shopFoodNeeded()) n++;
+        if (shopXpNeeded()) n++;
+        if (shopPearlNeeded()) n++;
+        if (shopTotemNeeded()) n += TOTEM_STOCK;
+        return n;
+    }
+
+    /** Inventar voll (Drops blieben liegen) oder fuer den faelligen Nachkauf zu wenig frei? */
+    private boolean needsRoom() {
+        int free = freeSlots();
+        return free == 0 || (buyInShop.get() && shopCooldown == 0 && shopNeeded() && free < shopSlotsNeeded());
+    }
+
+    private boolean hasSellable() {
+        PlayerInventory inv = mc.player.getInventory();
+        for (int i = 0; i < 36; i++) if (sellable(inv, i)) return true;
+        return false;
+    }
+
+    /**
+     * Darf der Stapel auf Platz {@code i} per /sell weg? Nein bei: gehaltenem Platz, Werkzeug/Waffe (alles mit Haltbarkeit),
+     * Ruestung und Anziehbarem, Essen, Erfahrungsflaschen, Perlen, Totems, Fackeln, Eimern, Shulkerkisten, Verzaubertem,
+     * Umbenanntem, dem groessten Stapel Baublock (Hochbauen an der Grenze) und dem, was /sell schon einmal nicht nahm.
+     */
+    private boolean sellable(PlayerInventory inv, int i) {
+        ItemStack s = inv.getStack(i);
+        if (s.isEmpty() || i == inv.getSelectedSlot() || sellRefused.contains(s.getItem()) || SELL_KEEP.contains(s.getItem())) return false;
+        if (s.isDamageable() || s.contains(DataComponentTypes.TOOL) || s.contains(DataComponentTypes.EQUIPPABLE)) return false;
+        if (s.get(DataComponentTypes.FOOD) != null || s.hasEnchantments() || s.contains(DataComponentTypes.CUSTOM_NAME)) return false;
+        if (net.minecraft.block.Block.getBlockFromItem(s.getItem()) instanceof net.minecraft.block.ShulkerBoxBlock) return false;
+        return !BUILD_BLOCKS.contains(s.getItem()) || i != largestBuildStack(inv);
+    }
+
+    private static int largestBuildStack(PlayerInventory inv) {
+        int best = -1, count = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (BUILD_BLOCKS.contains(s.getItem()) && s.getCount() > count) { best = i; count = s.getCount(); }
+        }
+        return best;
+    }
+
+    private void startSelling() {
+        mc.interactionManager.cancelBlockBreaking();
+        releaseKeys();
+        info(freeSlots() == 0 ? "Inventar voll - verkaufe Unnoetiges per /sell." : "Zu wenig Platz fuer den Nachkauf - verkaufe Unnoetiges per /sell.");
+        afterBreak = state;
+        state = State.SELL;
+        sellRun.start(mc, this::sellable, SELL_CLICK_DELAY);
+        if (!sellRun.running()) finishSelling();
+    }
+
+    private void finishSelling() {
+        state = afterBreak;
+        if (sellRun.noWindow()) {
+            sellCooldown = SELL_RETRY;
+            info("/sell oeffnet kein Fenster - neuer Versuch in 5 min.");
+            return;
+        }
+        sellRefused.addAll(sellRun.refused());
+        sellCooldown = SELL_GAP;
+        if (sellRun.sold() > 0) {
+            info("Per /sell verkauft: %d Teile.", sellRun.sold());
+            shopCooldown = 0; // jetzt mit Platz und Geld gleich nochmal nachkaufen
+        } else {
+            info("/sell hat nichts genommen.");
+        }
     }
 
     // ------------------------------------------------------------------ Spieler-Melder
