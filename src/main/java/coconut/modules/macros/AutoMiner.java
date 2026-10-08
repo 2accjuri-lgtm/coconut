@@ -4,6 +4,7 @@ import coconut.Coconut;
 import coconut.event.EventHandler;
 import coconut.event.events.render.Render3DEvent;
 import coconut.event.events.world.TickEvent;
+import coconut.iface.IClientPlayerInteractionManager;
 import coconut.market.KitEntry;
 import coconut.market.Money;
 import coconut.market.mc.KitRun;
@@ -45,6 +46,7 @@ import net.minecraft.entity.projectile.thrown.ExperienceBottleEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
@@ -209,7 +211,9 @@ public class AutoMiner extends Module {
     private static final double FOOD_MAX_PRICE = 500;
     private static final double XP_MAX_PRICE = 500;
     private static final int SHOP_CLICK_DELAY = 4;
-    private static final int SHOP_RETRY = 6000;
+    private static final int SHOP_RETRY = 2400;
+    /** Zwischen zwei Shop-Gaengen mindestens so viel Ruhe (Ticks). */
+    private static final int SHOP_GAP = 100;
     /** /sell: Klick-Pause; nach einem Verkauf so lange Ruhe (10 s), ohne Verkaufsfenster so lange (5 min). */
     private static final int SELL_CLICK_DELAY = 2;
     private static final int SELL_GAP = 200;
@@ -224,8 +228,10 @@ public class AutoMiner extends Module {
     private static final double PEARL_MAX_PRICE = 1000;
     private static final double TOTEM_MAX_PRICE = 1000;
     /** Sackgasse: so viele Felder auf einmal zurueck, so oft hintereinander. */
-    private static final int RETREAT_STEP = 4;
-    private static final int MAX_RETREATS = 3;
+    private static final int RETREAT_STEP = 5;
+    private static final int MAX_RETREATS = 5;
+    /** So viele zuletzt betretene Felder werden fuer den Rueckzug gemerkt. */
+    private static final int TRAIL_LENGTH = 64;
     /** Nach einem Reconnect: so nah an der alten Stelle geht es dort weiter (Bloecke), so lange erst warten (Ticks). */
     private static final double RESUME_RADIUS = 10;
     private static final int RESUME_SETTLE = 40;
@@ -245,6 +251,14 @@ public class AutoMiner extends Module {
     private State afterBreak = State.MINE;
     private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
     private int shopCooldown;
+    /** Sperre je Ware nach einem fehlgeschlagenen Nachkauf - die anderen Waren werden trotzdem gekauft. */
+    private final Map<String, Integer> needCooldown = new HashMap<>();
+    /** Reparieren in der Nebenhand: aus welchem Schnellleisten-Platz die Spitzhacke kam (-1 = nicht getauscht), Tausch-Schritte. */
+    private int repairSwapSlot = -1;
+    private boolean xpEmptyTold;
+    private int swapStage;
+    /** Zuletzt betretene Felder auf der Tunnelhoehe - der Rueckzug aus einer Sackgasse laeuft sie zurueck. */
+    private final ArrayDeque<BlockPos> trail = new ArrayDeque<>();
     private final SellRun sellRun = new SellRun();
     private int sellCooldown;
     /** Sorten, die /sell nicht nahm - nicht nochmal hineinlegen (bis zum naechsten Einschalten). */
@@ -415,6 +429,10 @@ public class AutoMiner extends Module {
         commandCooldown = 0;
         shopCooldown = 0;
         sellCooldown = 0;
+        needCooldown.clear();
+        trail.clear();
+        repairSwapSlot = -1;
+        swapStage = 0;
         sellRefused.clear();
         entry = null;
         pearlWait = 0;
@@ -497,6 +515,7 @@ public class AutoMiner extends Module {
         head.update(mc.player);
         if (commandCooldown > 0) commandCooldown--;
         if (shopCooldown > 0) shopCooldown--;
+        needCooldown.replaceAll((k, v) -> Math.max(0, v - 1));
         if (sellCooldown > 0) sellCooldown--;
 
         if (detector.get() && checkPlayers()) return;
@@ -547,8 +566,9 @@ public class AutoMiner extends Module {
                     startSelling();
                     return;
                 }
-                // Essen alle / keine Flaschen zum Reparieren: im /shop nachkaufen (nur im Tunnel, nicht mitten im Perlenwurf)
-                if (state == State.MINE && pearlWait == 0 && shopCooldown == 0 && shopNeeded()) {
+                // Essen alle / keine Flaschen zum Reparieren: im /shop nachkaufen - auch mitten im Lauf (beim Hochbauen,
+                // oben, beim Runtergraben), nur nicht mitten im Sprung oder Perlenwurf
+                if (canPause && pearlWait == 0 && shopCooldown == 0 && shopNeeded()) {
                     startShopping();
                     return;
                 }
@@ -588,6 +608,11 @@ public class AutoMiner extends Module {
         } else {
             stuck = 0;
             lastFeet = feet;
+            // Spur fuer den Rueckzug aus einer Sackgasse (beim Rueckzug selbst nicht - der laeuft sie ja zurueck)
+            if (!retreating && (trail.isEmpty() || !trail.peekLast().equals(feet))) {
+                trail.addLast(feet);
+                while (trail.size() > TRAIL_LENGTH) trail.removeFirst();
+            }
         }
 
         if (crawl.get() && !crawling()) {
@@ -750,6 +775,13 @@ public class AutoMiner extends Module {
                 return true;
             }
             if (!selectTool(s)) {
+                // Nur noch eine abgenutzte Spitzhacke mit Reparatur: auf den Nachkauf der Flaschen warten statt aufzuhoeren
+                if (buyInShop.get() && repairCommand.get().isBlank() && mendingLowPick() >= 0) {
+                    releaseKeys();
+                    if (stuck % 200 == 0) info("Spitzhacke fast kaputt - warte auf Erfahrungsflaschen aus dem Shop.");
+                    stuck = 0;
+                    return true;
+                }
                 stop("Keine brauchbare Spitzhacke mehr.");
                 return true;
             }
@@ -881,6 +913,14 @@ public class AutoMiner extends Module {
                 return;
             }
             if (findPearl() < 0) {
+                // Der Nachkauf holt welche - so lange warten statt aufzuhoeren
+                if (buyInShop.get()) {
+                    entry = null;
+                    releaseKeys();
+                    if (stuck % 200 == 0) info("Keine Enderperle fuer den Einstieg - warte auf den Nachkauf.");
+                    stuck = 0;
+                    return;
+                }
                 stop("Keine Enderperle fuer den Einstieg in den 1x1-Gang.");
                 return;
             }
@@ -1027,12 +1067,24 @@ public class AutoMiner extends Module {
      */
     private boolean retreat(int hazardA) {
         if (retreats >= MAX_RETREATS) return false;
+        // Den eigenen Weg zurueck (auch um Ecken, wenn er von einem Umweg kam) - nicht stur geradeaus
         BlockPos here = laneFeet();
+        while (!trail.isEmpty() && trail.peekLast().equals(here)) trail.removeLast();
         List<BlockPos> path = new ArrayList<>();
-        for (int k = 1; k <= RETREAT_STEP; k++) {
-            BlockPos b = here.offset(dir.getOpposite(), k);
-            if (!open(cells(b))) break;
-            path.add(b);
+        BlockPos last = here;
+        while (path.size() < RETREAT_STEP && !trail.isEmpty()) {
+            BlockPos b = trail.peekLast();
+            if (b.getManhattanDistance(last) != 1 || !open(cells(b))) break;
+            path.add(trail.removeLast());
+            last = b;
+        }
+        if (path.isEmpty()) {
+            // Keine Spur (gerade erst gestartet): geradeaus zurueck durch den eigenen Gang
+            for (int k = 1; k <= RETREAT_STEP; k++) {
+                BlockPos b = here.offset(dir.getOpposite(), k);
+                if (!open(cells(b))) break;
+                path.add(b);
+            }
         }
         if (path.size() < 2) return false;
         retreats++;
@@ -1844,11 +1896,44 @@ public class AutoMiner extends Module {
     }
 
     private boolean needsRepair() {
-        ItemStack held = mc.player.getMainHandStack();
-        if (!isPickaxe(held) || durability(held) >= repairAt.get() / 100.0) return false;
-        // Eine andere gute Spitzhacke? Dann einfach die nehmen
-        if (bestPickaxe(false) >= 0) return false;
-        return canRepair(held);
+        if (!repairCommand.get().isBlank()) {
+            ItemStack held = mc.player.getMainHandStack();
+            if (!isPickaxe(held) || durability(held) >= repairAt.get() / 100.0) return false;
+            // Eine andere gute Spitzhacke? Dann einfach die nehmen
+            if (bestPickaxe(false) >= 0) return false;
+            return canRepair(held);
+        }
+        return mendingLowPick() >= 0 && findXp() >= 0;
+    }
+
+    /**
+     * Die Spitzhacke, die repariert werden muss: mit Reparatur-Verzauberung, unter repair-at, und es gibt keine
+     * andere gute. Gesucht im ganzen Inventar samt Nebenhand - nicht nur in der Hand.
+     * @return Inventarplatz oder -1
+     */
+    private int mendingLowPick() {
+        if (bestPickaxe(false) >= 0) return -1;
+        int best = -1;
+        double lowest = 2;
+        for (int i = 0; i <= KitEntry.OFFHAND; i++) {
+            ItemStack s = mc.player.getInventory().getStack(i);
+            if (!isPickaxe(s) || durability(s) >= repairAt.get() / 100.0 || !hasMending(s)) continue;
+            if (durability(s) < lowest) {
+                lowest = durability(s);
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private static boolean hasMending(ItemStack s) {
+        return s.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
+    }
+
+    /** Taste F: Hand und Nebenhand tauschen (wie Vanilla, ohne Inventar-Klick). */
+    private void swapHands() {
+        ((IClientPlayerInteractionManager) mc.interactionManager).coconut$syncSelected();
+        mc.getNetworkHandler().sendPacket(new PlayerActionC2SPacket(PlayerActionC2SPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ORIGIN, Direction.DOWN));
     }
 
     private boolean canRepair(ItemStack pick) {
@@ -1873,36 +1958,73 @@ public class AutoMiner extends Module {
             info("Spitzhacke: /%s", cmd);
             return;
         }
-        info("Repariere die Spitzhacke mit Erfahrungsflaschen.");
+        info("Repariere die Spitzhacke mit Erfahrungsflaschen (Spitzhacke in der Nebenhand).");
         afterBreak = state;
         state = State.REPAIR;
         timer = REPAIR_TIMEOUT;
+        // Spitzhacke in die Nebenhand: dann bleiben die Flaschen in der Hand, die Erfahrung repariert sie trotzdem
+        repairSwapSlot = -1;
+        swapStage = 0;
+        xpEmptyTold = false;
+        int pick = mendingLowPick();
+        if (pick >= 0 && pick != KitEntry.OFFHAND) {
+            if (pick >= 9) {
+                int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+                InvUtils.move().from(pick).toHotbar(spare);
+                pick = spare;
+            }
+            mc.player.getInventory().setSelectedSlot(pick);
+            swapHands();
+            repairSwapSlot = pick;
+            swapStage = 4; // kurz warten, bis der Server getauscht hat
+        }
     }
 
-    /** Nach unten schauen und Flaschen werfen - die Spitzhacke bleibt in der Hand, damit die Erfahrung sie repariert. */
+    /**
+     * Nach unten schauen und Flaschen werfen. Die Spitzhacke liegt dabei in der Nebenhand (die Erfahrung repariert
+     * sie dort); klappte der Tausch nicht, bleibt sie in der Hand und es wird fuer jeden Wurf kurz gewechselt.
+     */
     private void repairTick() {
-        ItemStack pick = mc.player.getMainHandStack();
+        if (swapStage > 0) {
+            swapStage--;
+            return;
+        }
+        boolean inOffhand = isPickaxe(mc.player.getOffHandStack());
+        ItemStack pick = inOffhand ? mc.player.getOffHandStack() : mc.player.getMainHandStack();
         int xp = findXp();
         if (!isPickaxe(pick) || durability(pick) >= 0.97 || --timer <= 0 || xp < 0) {
-            if (xp < 0 && orbWait == 0) info("Keine Erfahrungsflaschen mehr.");
+            if (xp < 0 && !xpEmptyTold) {
+                xpEmptyTold = true;
+                info("Keine Erfahrungsflaschen mehr.");
+            }
             // Erst weiter, wenn alle Erfahrung eingesammelt ist: jede Kugel repariert die Spitzhacke, das aendert sie
             // und Minecraft faengt den Block, an dem gerade gegraben wird, von vorn an
             if (xpFlying() && ++orbWait < ORB_WAIT) return;
             orbWait = 0;
+            // Spitzhacke zurueck in die Hand (auf ihren alten Platz), die Nebenhand bekommt wieder, was vorher drin war
+            if (repairSwapSlot >= 0) {
+                mc.player.getInventory().setSelectedSlot(repairSwapSlot);
+                swapHands();
+                repairSwapSlot = -1;
+                swapStage = 4;
+                return;
+            }
             state = afterBreak;
             return;
         }
-        int pickSlot = mc.player.getInventory().getSelectedSlot();
+        int keep = inOffhand ? repairSwapSlot : mc.player.getInventory().getSelectedSlot();
         if (xp >= 9) {
-            int spare = pickSlot == 8 ? 7 : 8;
+            int spare = 8;
+            while (spare == keep || spare == mc.player.getInventory().getSelectedSlot() && !inOffhand) spare--;
             InvUtils.move().from(xp).toHotbar(spare);
             xp = spare;
         }
         head.pitch(90);
         if (mc.player.getPitch() >= 80 && timer % 2 == 0) {
+            int before = mc.player.getInventory().getSelectedSlot();
             mc.player.getInventory().setSelectedSlot(xp);
             mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
-            mc.player.getInventory().setSelectedSlot(pickSlot);
+            if (!inOffhand) mc.player.getInventory().setSelectedSlot(before);
         }
     }
 
@@ -1965,12 +2087,14 @@ public class AutoMiner extends Module {
         return buyInShop.get() && mc.player.getHungerManager().getFoodLevel() <= eatAt.get() && findFood() < 0;
     }
 
-    /** Spitzhacke muss repariert werden (Reparatur-Verzauberung, kein Befehl), aber keine Flaschen dabei? */
+    /** Eine Spitzhacke (irgendwo im Inventar) muss repariert werden (Reparatur-Verzauberung, kein Befehl), aber keine Flaschen dabei? */
     private boolean shopXpNeeded() {
-        if (!buyInShop.get() || !repairCommand.get().isBlank() || findXp() >= 0) return false;
-        ItemStack held = mc.player.getMainHandStack();
-        if (!isPickaxe(held) || durability(held) >= repairAt.get() / 100.0 || bestPickaxe(false) >= 0) return false;
-        return held.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
+        return buyInShop.get() && repairCommand.get().isBlank() && findXp() < 0 && mendingLowPick() >= 0;
+    }
+
+    /** Faellig und nicht gerade nach einem Fehlschlag gesperrt? */
+    private boolean due(String ware, boolean needed) {
+        return needed && needCooldown.getOrDefault(ware, 0) == 0;
     }
 
     /** Keine Enderperle fuer den Einstieg in den 1x1-Gang? (Beim Kriechen wird keine gebraucht.) */
@@ -1986,11 +2110,12 @@ public class AutoMiner extends Module {
     }
 
     private boolean shopNeeded() {
-        return shopFoodNeeded() || shopXpNeeded() || shopPearlNeeded() || shopTotemNeeded();
+        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("pearl", shopPearlNeeded()) || due("totem", shopTotemNeeded());
     }
 
     private void startShopping() {
-        boolean food = shopFoodNeeded(), xp = shopXpNeeded(), pearl = shopPearlNeeded(), totem = shopTotemNeeded();
+        boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), pearl = due("pearl", shopPearlNeeded()),
+            totem = due("totem", shopTotemNeeded());
         mc.interactionManager.cancelBlockBreaking();
         releaseKeys();
         List<KitEntry> kit = new ArrayList<>();
@@ -2019,11 +2144,15 @@ public class AutoMiner extends Module {
     private void finishShopping() {
         state = afterBreak;
         if (shopRun.spent() > 0) info("Im Shop ausgegeben: %s.", Money.format(shopRun.spent()));
-        // Hat nicht geklappt (kein Geld, Inventar voll, Shop anders): erst in 5 min wieder versuchen
-        if (shopNeeded()) {
-            shopCooldown = SHOP_RETRY;
-            info("Nachkauf hat nicht geklappt - neuer Versuch in 5 min.");
-        }
+        shopCooldown = SHOP_GAP;
+        // Was nicht geklappt hat (kein Geld, ausverkauft, Shop anders), erst in 2 min wieder versuchen - nur diese Ware
+        List<String> failed = new ArrayList<>();
+        if (due("food", shopFoodNeeded())) failed.add("food");
+        if (due("xp", shopXpNeeded())) failed.add("xp");
+        if (due("pearl", shopPearlNeeded())) failed.add("pearl");
+        if (due("totem", shopTotemNeeded())) failed.add("totem");
+        for (String w : failed) needCooldown.put(w, SHOP_RETRY);
+        if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
     }
 
     private void shopSay(String line) {
@@ -2123,6 +2252,7 @@ public class AutoMiner extends Module {
         if (sellRun.sold() > 0) {
             info("Per /sell verkauft: %d Teile.", sellRun.sold());
             shopCooldown = 0; // jetzt mit Platz und Geld gleich nochmal nachkaufen
+            needCooldown.clear();
         } else {
             info("/sell hat nichts genommen.");
         }
