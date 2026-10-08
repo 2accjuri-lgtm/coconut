@@ -6,7 +6,7 @@ import net.minecraft.util.math.Vec3d;
 
 /**
  * Weiche Kopfbewegung fuer Makros: statt den Blick hart zu setzen, dreht er Stueck fuer Stueck zum
- * Ziel - ueber denselben Weg wie die Maus, so bleiben Kamera und Bewegung glatt. Grosse Winkel
+ * Ziel - wie bei der Maus, so bleiben Kamera und Bewegung glatt. Grosse Winkel
  * schnell, zum Ende hin sanft. {@link #update} so oft wie moeglich aufrufen (jedes Bild und jeden
  * Tick) - es rechnet mit der verstrichenen Zeit, laeuft also auch ohne Bilder (minimiert) weiter.
  */
@@ -72,8 +72,12 @@ public final class SmoothLook {
         double k = 1 - Math.exp(-dt / TAU), max = MAX_SPEED * dt;
         double sy = Math.abs(dy) < 0.05 ? dy : MathHelper.clamp(dy * k, -max, max);
         double sp = Math.abs(dp) < 0.05 ? dp : MathHelper.clamp(dp * k, -max, max);
-        // Wie eine Mausbewegung (changeLookDirection nimmt die Maus-Werte mal 0,15)
-        p.changeLookDirection(sy / 0.15, sp / 0.15);
+        // Den Spieler direkt drehen (wie die Maus, auch das Vorbild fuer die Bild-Zwischenstufe) - nicht ueber
+        // changeLookDirection: das leiten Freecam und Freelook auf ihre Kamera um
+        p.setYaw(p.getYaw() + (float) sy);
+        p.setPitch(MathHelper.clamp(p.getPitch() + (float) sp, -90, 90));
+        p.lastYaw += (float) sy;
+        p.lastPitch = MathHelper.clamp(p.lastPitch + (float) sp, -90, 90);
     }
 
     /** Ist der Blick bis auf {@code tolerance} Grad am Ziel? Ohne Ziel gilt er als angekommen. */

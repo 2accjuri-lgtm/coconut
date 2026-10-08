@@ -684,7 +684,7 @@ public class AutoMiner extends Module {
      */
     private Direction aimAt(BlockPos cell) {
         if (crosshairOn(cell)) {
-            head.hold(mc.player);
+            // Schon drauf: weiter zum bisherigen Ziel drehen lassen statt anzuhalten (sonst Stop-and-go beim Laufen)
             return ((net.minecraft.util.hit.BlockHitResult) mc.crosshairTarget).getSide();
         }
         Direction face = facing(cell);
