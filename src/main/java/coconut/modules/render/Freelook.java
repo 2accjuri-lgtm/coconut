@@ -1,5 +1,7 @@
 package coconut.modules.render;
 
+import coconut.event.EventHandler;
+import coconut.event.events.world.ChunkOcclusionEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
@@ -49,12 +51,21 @@ public class Freelook extends Module {
         pitch = mc.player.getPitch();
         previous = mc.options.getPerspective();
         mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
+        // Wie Freecam: Chunks neu bauen, damit die Hoehlen-Ausblendung keine Bloecke verschluckt
+        mc.worldRenderer.reload();
     }
 
     @Override
     public void onDeactivate() {
         if (previous != null) mc.options.setPerspective(previous);
         previous = null;
+        if (mc.worldRenderer != null) mc.execute(mc.worldRenderer::reload);
+    }
+
+    /** Wie Freecam: keine Hoehlen-Ausblendung - die Kamera steht woanders als der Spieler (auch in Waenden). */
+    @EventHandler
+    private void onChunkOcclusion(ChunkOcclusionEvent event) {
+        event.cancel();
     }
 
     /** Kommt aus dem {@code EntityMixin}, solange das Modul laeuft. */
