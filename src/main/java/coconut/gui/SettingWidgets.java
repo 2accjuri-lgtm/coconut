@@ -452,6 +452,8 @@ public class SettingWidgets {
     private static class Text extends SettingWidget {
         private final StringSetting setting;
         private boolean focused;
+        /** Strg+A: alles markiert - Tippen, Einfuegen oder Loeschen ersetzt dann den ganzen Text. */
+        private boolean allSelected;
 
         Text(StringSetting setting) {
             super(setting);
@@ -477,6 +479,9 @@ public class SettingWidgets {
             if (focused) Theme.roundOutline(ctx, bx, by, bw, bh, 5, 1, Theme.ACCENT);
 
             String value = setting.get();
+            if (focused && allSelected && !value.isEmpty()) {
+                Theme.rect(ctx, bx + 4, by + 3, Math.min(bw - 8, Theme.textWidth(Theme.tail(value, bw - 12)) + 2), bh - 6, 0x553D7BFF);
+            }
             boolean empty = value.isEmpty();
             String shown = Theme.tail(empty && !focused ? "…" : value, bw - 12);
             Theme.text(ctx, shown, bx + 5, by + (bh - Theme.FONT_HEIGHT) / 2 + 1, empty ? Theme.TEXT_DIM : Theme.TEXT);
@@ -490,6 +495,7 @@ public class SettingWidgets {
         @Override
         public boolean mouseClicked(double mx, double my, int button) {
             focused = hovered(mx, my) && button == 0;
+            allSelected = false;
             return focused;
         }
 
@@ -497,9 +503,39 @@ public class SettingWidgets {
         public boolean keyPressed(KeyInput input) {
             if (!focused) return false;
 
-            if (input.key() == GLFW.GLFW_KEY_BACKSPACE) {
+            // Strg+V / Strg+C / Strg+X / Strg+A wie in normalen Textfeldern (z. B. Webhook-Adresse einfuegen)
+            if (input.isPaste()) {
+                String clip = Coconut.mc.keyboard.getClipboard();
+                StringBuilder text = new StringBuilder(allSelected ? "" : setting.get());
+                for (char c : clip.toCharArray()) {
+                    if (c < ' ' || c == 127) continue; // Zeilenumbrueche und Steuerzeichen weg
+                    if (setting.filter != null && !setting.filter.filter(text.toString(), c)) continue;
+                    text.append(c);
+                }
+                setting.set(text.toString());
+                allSelected = false;
+                return true;
+            }
+            if (input.isCopy()) {
+                Coconut.mc.keyboard.setClipboard(setting.get());
+                return true;
+            }
+            if (input.isCut()) {
+                Coconut.mc.keyboard.setClipboard(setting.get());
+                setting.set("");
+                allSelected = false;
+                return true;
+            }
+            if (input.isSelectAll()) {
+                allSelected = true;
+                return true;
+            }
+
+            if (input.key() == GLFW.GLFW_KEY_BACKSPACE || input.key() == GLFW.GLFW_KEY_DELETE) {
                 String v = setting.get();
-                if (!v.isEmpty()) setting.set(v.substring(0, v.length() - 1));
+                if (allSelected || input.hasCtrl()) setting.set("");
+                else if (!v.isEmpty() && input.key() == GLFW.GLFW_KEY_BACKSPACE) setting.set(v.substring(0, v.length() - 1));
+                allSelected = false;
                 return true;
             }
 
@@ -516,9 +552,11 @@ public class SettingWidgets {
             if (!focused) return false;
 
             char c = (char) input.codepoint();
-            if (setting.filter != null && !setting.filter.filter(setting.get(), c)) return true;
+            String base = allSelected ? "" : setting.get();
+            if (setting.filter != null && !setting.filter.filter(base, c)) return true;
 
-            setting.set(setting.get() + c);
+            setting.set(base + c);
+            allSelected = false;
             return true;
         }
     }
