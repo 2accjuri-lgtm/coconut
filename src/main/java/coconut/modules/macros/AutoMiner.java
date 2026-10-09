@@ -255,6 +255,17 @@ public class AutoMiner extends Module {
     private final Map<String, Integer> needCooldown = new HashMap<>();
     /** Reparieren in der Nebenhand: aus welchem Schnellleisten-Platz die Spitzhacke kam (-1 = nicht getauscht), Tausch-Schritte. */
     private int repairSwapSlot = -1;
+    /**
+     * Wueste/Ozean: ringsum Sand/Kies (und darueber evtl. Wasser) - Versetzen hilft nicht. Dann wird durchgegraben:
+     * nachrutschender Sand landet auf dir und wird sofort weggegraben, Wasser wird nach oben durchschwommen.
+     */
+    private boolean drainUp;
+    /** Runter im Wasser: erst zum Grund tauchen; danach ist der Schacht geflutet, bis er oben zugemacht ist. */
+    private boolean diving;
+    private boolean wetShaft;
+    private int wetStartY = Integer.MIN_VALUE;
+    /** Luft holen: senkrecht hochschwimmen, dann wieder in denselben Schacht tauchen. */
+    private boolean airBreak;
     private boolean xpEmptyTold;
     private int swapStage;
     /** Zuletzt betretene Felder auf der Tunnelhoehe - der Rueckzug aus einer Sackgasse laeuft sie zurueck. */
@@ -374,6 +385,18 @@ public class AutoMiner extends Module {
             toggle();
             return;
         }
+        // Server-Wechsel mitten beim Ueberqueren (Ladescreen): Coconut startet Module dabei neu - weitermachen.
+        // Kommt vor dem Reconnect: auch der Grenzwechsel sieht fuer das Modul wie Verlassen + Beitreten aus.
+        if (crossing() && pausedWorld != null && mc.world != pausedWorld && System.nanoTime() - pausedAt < 120_000_000_000L) {
+            resumable = false;
+            awaitingPlace = false;
+            knownWorld = mc.world;
+            head.reset();
+            breaking = null;
+            retryPause = 0;
+            onTransfer(pausedPos);
+            return;
+        }
         // Wieder drin nach Kick/Reconnect (das Modul blieb an): an der alten Stelle weitermachen, sonst warten
         if (resumable && dir != null && serverKey().equals(savedServer) && System.nanoTime() - savedAt < RESUME_WINDOW_NS) {
             resumable = false;
@@ -388,15 +411,6 @@ public class AutoMiner extends Module {
         }
         resumable = false;
         awaitingPlace = false;
-        // Server-Wechsel mitten beim Ueberqueren (Ladescreen): Coconut startet Module dabei neu - weitermachen
-        if (crossing() && pausedWorld != null && mc.world != pausedWorld && System.nanoTime() - pausedAt < 120_000_000_000L) {
-            knownWorld = mc.world;
-            head.reset();
-            breaking = null;
-            retryPause = 0;
-            onTransfer(pausedPos);
-            return;
-        }
         dir = mc.player.getHorizontalFacing();
         laneY = mc.player.getBlockPos().getY();
         homeLane = lateral(mc.player.getBlockPos());
@@ -501,6 +515,12 @@ public class AutoMiner extends Module {
         mc.options.leftKey.setPressed(false);
         mc.options.rightKey.setPressed(false);
         mc.options.jumpKey.setPressed(false);
+        mc.options.sneakKey.setPressed(false);
+    }
+
+    /** Fuer Auto Totem: die Nebenhand gehoert gerade dem Reparieren - nichts hineinlegen. */
+    public boolean holdsOffhand() {
+        return isActive() && state == State.REPAIR && (repairSwapSlot >= 0 || swapStage > 0);
     }
 
     @EventHandler
@@ -560,7 +580,7 @@ public class AutoMiner extends Module {
             case REPAIR -> repairTick();
             default -> {
                 // Essen/Reparieren nur im Stehen (nicht mitten im Sprung beim Hochbauen)
-                boolean canPause = state == State.MINE || (mc.player.isOnGround() && pillarBase == null);
+                boolean canPause = (state == State.MINE || mc.player.isOnGround() && pillarBase == null) && !mc.player.isSubmergedInWater();
                 // Kein Platz (Inventar voll, oder zu wenig frei fuer den Nachkauf): erst Unnoetiges per /sell verkaufen
                 if (state == State.MINE && pearlWait == 0 && sellCooldown == 0 && sellWhenFull.get() && needsRoom() && hasSellable()) {
                     startSelling();
@@ -1212,6 +1232,7 @@ public class AutoMiner extends Module {
         pillarFails = 0;
         idleY = Integer.MIN_VALUE;
         state = State.ASCEND;
+        drainUp = false;
         info("Abbau voraus gesperrt (Grenzzone) - baue nach oben und laufe oben drueber.");
     }
 
@@ -1252,6 +1273,11 @@ public class AutoMiner extends Module {
 
         BlockPos me = p.getBlockPos();
         BlockPos at = new BlockPos(shaft.getX(), me.getY(), shaft.getZ());
+        // Im Wasser (Ozean ueber dem Schacht): nach oben schwimmen, Decke darueber abbauen, oben weiter
+        if (p.isTouchingWater()) {
+            swimUp(p, me);
+            return;
+        }
         // Doch Kies/Sand in die Saeule gefallen: erst Kopf, dann Fuesse frei graben (sonst erstickst du), dann woanders hoch
         for (BlockPos c : new BlockPos[] {me.up(), me}) {
             if (mc.world.getBlockState(c).getBlock() instanceof FallingBlock) {
@@ -1262,10 +1288,12 @@ public class AutoMiner extends Module {
             }
         }
         if (buried) {
-            // Von da aus, wo du wirklich stehst - ein angefangenes Versetzen ist evtl. noch nicht frei gegraben
             buried = false;
-            shiftColumn(me, true);
-            return;
+            // Beim Durchgraben (Wueste/Ozean) einfach weiter - sonst von da aus, wo du wirklich stehst, woanders hoch
+            if (!drainUp) {
+                shiftColumn(me, true);
+                return;
+            }
         }
         if (followShift(me)) return;
         if (!reached(at)) {
@@ -1275,7 +1303,12 @@ public class AutoMiner extends Module {
         releaseKeys();
         // Frisch geoeffnete Decke: kurz schauen, ob von oben etwas nachrutscht - manches zeigt der Server erst jetzt
         if (opening != null && passable(opening)) {
-            if (gravelThreat(at)) {
+            if (drainUp) {
+                // Durchgraben: fallenden Sand erst landen lassen (dann graebt ihn der Abschnitt oben weg)
+                Box column = new Box(at.getX(), at.getY(), at.getZ(), at.getX() + 1, at.getY() + 12, at.getZ() + 1);
+                if (!mc.world.getEntitiesByClass(FallingBlockEntity.class, column, e -> true).isEmpty()) return;
+                opening = null;
+            } else if (gravelThreat(at)) {
                 opening = null;
                 closeCeiling(at);
                 shiftColumn(at, true);
@@ -1303,6 +1336,10 @@ public class AutoMiner extends Module {
             return;
         }
         if (!dry(above) || !dry(ceil)) {
+            if (drainUp && !lava(above) && !lava(ceil)) {
+                swimUp(p, me); // Wasser von oben: hochschwimmen
+                return;
+            }
             shiftColumn(at, true);
             return;
         }
@@ -1376,6 +1413,12 @@ public class AutoMiner extends Module {
 
     /** Darf dieser Block ueber dir weg? Nicht, wenn danach Kies/Sand nachrutscht oder Fluessigkeit hereinlaeuft. */
     private boolean safeToOpen(BlockPos c) {
+        // Durchgraben (Wueste/Ozean): Sand/Kies darueber und Wasser sind erlaubt - nur Lava nie
+        if (drainUp) {
+            if (lava(c) || lava(c.up()) || mc.world.getBlockState(c).getHardness(mc.world, c) < 0 || fails.getOrDefault(c, 0) >= ZONE_FAILS) return false;
+            for (Direction d : HORIZONTAL) if (lava(c.offset(d))) return false;
+            return true;
+        }
         BlockState s = mc.world.getBlockState(c);
         if (!s.getFluidState().isEmpty() || s.getHardness(mc.world, c) < 0 || fails.getOrDefault(c, 0) >= ZONE_FAILS) return false;
         BlockState above = mc.world.getBlockState(c.up());
@@ -1384,6 +1427,29 @@ public class AutoMiner extends Module {
             if (!mc.world.getBlockState(c.offset(d)).getFluidState().isEmpty()) return false;
         }
         return true;
+    }
+
+    private boolean lava(BlockPos pos) {
+        return mc.world.getBlockState(pos).getFluidState().isIn(FluidTags.LAVA);
+    }
+
+    /**
+     * Im Wasser nach oben: Sprungtaste halten (schwimmen), ist ueber dem Kopf noch Fester Block, den abbauen.
+     * Ist der Kopf ueber Wasser und darueber Himmel, geht es oben weiter.
+     */
+    private void swimUp(ClientPlayerEntity p, BlockPos me) {
+        releaseKeys();
+        if (!p.isSubmergedInWater() && openSky(me.up())) {
+            startSurface();
+            return;
+        }
+        BlockPos block = BlockPos.ofFloored(p.getEyePos()).up();
+        if (!passable(block) && !lava(block) && !lava(block.up())) {
+            dig(false, block);
+            return;
+        }
+        head.pitch(-30);
+        mc.options.jumpKey.setPressed(true);
     }
 
     /** Oben: ueber dir nur noch Himmel (Blaetter zaehlen nicht) und man kommt zur Seite heraus, steckt also nicht in einem Loch. */
@@ -1451,6 +1517,11 @@ public class AutoMiner extends Module {
 
         boolean standing = p.isOnGround() && !p.isTouchingWater();
         if (a >= descendAlong && route.isEmpty() && standing && tryDescent(feet)) return;
+        // Ueber Wasser (Ozean, See): zum Grund tauchen und dort runtergraben
+        if (a >= descendAlong && route.isEmpty() && p.isTouchingWater()) {
+            startDive(feet);
+            return;
+        }
 
         while (!route.isEmpty() && (reached(route.peekFirst()) || route.size() > 1 && near(route.peekFirst(), 0.45))) route.removeFirst();
         BlockPos next = route.isEmpty() ? feet.offset(dir) : route.peekFirst();
@@ -1641,6 +1712,45 @@ public class AutoMiner extends Module {
         return true;
     }
 
+    private void startDive(BlockPos feet) {
+        state = State.DESCEND;
+        route.clear();
+        releaseKeys();
+        shaft = feet;
+        shifts = 0;
+        idleY = Integer.MIN_VALUE;
+        diving = true;
+        wetShaft = false;
+        airBreak = false;
+        wetStartY = Integer.MIN_VALUE;
+        info("Ueber Wasser - tauche zum Grund und grabe dort runter.");
+    }
+
+    /**
+     * Den gefluteten Schacht oben zumachen: einen Block ueber den Kopf setzen (in das Wasser, gegen die Schachtwand).
+     * Danach laeuft das Wasser darunter ab. @return true, solange noch gesetzt wird
+     */
+    private boolean sealAbove(BlockPos at) {
+        BlockPos cell = at.up(2);
+        if (mc.world.getBlockState(cell).getFluidState().isEmpty()) return false;
+        int slot = hotbarBuildBlock();
+        if (slot < 0) return false;
+        for (Direction d : HORIZONTAL) {
+            BlockPos wall = cell.offset(d);
+            if (passable(wall)) continue;
+            Direction face = d.getOpposite();
+            Vec3d hitPos = Vec3d.ofCenter(wall).add(face.getOffsetX() * 0.5, 0, face.getOffsetZ() * 0.5);
+            head.lookAt(mc.player, hitPos);
+            if (!head.aligned(mc.player, 4)) return true;
+            mc.player.getInventory().setSelectedSlot(slot);
+            if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hitPos, face, wall, false)).isAccepted()) {
+                mc.player.swingHand(Hand.MAIN_HAND);
+            }
+            return true;
+        }
+        return false;
+    }
+
     private void startDescent(BlockPos col) {
         state = State.DESCEND;
         route.clear();
@@ -1648,6 +1758,8 @@ public class AutoMiner extends Module {
         shaft = col;
         shifts = 0;
         idleY = Integer.MIN_VALUE;
+        diving = false;
+        wetShaft = false;
         info("Grabe wieder runter auf Hoehe %d.", laneY);
     }
 
@@ -1658,6 +1770,39 @@ public class AutoMiner extends Module {
      */
     private void descendTick() {
         ClientPlayerEntity p = mc.player;
+        if (diving) {
+            if (!p.isOnGround()) {
+                // Abtauchen: Schleichen laesst im Wasser sinken
+                releaseKeys();
+                mc.options.sneakKey.setPressed(true);
+                head.pitch(70);
+                if (idle(p)) return;
+                return;
+            }
+            mc.options.sneakKey.setPressed(false);
+            diving = false;
+            wetShaft = p.isTouchingWater();
+            // Der Meeresgrund zaehlt beim ersten Abtauchen - nach dem Luftholen landet man im eigenen Schacht
+            if (wetStartY == Integer.MIN_VALUE) wetStartY = p.getBlockPos().getY();
+            shaft = p.getBlockPos();
+        }
+        // Gefluteter Schacht und die Luft wird knapp: senkrecht hoch, Luft holen, wieder runter in denselben Schacht
+        if (wetShaft && !airBreak && p.getAir() < 90) {
+            airBreak = true;
+            mc.interactionManager.cancelBlockBreaking();
+            info("Luft wird knapp - kurz hoch zum Luftholen.");
+        }
+        if (airBreak) {
+            releaseKeys();
+            head.pitch(-60);
+            if (!p.isSubmergedInWater() && p.getAir() >= p.getMaxAir()) {
+                airBreak = false;
+                diving = true;
+                return;
+            }
+            mc.options.jumpKey.setPressed(true);
+            return;
+        }
         if (!p.isOnGround()) return; // faellt gerade ein Feld tiefer
         if (idle(p)) return;
         BlockPos me = p.getBlockPos();
@@ -1674,7 +1819,23 @@ public class AutoMiner extends Module {
             finishCrossing(at);
             return;
         }
+        // Drei Bloecke unter dem Meeresgrund: den Schacht im Boden zumachen (dort hat er Waende, im Wasser darueber nicht),
+        // dann laeuft das Wasser darunter ab
+        if (wetShaft && at.getY() <= wetStartY - 3) {
+            if (sealAbove(at)) return;
+            wetShaft = false;
+            wetStartY = Integer.MIN_VALUE;
+        }
         BlockPos below = at.down();
+        // Am Meeresgrund noch Sperrzone: hoch und ein Stueck weiter nochmal
+        if (wetShaft && at.getY() >= wetStartY && fails.getOrDefault(below, 0) >= 2) {
+            wetShaft = false;
+            wetStartY = Integer.MIN_VALUE;
+            state = State.SURFACE;
+            descendAlong = along(at) + 2;
+            info("Hier ist Graben noch gesperrt - ein Stueck weiter.");
+            return;
+        }
         if (fails.getOrDefault(below, 0) >= ZONE_FAILS) {
             stop("Unter der Oberflaeche ist das Graben gesperrt.");
             return;
@@ -1690,6 +1851,13 @@ public class AutoMiner extends Module {
     private boolean descendSafe(BlockPos at) {
         BlockPos b = at.down(), land = b.down();
         BlockState bs = mc.world.getBlockState(b), ls = mc.world.getBlockState(land);
+        // Unter Wasser (gefluteter Schacht) ist Wasser normal - Lava nie
+        if (wetShaft) {
+            if (lava(b) || bs.getHardness(mc.world, b) < 0) return false;
+            if (lava(land) || !ls.getFluidState().isEmpty() || ls.getCollisionShape(mc.world, land).isEmpty()) return false;
+            for (Direction d : HORIZONTAL) if (lava(b.offset(d))) return false;
+            return true;
+        }
         if (!bs.getFluidState().isEmpty() || bs.getHardness(mc.world, b) < 0) return false;
         if (!ls.getFluidState().isEmpty() || ls.getCollisionShape(mc.world, land).isEmpty()) return false;
         for (Direction d : HORIZONTAL) {
@@ -1748,6 +1916,12 @@ public class AutoMiner extends Module {
             }
         }
         if (goal == null) {
+            // Ringsum Sand/Kies oder Wasser darueber (Wueste, Ozean): nicht aufgeben, sondern hier durchgraben
+            if (up && !drainUp) {
+                drainUp = true;
+                info("Ringsum Sand/Kies oder Wasser ueber dir - grabe mich hier durch (nachrutschenden Sand grabe ich weg, Wasser durchschwimme ich).");
+                return;
+            }
             stop(fail);
             return;
         }
