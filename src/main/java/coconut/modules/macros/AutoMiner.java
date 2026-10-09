@@ -266,6 +266,8 @@ public class AutoMiner extends Module {
     private int wetStartY = Integer.MIN_VALUE;
     /** Luft holen: senkrecht hochschwimmen, dann wieder in denselben Schacht tauchen. */
     private boolean airBreak;
+    /** Wartet mit der Perle auf Leben - dafuer satt essen (Minecraft heilt erst ab 18 Hunger). */
+    private boolean healWait;
     private boolean xpEmptyTold;
     private int swapStage;
     /** Zuletzt betretene Felder auf der Tunnelhoehe - der Rueckzug aus einer Sackgasse laeuft sie zurueck. */
@@ -455,6 +457,7 @@ public class AutoMiner extends Module {
         retryPause = 0;
         fails.clear();
         resets.clear();
+        healWait = false;
         orbWait = 0;
         info("Grabe nach %s auf Hoehe %d (%s).", dirName(dir), laneY, crawl.get() ? "1x1, kriechend" : "2 hoch");
     }
@@ -964,12 +967,17 @@ public class AutoMiner extends Module {
         mc.options.backKey.setPressed(false);
         if (dig(false, c2, c3)) return;
 
-        // Die Landung kostet Herzen - mit wenig Leben nicht werfen, erst warten
+        // Die Landung kostet Herzen - mit wenig Leben nicht werfen, erst warten. Geheilt wird nur satt (ab 18 Hunger),
+        // also dafuer essen - sonst wartet er zwischen eat-at und 18 Hunger ewig.
         if (mc.player.getHealth() < 8) {
-            if (stuck % 100 == 0) info("Warte mit der Perle, bis du mehr Leben hast.");
+            if (!healWait) {
+                healWait = true;
+                info("Warte mit der Perle, bis du mehr Leben hast - esse mich dafuer satt.");
+            }
             stuck = 0;
             return;
         }
+        healWait = false;
 
         // Werfen: steil auf den Boden in der Mitte von Feld 2
         int pearl = findPearl();
@@ -2212,7 +2220,13 @@ public class AutoMiner extends Module {
     // ------------------------------------------------------------------ Essen
 
     private boolean needsFood() {
-        return mc.player.getHungerManager().getFoodLevel() <= eatAt.get() && findFood() >= 0;
+        return hungry() && findFood() >= 0;
+    }
+
+    /** Hungrig - oder beim Warten aufs Leben nicht ganz satt (geheilt wird erst ab 18). */
+    private boolean hungry() {
+        int food = mc.player.getHungerManager().getFoodLevel();
+        return food <= eatAt.get() || healWait && food < 20;
     }
 
     private static boolean goodFood(ItemStack s) {
@@ -2258,7 +2272,7 @@ public class AutoMiner extends Module {
 
     /** Hungrig und kein Essen mehr dabei? */
     private boolean shopFoodNeeded() {
-        return buyInShop.get() && mc.player.getHungerManager().getFoodLevel() <= eatAt.get() && findFood() < 0;
+        return buyInShop.get() && hungry() && findFood() < 0;
     }
 
     /** Eine Spitzhacke (irgendwo im Inventar) muss repariert werden (Reparatur-Verzauberung, kein Befehl), aber keine Flaschen dabei? */
