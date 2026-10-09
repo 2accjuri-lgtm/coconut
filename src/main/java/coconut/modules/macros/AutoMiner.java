@@ -198,7 +198,9 @@ public class AutoMiner extends Module {
     /** Nach jedem Deckenblock so lange schauen, ob von oben Kies/Sand nachkommt, bevor gesprungen wird. */
     private static final int SETTLE_TICKS = 5;
     /** So weit (je Richtung) wird eine Saeule ohne Kies/Sand darueber gesucht. */
-    private static final int SHIFT_RADIUS = 4;
+    private static final int SHIFT_RADIUS = 6;
+    /** Runtergraben: so tief darf er in eine trockene Hoehle fallen (bis 3 Bloecke kein Fallschaden). */
+    private static final int MAX_DROP = 3;
     /** Nach jedem Block abwaerts kurz warten, bis der Server die echten Bloecke darunter geschickt hat. */
     private static final int DESCEND_SETTLE = 4;
     /** Nach dem Server-Wechsel so lange stehen bleiben (Gegend laedt), und so lange oben einen Weg suchen, bevor aufgegeben wird. */
@@ -268,6 +270,8 @@ public class AutoMiner extends Module {
     private boolean airBreak;
     /** Wartet mit der Perle auf Leben - dafuer satt essen (Minecraft heilt erst ab 18 Hunger). */
     private boolean healWait;
+    /** Gerade erst beigetreten (Position und Gegend noch nicht da): erst danach richtig starten. */
+    private boolean deferredStart;
     private boolean xpEmptyTold;
     private int swapStage;
     /** Zuletzt betretene Felder auf der Tunnelhoehe - der Rueckzug aus einer Sackgasse laeuft sie zurueck. */
@@ -369,6 +373,7 @@ public class AutoMiner extends Module {
     /** Von Hand (oder durch stop/Melder) aus- bzw. eingeschaltet - dann wird nach einem Reconnect nichts fortgesetzt. */
     @Override
     public void toggle() {
+        deferredStart = false;
         manualOff = isActive();
         resumable = false;
         awaitingPlace = false;
@@ -413,6 +418,12 @@ public class AutoMiner extends Module {
         }
         resumable = false;
         awaitingPlace = false;
+        // Direkt nach dem Beitreten steht der Spieler noch bei 0/0/0 bzw. die Gegend fehlt - sonst "Hoehe 0", "Gefallen"
+        if (mc.player.age < 40 || !areaLoaded(mc.player.getBlockPos())) {
+            deferredStart = true;
+            return;
+        }
+        deferredStart = false;
         dir = mc.player.getHorizontalFacing();
         laneY = mc.player.getBlockPos().getY();
         homeLane = lateral(mc.player.getBlockPos());
@@ -529,6 +540,10 @@ public class AutoMiner extends Module {
     @EventHandler
     private void onTick(TickEvent.Post event) {
         if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+        if (deferredStart) {
+            if (mc.player.age >= 40 && mc.currentScreen == null && areaLoaded(mc.player.getBlockPos())) onActivate();
+            return;
+        }
         // Neue Welt ohne Modul-Neustart (Server schickt nur einen Respawn): auch ein Server-Wechsel
         if (mc.world != knownWorld) {
             if (knownWorld != null) onTransfer(lastPos);
@@ -1867,11 +1882,19 @@ public class AutoMiner extends Module {
             return true;
         }
         if (!bs.getFluidState().isEmpty() || bs.getHardness(mc.world, b) < 0) return false;
-        if (!ls.getFluidState().isEmpty() || ls.getCollisionShape(mc.world, land).isEmpty()) return false;
         for (Direction d : HORIZONTAL) {
             if (!mc.world.getBlockState(b.offset(d)).getFluidState().isEmpty()) return false;
         }
-        return true;
+        // Darunter trockene Hoehle: bis MAX_DROP Bloecke tief fallen ist ok (kein Fallschaden), aber nicht unter die Tunnelhoehe
+        int drop = 1;
+        while (ls.getCollisionShape(mc.world, land).isEmpty() && ls.getFluidState().isEmpty() && drop < MAX_DROP) {
+            for (Direction d : HORIZONTAL) if (lava(land.offset(d))) return false;
+            land = land.down();
+            ls = mc.world.getBlockState(land);
+            drop++;
+        }
+        if (!ls.getFluidState().isEmpty() || ls.getCollisionShape(mc.world, land).isEmpty() || hurts(ls)) return false;
+        return land.getY() + 1 >= laneY;
     }
 
     private void finishCrossing(BlockPos at) {
