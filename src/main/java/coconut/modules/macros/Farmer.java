@@ -162,6 +162,8 @@ public class Farmer extends Module {
     private static final int TARGET_LIMIT = 60;
     /** Nur zusammenhaengender Sand ab so vielen Bloecken zaehlt - einzelne Bloecke sind den Weg nicht wert. */
     private static final int MIN_CLUSTER = 16;
+    /** So lange (Ticks) gilt das gemerkte Ergebnis "grosse Flaeche oder kleiner Fleck". */
+    private static final int PATCH_CACHE_TICKS = 40;
     /** Wegsuche: ein Schritt kostet 1, ein Sandblock, der dafuer weg muss, so viel mehr. */
     private static final int DIG_COST = 3;
     /** So weit ist ein anderer Spieler "in der Naehe" (Bloecke); nach /spawn so lange auf den Teleport warten. */
@@ -251,6 +253,9 @@ public class Farmer extends Module {
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
+    /** Gemerkt: gehoert der Sandblock zu einer grossen Flaeche? Wird regelmaessig geleert (es wird ja abgebaut). */
+    private final Map<BlockPos, Boolean> patchCache = new HashMap<>();
+    private int patchCacheAge;
     /** Letzte Server-Antwort (Aktionsleiste/[HugoSMP]) und wann; wann zuletzt /rtp geschickt wurde. */
     private volatile String serverText;
     private volatile long serverTextAt;
@@ -477,6 +482,10 @@ public class Farmer extends Module {
         head.update(mc.player);
         if (orderCooldown > 0) orderCooldown--;
         if (rtpGap > 0) rtpGap--;
+        if (++patchCacheAge >= PATCH_CACHE_TICKS) {
+            patchCacheAge = 0;
+            patchCache.clear();
+        }
         if (shopCooldown > 0) shopCooldown--;
         needCooldown.replaceAll((k, v) -> Math.max(0, v - 1));
         // Nach dem Liefern oeffnet der Server die Order-Liste nochmal - zumachen
@@ -1267,7 +1276,40 @@ public class Farmer extends Module {
      */
     private boolean candidate(BlockPos b, BlockPos stand) {
         if (!mc.world.getBlockState(b).isOf(FARM_BLOCK) || avoid.contains(b)) return false;
+        // Nur Sand aus einer Flaeche ab MIN_CLUSTER Bloecken - einzelne Bloecke und kleine Flecken sind kein Ziel
+        if (!bigPatch(b)) return false;
         return safeToMine(b, stand);
+    }
+
+    /**
+     * Gehoert der Sandblock zu einer zusammenhaengenden Flaeche von mindestens {@link #MIN_CLUSTER} Bloecken?
+     * Gezaehlt wird nur bis dahin; das Ergebnis gilt fuer den ganzen Fleck und wird kurz gemerkt.
+     */
+    private boolean bigPatch(BlockPos b) {
+        Boolean known = patchCache.get(b);
+        if (known != null) return known;
+        Set<BlockPos> seen = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        BlockPos start = b.toImmutable();
+        seen.add(start);
+        queue.add(start);
+        boolean big = false;
+        while (!queue.isEmpty()) {
+            BlockPos c = queue.poll();
+            for (Direction d : Direction.values()) {
+                BlockPos nb = c.offset(d);
+                if (seen.contains(nb) || !mc.world.getBlockState(nb).isOf(FARM_BLOCK)) continue;
+                seen.add(nb);
+                queue.add(nb);
+                if (seen.size() >= MIN_CLUSTER) {
+                    big = true;
+                    break;
+                }
+            }
+            if (big) break;
+        }
+        for (BlockPos c : seen) patchCache.put(c, big);
+        return big;
     }
 
     private boolean safeToMine(BlockPos b, BlockPos stand) {
