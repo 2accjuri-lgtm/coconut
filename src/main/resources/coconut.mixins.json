@@ -28,6 +28,8 @@
     "ItemGroupsAccessor",
     "KeyBindingAccessor",
     "KeyboardInputMixin",
+    "MacroMovementMixin",
+    "InputAccessor",
     "KeyboardMixin",
     "LeverBlockMixin",
     "LivingEntityMixin",
