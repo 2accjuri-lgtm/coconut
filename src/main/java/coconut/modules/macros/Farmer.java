@@ -176,8 +176,8 @@ public class Farmer extends Module {
     private static final float AIM_TOLERANCE = 4;
     /** Kommt beim Laufen so lange nicht vom Fleck: Ziel verwerfen. */
     private static final int WALK_STUCK = 40;
-    /** So lange ohne eingesammelten Sand: woanders hin (/rtp). */
-    private static final int IDLE_LIMIT = 600;
+    /** So lange ohne eingesammelten Sand: anderes Ziel nehmen (kein /rtp - das gibt es nur, wenn gar kein Sand erreichbar ist). */
+    private static final int IDLE_LIMIT = 200;
     /** Im Wasser: so lange schwimmen, dann /rtp. */
     private static final int WATER_LIMIT = 200;
     /** Wie oft ein Block zurueckgesetzt werden darf, bevor er gemieden wird; so viele gemiedene: Gebiet geschuetzt. */
@@ -789,8 +789,9 @@ public class Farmer extends Module {
             inWater = 0;
         }
 
-        if (++idle > IDLE_LIMIT) {
-            startRtp("Seit 30 s keinen Sand bekommen");
+        // Unterwegs (ein Weg wird gelaufen) zaehlt nicht - Festhaengen dort erkennt der Weg selbst
+        if (path.isEmpty() && ++idle > IDLE_LIMIT) {
+            switchTarget();
             return;
         }
 
@@ -858,6 +859,32 @@ public class Farmer extends Module {
         // Weiter weg (doppelter Umkreis) noch viel Sand: hinlaufen statt /rtp
         if (planFar()) return;
         startRtp(harvested > 0 ? "Hier ist kein erreichbarer Sand mehr" : "Kein erreichbarer Sand");
+    }
+
+    /**
+     * Seit 10 s kein Sand ins Inventar: aktuelles Ziel und Weg aufgeben (und meiden), neue Bahn in eine
+     * andere Richtung - die Suche nimmt dann den naechsten Sand.
+     */
+    private void switchTarget() {
+        idle = 0;
+        mc.interactionManager.cancelBlockBreaking();
+        if (target != null) avoid.add(target);
+        if (pathFor != null) avoid.add(pathFor);
+        if (pathItem != null) ignoredItems.add(pathItem.getId());
+        target = null;
+        path.clear();
+        pathFor = null;
+        pathItem = null;
+        Direction old = lane;
+        lane = null;
+        shiftSteps = 0;
+        afterShift = null;
+        laneTurns = 0;
+        releaseMovement();
+        BlockPos feet = mc.player.getBlockPos();
+        Direction other = bestLane(feet, old);
+        if (other != null) lane = other;
+        info("Seit 10 s kein Sand - nehme ein anderes Ziel.");
     }
 
     private void releaseMovement() {
