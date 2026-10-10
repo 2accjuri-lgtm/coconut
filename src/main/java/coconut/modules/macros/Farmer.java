@@ -67,7 +67,7 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
-import net.minecraft.world.World;
+import net.minecraft.world.Heightmap;
 
 /**
  * Farmt Sand (HugoSMP): per {@code /rtp} in die normale Welt, dort im kleinen Umkreis nach Sand
@@ -96,18 +96,18 @@ public class Farmer extends Module {
 
     private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
         .name("radius")
-        .description("So weit (Bloecke) schaut er nach dem Teleport nach Sand und laeuft fuer den Abbau.")
-        .defaultValue(12)
-        .range(4, 32)
-        .sliderRange(4, 32)
+        .description("So weit (Bloecke) sucht er Sand und laeuft fuer den Abbau - auch auf Duenen und Haengen ueber oder unter ihm.")
+        .defaultValue(24)
+        .range(8, 64)
+        .sliderRange(8, 64)
         .build());
 
     private final Setting<Integer> minSand = sgGeneral.add(new IntSetting.Builder()
         .name("min-sand")
         .description("Weniger sicherer Sand im Umkreis: gar nicht erst anfangen, gleich das naechste /rtp.")
-        .defaultValue(20)
-        .range(1, 500)
-        .sliderRange(1, 200)
+        .defaultValue(30)
+        .range(1, 1000)
+        .sliderRange(1, 300)
         .build());
 
     private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
@@ -138,7 +138,16 @@ public class Farmer extends Module {
     /** Reichweite fuer einen Block von einem geplanten Standplatz aus (etwas unter der echten 4.5). */
     private static final double PLAN_REACH = 4.2;
     /** Wegsuche: hoechstens so viele Felder, so tief darf ein Schritt runter gehen (kein Fallschaden). */
-    private static final int MAX_NODES = 4000;
+    private static final int MAX_NODES = 25000;
+    /** Sandsuche: je Saeule so tief unter die Oberflaeche, und so weit um einen herum zusaetzlich alles. */
+    private static final int SURFACE_DEPTH = 8;
+    private static final int NEAR_SCAN = 6;
+    /** Bahn: so weit voraus wird nach Sand geschaut; so weit wird am Ende versetzt (= Bahnbreite). */
+    private static final int LANE_AHEAD = 5;
+    private static final int LANE_WIDTH = 3;
+    /** Wegplanung: so viele naechste Sandbloecke werden durchgerechnet. */
+    private static final int PLAN_CANDIDATES = 60;
+    private static final int MAX_LANE_TURNS = 4;
     private static final int MAX_STEP_DOWN = 3;
     /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
     private static final float AIM_TOLERANCE = 4;
@@ -226,6 +235,12 @@ public class Farmer extends Module {
     /** Selbst abgebaut - taucht der Block wieder auf, ohne dass Sand von oben kam, hat der Server ihn zurueckgesetzt. */
     private final Set<BlockPos> mined = new HashSet<>();
     private int avoidedHere;
+    /** Bahn-Richtung; beim Versetzen: noch so viele Schritte, danach diese Richtung. */
+    private Direction lane;
+    private int shiftSteps;
+    private Direction afterShift;
+    /** Wendungen hintereinander ohne Abbau oder Schritt - dann lieber einen Weg planen. */
+    private int laneTurns;
     private Vec3d lastPos;
     private int walkStuck;
     private int idle;
@@ -326,6 +341,10 @@ public class Farmer extends Module {
     }
 
     private void resetFarm() {
+        lane = null;
+        shiftSteps = 0;
+        afterShift = null;
+        laneTurns = 0;
         target = null;
         breakingTicks = 0;
         path.clear();
@@ -524,7 +543,7 @@ public class Farmer extends Module {
 
     private void scanTick() {
         releaseKeys();
-        if (mc.world.getRegistryKey() != World.OVERWORLD) {
+        if (!overworld()) {
             startRtp("Nicht in der normalen Welt");
             return;
         }
@@ -545,12 +564,42 @@ public class Farmer extends Module {
     }
 
     private int countSand() {
-        BlockPos feet = mc.player.getBlockPos();
-        int r = radius.get(), n = 0;
-        for (BlockPos b : BlockPos.iterate(feet.add(-r, -SCAN_DOWN, -r), feet.add(r, SCAN_UP, r))) {
-            if (candidate(b, null)) n++;
+        return sandAround(mc.player.getBlockPos(), radius.get()).size();
+    }
+
+    /**
+     * Normale Welt? Am Namen ist das nicht zu erkennen - HugoSMP nennt seine Welten anders als
+     * {@code minecraft:overworld}. Also an den Eigenschaften: Himmelslicht und keine Decke (Nether hat
+     * eine Decke, das End kein Himmelslicht).
+     */
+    private boolean overworld() {
+        var dim = mc.world.getDimension();
+        return dim.hasSkyLight() && !dim.hasCeiling();
+    }
+
+    /**
+     * Aller abbaubare Sand im Umkreis: jede Saeule von ihrer Oberflaeche aus bis {@link #SURFACE_DEPTH} tief
+     * (so wird auch Sand auf Duenen und Haengen weit ueber oder unter einem gefunden), dazu alles nah um
+     * einen herum (Ueberhaenge, Gruben).
+     */
+    private List<BlockPos> sandAround(BlockPos feet, int r) {
+        Set<BlockPos> found = new HashSet<>();
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        int bottom = mc.world.getBottomY();
+        for (int x = feet.getX() - r; x <= feet.getX() + r; x++) {
+            for (int z = feet.getZ() - r; z <= feet.getZ() + r; z++) {
+                int top = mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z);
+                for (int y = top - 1; y >= Math.max(bottom, top - 1 - SURFACE_DEPTH); y--) {
+                    m.set(x, y, z);
+                    if (candidate(m, null)) found.add(m.toImmutable());
+                }
+            }
         }
-        return n;
+        int n = NEAR_SCAN;
+        for (BlockPos b : BlockPos.iterate(feet.add(-n, -SCAN_DOWN, -n), feet.add(n, SCAN_UP, n))) {
+            if (candidate(b, null)) found.add(b.toImmutable());
+        }
+        return new ArrayList<>(found);
     }
 
     // ------------------------------------------------------------------ Farmen
@@ -560,7 +609,7 @@ public class Farmer extends Module {
             releaseKeys();
             return;
         }
-        if (mc.world.getRegistryKey() != World.OVERWORLD) {
+        if (!overworld()) {
             startRtp("Nicht in der normalen Welt");
             return;
         }
@@ -660,7 +709,26 @@ public class Farmer extends Module {
 
         // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min)
         if (looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
-        // Von hier aus erreichbar: abbauen
+        // Bahn: 3 breit in Blickrichtung abtragen, dann einen Schritt vor
+        if (lane == null) lane = bestLane(mc.player.getBlockPos(), null);
+        if (lane != null && laneTurns <= MAX_LANE_TURNS) {
+            BlockPos next = stripTarget();
+            if (next != null) {
+                laneTurns = 0;
+                startMining(next);
+                return;
+            }
+            if (stepForward()) {
+                laneTurns = 0;
+                return;
+            }
+            if (turnLane()) {
+                laneTurns++;
+                return;
+            }
+        }
+        laneTurns = 0;
+        // Reste in Reichweite (ausserhalb der Bahn)
         BlockPos here = bestReachable();
         if (here != null) {
             startMining(here);
@@ -699,6 +767,13 @@ public class Farmer extends Module {
         if (!selectShovel()) return;
         Vec3d center = Vec3d.ofCenter(target);
         head.lookAt(mc.player, center);
+        // Nachgerutschter Sand liegt jetzt vor dem Ziel: den nehmen, den man ohnehin anschaut
+        if (!crosshairOn(target) && mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK
+            && !hit.getBlockPos().equals(target) && candidate(hit.getBlockPos(), mc.player.getBlockPos())
+            && hit.getBlockPos().getSquaredDistance(target) <= 3) {
+            target = hit.getBlockPos().toImmutable();
+            breakingTicks = 0;
+        }
         if (!crosshairOn(target)) {
             if (head.aligned(mc.player, AIM_TOLERANCE)) {
                 // Blick ist da, trifft aber etwas anderes: von hier aus nicht sichtbar
@@ -760,6 +835,142 @@ public class Farmer extends Module {
             best = b.toImmutable();
         }
         return best;
+    }
+
+    // ------------------------------------------------------------------ Bahn-Muster
+
+    /**
+     * Naechster Block der Bahn - wie ein Spieler, der eine Duene abtraegt: die Saeule direkt vor einem
+     * zuerst, dann links und rechts neben einem, dann die beiden schraeg vorn. In jeder Saeule von den
+     * Fuessen an aufwaerts (unten weg, der Rest rutscht ins selbe Feld nach - der Kopf bleibt fast stehen),
+     * zuletzt der Boden. Alles liegt direkt neben einem, die Drops fallen in Greifweite.
+     */
+    private BlockPos stripTarget() {
+        BlockPos s = mc.player.getBlockPos();
+        Direction left = lane.rotateYCounterclockwise(), right = lane.rotateYClockwise();
+        BlockPos f = s.offset(lane);
+        int[] heights = {0, 1, 2, 3, -1};
+        Vec3d eye = mc.player.getEyePos();
+        double reach = mc.player.getBlockInteractionRange() - 0.3;
+        // Zuerst die Saeule vorn - dann von den vier daneben die, zu der der Kopf am wenigsten drehen muss
+        BlockPos front = columnTarget(f, heights, s, eye, reach);
+        if (front != null) return front;
+        BlockPos best = null;
+        double bestTurn = Double.MAX_VALUE;
+        for (BlockPos col : new BlockPos[] {s.offset(left), s.offset(right), f.offset(left), f.offset(right)}) {
+            BlockPos b = columnTarget(col, heights, s, eye, reach);
+            if (b == null) continue;
+            double t = turn(eye, b);
+            if (t < bestTurn) {
+                bestTurn = t;
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    /** Der unterste abbaubare Block dieser Saeule (Fuesse, Kopf, darueber, zuletzt Boden), der zu sehen und zu erreichen ist. */
+    private BlockPos columnTarget(BlockPos col, int[] heights, BlockPos s, Vec3d eye, double reach) {
+        for (int h : heights) {
+            BlockPos b = col.up(h);
+            if (!candidate(b, s) || eye.distanceTo(Vec3d.ofCenter(b)) > reach || !visible(eye, b)) continue;
+            return b.toImmutable();
+        }
+        return null;
+    }
+
+    /** Die Saeule vor einem ist frei: einen Schritt vor (auch eine Stufe hoch oder runter) - solange vorn noch Sand ist. */
+    private boolean stepForward() {
+        BlockPos s = mc.player.getBlockPos();
+        if (laneSand(s, lane) == 0) return false;
+        BlockPos f = s.offset(lane), next = null;
+        if (standable(f)) next = f;
+        else if (standable(f.down()) && free(f.up())) next = f.down();
+        else if (standable(f.up()) && free(s.up(2))) next = f.up();
+        if (next == null) return false;
+        path.clear();
+        path.add(next);
+        pathFor = null;
+        pathItem = null;
+        lastPos = mc.player.getEntityPos();
+        walkStuck = 0;
+        if (shiftSteps > 0 && --shiftSteps == 0 && afterShift != null) {
+            // Versetzt: jetzt in Gegenrichtung zurueck (wie beim Rasenmaehen)
+            lane = afterShift;
+            afterShift = null;
+        }
+        return true;
+    }
+
+    /**
+     * Bahn zu Ende (vorn kein Sand oder kein Durchkommen): 3 zur Seite versetzen und in Gegenrichtung
+     * zurueck - zur Seite mit mehr Sand. Sonst irgendeine Richtung mit Sand.
+     */
+    private boolean turnLane() {
+        BlockPos s = mc.player.getBlockPos();
+        Direction old = lane;
+        Direction side = null;
+        int best = 0;
+        for (Direction d : new Direction[] {old.rotateYClockwise(), old.rotateYCounterclockwise()}) {
+            int n = laneSand(s, d);
+            if (n > best && canGo(s, d)) {
+                best = n;
+                side = d;
+            }
+        }
+        if (side != null) {
+            lane = side;
+            shiftSteps = LANE_WIDTH;
+            afterShift = old.getOpposite();
+            return true;
+        }
+        Direction other = bestLane(s, old);
+        if (other != null) {
+            lane = other;
+            shiftSteps = 0;
+            afterShift = null;
+            return true;
+        }
+        return false;
+    }
+
+    /** Richtung mit dem meisten Sand voraus (ohne {@code not}); null = nirgends. */
+    private Direction bestLane(BlockPos s, Direction not) {
+        Direction best = null;
+        int bestN = 0;
+        for (Direction d : HORIZONTAL) {
+            if (d == not) continue;
+            int n = laneSand(s, d);
+            if (n > bestN && canGo(s, d)) {
+                bestN = n;
+                best = d;
+            }
+        }
+        return best;
+    }
+
+    /** Vorn frei, abbaubar oder eine Stufe - also kommt man in diese Richtung weiter. */
+    private boolean canGo(BlockPos s, Direction d) {
+        BlockPos f = s.offset(d);
+        for (BlockPos c : new BlockPos[] {f, f.up()}) {
+            if (!free(c) && !candidate(c, s)) return false;
+        }
+        return true;
+    }
+
+    /** Sand in der Bahn voraus: {@link #LANE_AHEAD} Felder weit, 3 breit, vom Boden bis 4 ueber den Fuessen. */
+    private int laneSand(BlockPos s, Direction d) {
+        Direction side = d.rotateYClockwise();
+        int n = 0;
+        for (int a = 1; a <= LANE_AHEAD; a++) {
+            for (int w = -1; w <= 1; w++) {
+                BlockPos col = s.offset(d, a).offset(side, w);
+                for (int h = -1; h <= 4; h++) {
+                    if (candidate(col.up(h), null)) n++;
+                }
+            }
+        }
+        return n;
     }
 
     /** So weit (Grad) muesste der Kopf zum Block drehen. */
@@ -922,37 +1133,45 @@ public class Farmer extends Module {
         return false;
     }
 
-    /** Naechsten Standplatz, von dem aus Sand erreichbar ist. */
+    /**
+     * Zum naechsten Sand laufen: vom Sand aus gesucht - die naechsten {@link #PLAN_CANDIDATES} Sandbloecke,
+     * fuer jeden der Standplatz in Reichweite mit dem kuerzesten Weg. Dort beginnt eine neue Bahn Richtung Sand.
+     */
     private boolean planToSand() {
         BlockPos feet = mc.player.getBlockPos();
-        int r = radius.get();
-        List<BlockPos> sand = new ArrayList<>();
-        for (BlockPos b : BlockPos.iterate(feet.add(-r, -SCAN_DOWN, -r), feet.add(r, SCAN_UP, r))) {
-            if (candidate(b, null)) sand.add(b.toImmutable());
-        }
+        List<BlockPos> sand = sandAround(feet, radius.get());
         if (sand.isEmpty()) return false;
+        sand.sort(Comparator.comparingDouble(b -> b.getSquaredDistance(feet)));
         Map<BlockPos, BlockPos> prev = explore(feet);
-        // Felder in der Reihenfolge der Breitensuche = nach Weglaenge
-        for (BlockPos stand : prev.keySet()) {
-            if (stand.equals(feet)) continue;
-            Vec3d eye = new Vec3d(stand.getX() + 0.5, stand.getY() + 1.62, stand.getZ() + 0.5);
-            BlockPos best = null;
-            int bestY = Integer.MIN_VALUE;
-            for (BlockPos b : sand) {
-                if (b.getY() <= bestY || eye.squaredDistanceTo(Vec3d.ofCenter(b)) > PLAN_REACH * PLAN_REACH) continue;
+        Map<BlockPos, Integer> dist = new HashMap<>();
+        int i = 0;
+        for (BlockPos p : prev.keySet()) dist.put(p, i++); // Reihenfolge der Breitensuche = Weglaenge
+        BlockPos bestStand = null, bestSand = null;
+        int bestCost = Integer.MAX_VALUE;
+        int reach = (int) Math.ceil(PLAN_REACH);
+        for (int k = 0; k < Math.min(PLAN_CANDIDATES, sand.size()); k++) {
+            BlockPos b = sand.get(k);
+            for (BlockPos stand : BlockPos.iterate(b.add(-reach, -3, -reach), b.add(reach, 2, reach))) {
+                Integer cost = dist.get(stand);
+                if (cost == null || cost >= bestCost || stand.equals(feet)) continue;
+                Vec3d eye = new Vec3d(stand.getX() + 0.5, stand.getY() + 1.62, stand.getZ() + 0.5);
+                if (eye.squaredDistanceTo(Vec3d.ofCenter(b)) > PLAN_REACH * PLAN_REACH) continue;
                 if (!safeToMine(b, stand) || !visible(eye, b)) continue;
-                best = b;
-                bestY = b.getY();
-            }
-            if (best != null) {
-                buildPath(prev, stand);
-                pathFor = best;
-                pathItem = null;
-                walkStuck = 0;
-                return true;
+                bestCost = cost;
+                bestStand = stand.toImmutable();
+                bestSand = b;
             }
         }
-        return false;
+        if (bestStand == null) return false;
+        buildPath(prev, bestStand);
+        pathFor = bestSand;
+        pathItem = null;
+        walkStuck = 0;
+        // Neue Bahn in Richtung des Sandes
+        lane = Direction.getFacing(bestSand.getX() - bestStand.getX(), 0, bestSand.getZ() - bestStand.getZ());
+        shiftSteps = 0;
+        afterShift = null;
+        return true;
     }
 
     private void buildPath(Map<BlockPos, BlockPos> prev, BlockPos goal) {
@@ -1013,7 +1232,7 @@ public class Farmer extends Module {
 
     private boolean areaLoaded(BlockPos pos) {
         int cx = pos.getX() >> 4, cz = pos.getZ() >> 4;
-        int r = (radius.get() >> 4) + 1;
+        int r = Math.min((radius.get() >> 4) + 1, 2); // mehr schickt mancher Server gar nicht
         for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
                 if (!mc.world.getChunkManager().isChunkLoaded(cx + dx, cz + dz)) return false;
