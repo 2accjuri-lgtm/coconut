@@ -253,6 +253,8 @@ public class Farmer extends Module {
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
+    /** Steckt gerade im Block - einmal melden. */
+    private boolean buriedTold;
     /** Gemerkt: gehoert der Sandblock zu einer grossen Flaeche? Wird regelmaessig geleert (es wird ja abgebaut). */
     private final Map<BlockPos, Boolean> patchCache = new HashMap<>();
     private int patchCacheAge;
@@ -493,6 +495,8 @@ public class Farmer extends Module {
             closeGuard--;
             if (phase == Phase.FARM && isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
         }
+        // Im Block steckend (Sand drauf gerutscht): erst freigraben - alles andere wartet
+        if (phase != Phase.START && digFree()) return;
         // Spieler in der Naehe oder von einem Mob getroffen: weg hier
         if (flee.get() && (phase == Phase.FARM || phase == Phase.SCAN || phase == Phase.EAT)) {
             String threat = threat();
@@ -1346,6 +1350,40 @@ public class Farmer extends Module {
     private boolean crosshairOn(BlockPos b) {
         BlockHitResult hit = MacroScreens.look(mc);
         return hit != null && hit.getBlockPos().equals(b);
+    }
+
+    // ------------------------------------------------------------------ Freigraben
+
+    /**
+     * Steckt er in einem Block (Sand/Kies ist auf ihn gerutscht - Erstickungsschaden): sofort freigraben, vor allem
+     * anderen. Abgebaut wird, worin Kopf oder Fuesse stecken - ohne auf das Fadenkreuz zu warten, er steht ja drin.
+     * @return true, solange gegraben wird
+     */
+    private boolean digFree() {
+        if (!mc.player.isInsideWall()) {
+            if (buriedTold) mc.interactionManager.cancelBlockBreaking();
+            buriedTold = false;
+            return false;
+        }
+        BlockPos head = BlockPos.ofFloored(mc.player.getEyePos()), feet = mc.player.getBlockPos();
+        BlockPos block = null;
+        for (BlockPos c : new BlockPos[] {head, feet}) {
+            BlockState st = mc.world.getBlockState(c);
+            if (!st.getCollisionShape(mc.world, c).isEmpty() && st.getHardness(mc.world, c) >= 0) {
+                block = c;
+                break;
+            }
+        }
+        if (block == null) return false;
+        if (!buriedTold) {
+            buriedTold = true;
+            warning("Steckt im Block (Erstickungsgefahr) - grabe mich frei.");
+        }
+        releaseMovement();
+        selectShovel();
+        this.head.lookAt(mc.player, Vec3d.ofCenter(block));
+        if (mc.interactionManager.updateBlockBreakingProgress(block, Direction.DOWN)) mc.player.swingHand(Hand.MAIN_HAND);
+        return true;
     }
 
     // ------------------------------------------------------------------ Hochbauen
