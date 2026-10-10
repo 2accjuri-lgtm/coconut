@@ -236,6 +236,11 @@ public class Farmer extends Module {
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
+    /** Wegen eines Spielers zum Spawn: dort sind immer Spieler - die zaehlen nicht, bis er per /rtp weg ist. */
+    private ClientWorld spawnWorld;
+    private Vec3d spawnPos;
+    /** Nach /spawn: so lange stehen, bis er wirklich da ist (Serverwechsel, Gegend geladen). */
+    private int spawnSettle;
     private int closeGuard;
 
     // Ein-/Ausschalten, Reconnect
@@ -337,6 +342,8 @@ public class Farmer extends Module {
             if (phase == Phase.RTP_MENU || phase == Phase.RTP_WAIT) {
                 phase = Phase.RTP_WAIT;
                 if (timer < 100) timer = 100;
+            } else if (phase == Phase.SPAWN) {
+                spawnSettle = SETTLE_TICKS;
             } else if (phase == Phase.EAT || phase == Phase.ORDER || phase == Phase.FARM || phase == Phase.SCAN
                 || phase == Phase.REPAIR || phase == Phase.SHOP) {
                 beginSettle();
@@ -481,6 +488,11 @@ public class Farmer extends Module {
             hitByEntity = false;
             return "Von einem Mob/Spieler getroffen";
         }
+        // Am Spawn (nach der Flucht dorthin) sind immer Spieler - erst wieder zaehlen, wenn er weg ist
+        if (spawnWorld != null) {
+            if (mc.world == spawnWorld && mc.player.getEntityPos().distanceTo(spawnPos) < 150) return null;
+            spawnWorld = null;
+        }
         for (PlayerEntity p : mc.world.getPlayers()) {
             if (p == mc.player || mc.getNetworkHandler().getPlayerListEntry(p.getUuid()) == null) continue;
             if (p.squaredDistanceTo(mc.player) <= PLAYER_RANGE * PLAYER_RANGE) return "Spieler " + p.getName().getString() + " in der Naehe";
@@ -502,11 +514,21 @@ public class Farmer extends Module {
         mc.getNetworkHandler().sendChatCommand("spawn");
         phase = Phase.SPAWN;
         timer = SPAWN_WAIT;
+        spawnSettle = 0;
     }
 
     private void spawnTick() {
         releaseKeys();
-        if (teleported() || --timer <= 0) startRtp(null);
+        if (spawnSettle == 0) {
+            if (!teleported() && --timer > 0) return;
+            spawnSettle = SETTLE_TICKS;
+        }
+        // Angekommen? Ladescreen weg, Gegend geladen, ein paar Ticks im Spiel - sonst geht das /rtp verloren
+        if (!MacroScreens.passive(mc.currentScreen) || !areaLoaded(mc.player.getBlockPos()) || mc.player.age < 40) return;
+        if (--spawnSettle > 0) return;
+        spawnWorld = mc.world;
+        spawnPos = mc.player.getEntityPos();
+        startRtp(null);
     }
 
     // ------------------------------------------------------------------ /rtp
@@ -524,13 +546,15 @@ public class Farmer extends Module {
     private void rtpTick() {
         releaseKeys();
         if (rtpGap > 0) return;
-        // Befehle bei offenem Menue fuehrt HugoSMP nicht aus
+        // Befehle bei offenem Menue fuehrt HugoSMP nicht aus. Ladescreen (gerade beigetreten): abwarten, nicht wegklicken
         if (mc.currentScreen != null) {
             if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
-            else mc.setScreen(null);
+            else if (MacroScreens.passive(mc.currentScreen)) MacroScreens.closePassive(mc);
+            else return;
             timer = AFTER_CLOSE;
             return;
         }
+        if (mc.player.age < 40 || !areaLoaded(mc.player.getBlockPos())) return;
         if (timer > 0) {
             timer--;
             return;
