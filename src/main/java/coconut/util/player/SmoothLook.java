@@ -15,9 +15,21 @@ public final class SmoothLook {
     private static final double TAU = 0.08;
     private static final double MAX_SPEED = 480;
 
+    private final double tau;
+    private final double maxSpeed;
     private Float yaw;
     private Float pitch;
     private long last;
+
+    public SmoothLook() {
+        this(TAU, MAX_SPEED);
+    }
+
+    /** Eigenes Tempo: Zeitkonstante (s) und Hoechstgeschwindigkeit (Grad/s). */
+    public SmoothLook(double tau, double maxSpeed) {
+        this.tau = tau;
+        this.maxSpeed = maxSpeed;
+    }
 
     public void yaw(float target) {
         yaw = target;
@@ -69,7 +81,7 @@ public final class SmoothLook {
         double dy = yaw == null ? 0 : MathHelper.wrapDegrees(yaw - p.getYaw());
         double dp = pitch == null ? 0 : pitch - p.getPitch();
         if (dy == 0 && dp == 0) return;
-        double k = 1 - Math.exp(-dt / TAU), max = MAX_SPEED * dt;
+        double k = 1 - Math.exp(-dt / tau), max = maxSpeed * dt;
         double sy = Math.abs(dy) < 0.05 ? dy : MathHelper.clamp(dy * k, -max, max);
         double sp = Math.abs(dp) < 0.05 ? dp : MathHelper.clamp(dp * k, -max, max);
         // Den Spieler direkt drehen (wie die Maus, auch das Vorbild fuer die Bild-Zwischenstufe) - nicht ueber

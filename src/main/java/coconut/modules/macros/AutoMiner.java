@@ -17,6 +17,7 @@ import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.setting.StringSetting;
 import coconut.util.player.InvUtils;
+import coconut.util.player.MacroScreens;
 import coconut.util.player.SmoothLook;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -186,7 +187,7 @@ public class AutoMiner extends Module {
     /** Ging ein Block nach einem Versuch nicht kaputt: so lange Pause, dann neu (1 s). */
     private static final int RETRY_PAUSE = 20;
     /** So oft hintereinander zurueckgesetzt, genau vor dir auf der Spur: Abbauverbot (Grenzzone) - oben drueber. */
-    private static final int ZONE_FAILS = 3;
+    private static final int ZONE_FAILS = 5;
     /** Ohne Server-Wechsel wird so weit hinter dem ersten gesperrten Block oben getestet, ob man wieder graben darf. */
     private static final int NO_TRANSFER_WALK = 24;
     private static final int MAX_SHIFTS = 16;
@@ -229,6 +230,7 @@ public class AutoMiner extends Module {
     private static final int TOTEM_STOCK = 2;
     private static final double PEARL_MAX_PRICE = 1000;
     private static final double TOTEM_MAX_PRICE = 1000;
+    private static final double PICK_MAX_PRICE = 5000;
     /** Sackgasse: so viele Felder auf einmal zurueck, so oft hintereinander. */
     private static final int RETREAT_STEP = 5;
     private static final int MAX_RETREATS = 5;
@@ -238,6 +240,11 @@ public class AutoMiner extends Module {
     private static final double RESUME_RADIUS = 10;
     private static final int RESUME_SETTLE = 40;
     private static final long RESUME_WINDOW_NS = 30L * 60 * 1_000_000_000L;
+    /** Weitermachen nach einem Problem: so lange kurz stehen; nach so vielen in 2 min eine Minute Pause. */
+    private static final int RECOVER_SETTLE = 40;
+    private static final int RECOVER_PAUSE_AFTER = 6;
+    private static final int RECOVER_PAUSE = 1200;
+    private static final long RECOVER_WINDOW_NS = 120L * 1_000_000_000L;
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
     /** Damit wird hochgebaut: einfache Bloecke, die beim Graben anfallen - nichts Wertvolles, nichts, was rutscht. */
     private static final Set<Item> BUILD_BLOCKS = Set.of(Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.DEEPSLATE,
@@ -272,8 +279,14 @@ public class AutoMiner extends Module {
     private boolean healWait;
     /** Gerade erst beigetreten (Position und Gegend noch nicht da): erst danach richtig starten. */
     private boolean deferredStart;
+    /** Nie aufhoeren: so oft hintereinander neu angefangen; nach Einstiegsproblemen 2 hoch statt 1x1. */
+    private int recoveries;
+    private long lastRecover;
+    private boolean noCrawl;
     private boolean xpEmptyTold;
     private int swapStage;
+    /** Totem gerade in die Nebenhand getauscht: so lange warten. */
+    private int totemWait;
     /** Zuletzt betretene Felder auf der Tunnelhoehe - der Rueckzug aus einer Sackgasse laeuft sie zurueck. */
     private final ArrayDeque<BlockPos> trail = new ArrayDeque<>();
     private final SellRun sellRun = new SellRun();
@@ -424,7 +437,20 @@ public class AutoMiner extends Module {
             return;
         }
         deferredStart = false;
-        dir = mc.player.getHorizontalFacing();
+        noCrawl = false;
+        recoveries = 0;
+        initRun(mc.player.getHorizontalFacing());
+        commandCooldown = 0;
+        shopCooldown = 0;
+        sellCooldown = 0;
+        needCooldown.clear();
+        sellRefused.clear();
+        info("Grabe nach %s auf Hoehe %d (%s).", dirName(dir), laneY, crawlMode() ? "1x1, kriechend" : "2 hoch");
+    }
+
+    /** Neuer Lauf an der aktuellen Stelle: Richtung {@code d}, Hoehe und Startlinie von hier. */
+    private void initRun(Direction d) {
+        dir = d;
         laneY = mc.player.getBlockPos().getY();
         homeLane = lateral(mc.player.getBlockPos());
         returnAfter = Integer.MIN_VALUE;
@@ -453,14 +479,9 @@ public class AutoMiner extends Module {
         pausedWorld = null;
         stuck = 0;
         lastFeet = feet;
-        commandCooldown = 0;
-        shopCooldown = 0;
-        sellCooldown = 0;
-        needCooldown.clear();
         trail.clear();
         repairSwapSlot = -1;
         swapStage = 0;
-        sellRefused.clear();
         entry = null;
         pearlWait = 0;
         pearlTries = 0;
@@ -470,7 +491,6 @@ public class AutoMiner extends Module {
         resets.clear();
         healWait = false;
         orbWait = 0;
-        info("Grabe nach %s auf Hoehe %d (%s).", dirName(dir), laneY, crawl.get() ? "1x1, kriechend" : "2 hoch");
     }
 
     @Override
@@ -541,7 +561,7 @@ public class AutoMiner extends Module {
     private void onTick(TickEvent.Post event) {
         if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
         if (deferredStart) {
-            if (mc.player.age >= 40 && mc.currentScreen == null && areaLoaded(mc.player.getBlockPos())) onActivate();
+            if (mc.player.age >= 40 && MacroScreens.passive(mc.currentScreen) && areaLoaded(mc.player.getBlockPos())) onActivate();
             return;
         }
         // Neue Welt ohne Modul-Neustart (Server schickt nur einen Respawn): auch ein Server-Wechsel
@@ -572,7 +592,7 @@ public class AutoMiner extends Module {
             return;
         }
 
-        if (mc.currentScreen != null) {
+        if (!MacroScreens.passive(mc.currentScreen)) {
             releaseKeys();
             return;
         }
@@ -608,6 +628,11 @@ public class AutoMiner extends Module {
                 // oben, beim Runtergraben), nur nicht mitten im Sprung oder Perlenwurf
                 if (canPause && pearlWait == 0 && shopCooldown == 0 && shopNeeded()) {
                     startShopping();
+                    return;
+                }
+                // Gekauftes Totem in die leere Nebenhand
+                if (canPause && state == State.MINE && equipTotem()) {
+                    releaseKeys();
                     return;
                 }
                 if (canPause && needsFood()) {
@@ -653,7 +678,7 @@ public class AutoMiner extends Module {
             }
         }
 
-        if (crawl.get() && !crawling()) {
+        if (crawlMode() && !crawling()) {
             entryTick(feet);
             return;
         }
@@ -717,7 +742,7 @@ public class AutoMiner extends Module {
             BlockPos[] cells = cells(cell);
             if (open(cells)) {
                 // Schon frei: weiter, solange beim Graben nichts Gefaehrliches daneben aufgetaucht ist
-                if (safeCell(cell, dir, !crawl.get())) continue;
+                if (safeCell(cell, dir, !crawlMode())) continue;
                 evade(stand);
                 return;
             }
@@ -734,7 +759,7 @@ public class AutoMiner extends Module {
 
     /** Fuss- und (aufrecht) Kopfblock eines Feldes - oben zuerst, damit der Kopf frei ist. */
     private BlockPos[] cells(BlockPos cell) {
-        return crawl.get() ? new BlockPos[] {cell} : new BlockPos[] {cell.up(), cell};
+        return crawlMode() ? new BlockPos[] {cell} : new BlockPos[] {cell.up(), cell};
     }
 
     /** Selbst frei gegraben (fremde Luft zaehlt nicht - das ist eine Hoehle). */
@@ -817,6 +842,12 @@ public class AutoMiner extends Module {
                 if (buyInShop.get() && repairCommand.get().isBlank() && mendingLowPick() >= 0) {
                     releaseKeys();
                     if (stuck % 200 == 0) info("Spitzhacke fast kaputt - warte auf Erfahrungsflaschen aus dem Shop.");
+                    stuck = 0;
+                    return true;
+                }
+                if (buyInShop.get()) {
+                    releaseKeys();
+                    if (stuck % 200 == 0) info("Keine brauchbare Spitzhacke - warte auf den Nachkauf im /shop.");
                     stuck = 0;
                     return true;
                 }
@@ -913,9 +944,10 @@ public class AutoMiner extends Module {
      * @return die Seite, an der abgebaut wird
      */
     private Direction aimAt(BlockPos cell) {
-        if (crosshairOn(cell)) {
+        BlockHitResult look = MacroScreens.look(mc);
+        if (look != null && look.getBlockPos().equals(cell)) {
             // Schon drauf: weiter zum bisherigen Ziel drehen lassen statt anzuhalten (sonst Stop-and-go beim Laufen)
-            return ((net.minecraft.util.hit.BlockHitResult) mc.crosshairTarget).getSide();
+            return look.getSide();
         }
         Direction face = facing(cell);
         Vec3d point = Vec3d.ofCenter(cell).add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
@@ -927,8 +959,8 @@ public class AutoMiner extends Module {
 
     /** Trifft das Fadenkreuz diesen Block? */
     private boolean crosshairOn(BlockPos cell) {
-        return mc.crosshairTarget instanceof net.minecraft.util.hit.BlockHitResult hit
-            && hit.getType() == net.minecraft.util.hit.HitResult.Type.BLOCK && hit.getBlockPos().equals(cell);
+        BlockHitResult look = MacroScreens.look(mc);
+        return look != null && look.getBlockPos().equals(cell);
     }
 
     private boolean crawling() {
@@ -1041,7 +1073,7 @@ public class AutoMiner extends Module {
         int laneP = lateral(stand), standA = along(stand);
         int hazardA = standA + 1;
         for (int k = 1; k <= LOOKAHEAD; k++) {
-            if (!safeCell(stand.offset(dir, k), dir, !crawl.get())) {
+            if (!safeCell(stand.offset(dir, k), dir, !crawlMode())) {
                 hazardA = standA + k;
                 break;
             }
@@ -1145,14 +1177,14 @@ public class AutoMiner extends Module {
     private boolean laneClear(BlockPos from, int hazardA) {
         int until = Math.max(LOOKAHEAD, hazardA + 1 - along(from));
         for (int k = 1; k <= until; k++) {
-            if (!safeCell(from.offset(dir, k), dir, !crawl.get())) return false;
+            if (!safeCell(from.offset(dir, k), dir, !crawlMode())) return false;
         }
         return true;
     }
 
     /** Wie {@link #safeCell}, aber in alle vier Richtungen geprueft - fuer Umwege, die abbiegen. */
     private boolean safeSpot(BlockPos pos) {
-        return safeCell(pos, null, !crawl.get());
+        return safeCell(pos, null, !crawlMode());
     }
 
     /** Position entlang der Grabrichtung bzw. quer dazu (nach rechts positiv). */
@@ -1172,7 +1204,7 @@ public class AutoMiner extends Module {
 
     private boolean safeAhead(BlockPos feet, Direction d) {
         for (int k = 1; k <= LOOKAHEAD; k++) {
-            if (!safeCell(feet.offset(d, k), d, !crawl.get())) return false;
+            if (!safeCell(feet.offset(d, k), d, !crawlMode())) return false;
         }
         return true;
     }
@@ -2135,6 +2167,33 @@ public class AutoMiner extends Module {
         return s.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
     }
 
+    /**
+     * Ein Totem im Inventar, die Nebenhand leer: hinein damit (wie Taste F, ohne Inventarklick). Belegte
+     * Nebenhand wird nie ueberschrieben. Danach kurz warten, bis der Server getauscht hat.
+     * @return true, wenn gerade getauscht wird
+     */
+    private boolean equipTotem() {
+        if (totemWait > 0) {
+            totemWait--;
+            return true;
+        }
+        if (!mc.player.getOffHandStack().isEmpty()) return false;
+        int t = -1;
+        for (int i = 0; i < 36 && t < 0; i++) if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) t = i;
+        if (t < 0) return false;
+        mc.interactionManager.cancelBlockBreaking();
+        if (t >= 9) {
+            int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+            InvUtils.move().from(t).toHotbar(spare);
+            t = spare;
+        }
+        mc.player.getInventory().setSelectedSlot(t);
+        swapHands();
+        totemWait = 4;
+        info("Totem in die Nebenhand.");
+        return true;
+    }
+
     /** Taste F: Hand und Nebenhand tauschen (wie Vanilla, ohne Inventar-Klick). */
     private void swapHands() {
         ((IClientPlayerInteractionManager) mc.interactionManager).coconut$syncSelected();
@@ -2310,7 +2369,26 @@ public class AutoMiner extends Module {
 
     /** Keine Enderperle fuer den Einstieg in den 1x1-Gang? (Beim Kriechen wird keine gebraucht.) */
     private boolean shopPearlNeeded() {
-        return buyInShop.get() && crawl.get() && !crawling() && findPearl() < 0;
+        return buyInShop.get() && crawlMode() && !crawling() && findPearl() < 0;
+    }
+
+    /** Keine Spitzhacke mehr (auch keine, die sich reparieren liesse)? */
+    private boolean shopPickNeeded() {
+        return buyInShop.get() && bestPickaxe(true) < 0 && mendingLowPick() < 0;
+    }
+
+    private static boolean shopPick(String key) {
+        Item item = itemOf(key);
+        return item != null && new ItemStack(item).isIn(ItemTags.PICKAXES);
+    }
+
+    /** Was eine Spitzhacke taugt: Haltbarkeit mal Abbautempo. */
+    private static double pickWorth(String key) {
+        Item item = itemOf(key);
+        if (item == null) return 0;
+        double speed = item == Items.NETHERITE_PICKAXE ? 9 : item == Items.DIAMOND_PICKAXE ? 8 : item == Items.IRON_PICKAXE ? 6
+            : item == Items.GOLDEN_PICKAXE ? 12 : item == Items.STONE_PICKAXE ? 4 : 2;
+        return speed * Math.max(1, new ItemStack(item).getMaxDamage());
     }
 
     /** Kein Totem im Inventar und nicht in der Nebenhand? */
@@ -2321,14 +2399,16 @@ public class AutoMiner extends Module {
     }
 
     private boolean shopNeeded() {
-        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("pearl", shopPearlNeeded()) || due("totem", shopTotemNeeded());
+        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("pearl", shopPearlNeeded()) || due("totem", shopTotemNeeded())
+            || due("pick", shopPickNeeded());
     }
 
     private void startShopping() {
         boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), pearl = due("pearl", shopPearlNeeded()),
-            totem = due("totem", shopTotemNeeded());
+            totem = due("totem", shopTotemNeeded()), pick = due("pick", shopPickNeeded());
         mc.interactionManager.cancelBlockBreaking();
         releaseKeys();
+        MacroScreens.closePassive(mc); // der Einkauf braucht ein freies Fenster
         List<KitEntry> kit = new ArrayList<>();
         List<String> names = new ArrayList<>();
         if (xp) {
@@ -2343,8 +2423,15 @@ public class AutoMiner extends Module {
             kit.add(new KitEntry(-1, "minecraft:totem_of_undying", TOTEM_STOCK, TOTEM_MAX_PRICE));
             names.add("Totem");
         }
-        List<KitRun.AnyOf> any = food ? List.of(new KitRun.AnyOf("Essen", AutoMiner::shopFood, AutoMiner::foodWorth, SHOP_AMOUNT, FOOD_MAX_PRICE)) : List.of();
-        if (food) names.add(0, "Essen");
+        List<KitRun.AnyOf> any = new ArrayList<>();
+        if (food) {
+            any.add(new KitRun.AnyOf("Essen", AutoMiner::shopFood, AutoMiner::foodWorth, SHOP_AMOUNT, FOOD_MAX_PRICE));
+            names.add(0, "Essen");
+        }
+        if (pick) {
+            any.add(new KitRun.AnyOf("Spitzhacke", AutoMiner::shopPick, AutoMiner::pickWorth, 1, PICK_MAX_PRICE));
+            names.add("Spitzhacke");
+        }
         info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
         afterBreak = state;
         state = State.SHOP;
@@ -2362,6 +2449,7 @@ public class AutoMiner extends Module {
         if (due("xp", shopXpNeeded())) failed.add("xp");
         if (due("pearl", shopPearlNeeded())) failed.add("pearl");
         if (due("totem", shopTotemNeeded())) failed.add("totem");
+        if (due("pick", shopPickNeeded())) failed.add("pick");
         for (String w : failed) needCooldown.put(w, SHOP_RETRY);
         if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
     }
@@ -2447,6 +2535,7 @@ public class AutoMiner extends Module {
         info(freeSlots() == 0 ? "Inventar voll - verkaufe Unnoetiges per /sell." : "Zu wenig Platz fuer den Nachkauf - verkaufe Unnoetiges per /sell.");
         afterBreak = state;
         state = State.SELL;
+        MacroScreens.closePassive(mc);
         sellRun.start(mc, this::sellable, SELL_CLICK_DELAY);
         if (!sellRun.running()) finishSelling();
     }
@@ -2510,12 +2599,67 @@ public class AutoMiner extends Module {
 
     // ------------------------------------------------------------------ Helfer
 
+    /**
+     * Ein Problem, bei dem es frueher aufhoerte - jetzt geht es anders weiter (Nutzerwunsch: nie stoppen):
+     * <ul>
+     *   <li>Runtergraben (Wasser-/Hoehle darunter, gesperrt): auf der aktuellen Hoehe weitergraben.</li>
+     *   <li>Hochbauen/oben (kein Weg, keine Bloecke): die Grenze lassen, wieder runter und 90 Grad gedreht weiter.</li>
+     *   <li>Im Tunnel (kein Weg, festgefahren, gefallen, Einstieg): hier neu anfangen, 90 Grad gedreht. Nach
+     *       wiederholten Einstiegsproblemen 2 hoch statt 1x1 (braucht keine Perle).</li>
+     * </ul>
+     * Viele Probleme kurz hintereinander: erst eine Minute warten.
+     */
     private void stop(String why) {
-        warning("Gestoppt: %s", why);
-        state = State.MINE; // beim naechsten Einschalten frisch anfangen, nicht als Server-Wechsel weitermachen
         releaseKeys();
         mc.interactionManager.cancelBlockBreaking();
-        toggle();
+        breaking = null;
+        retryPause = 0;
+        route.clear();
+        long now = System.nanoTime();
+        if (now - lastRecover > RECOVER_WINDOW_NS) recoveries = 0;
+        lastRecover = now;
+        recoveries++;
+        BlockPos feet = mc.player.getBlockPos();
+        Direction turned = dir == null ? mc.player.getHorizontalFacing() : dir.rotateYClockwise();
+        switch (state == State.EAT || state == State.REPAIR || state == State.SHOP || state == State.SELL ? afterBreak : state) {
+            case DESCEND -> {
+                warning("%s - grabe auf Hoehe %d weiter.", why, feet.getY());
+                laneY = feet.getY();
+                diving = false;
+                wetShaft = false;
+                airBreak = false;
+                finishCrossing(feet);
+            }
+            case ASCEND -> {
+                warning("%s - lasse die Grenze, grabe wieder runter und dann nach %s.", why, dirName(turned));
+                dir = turned;
+                drainUp = false;
+                pillarBase = null;
+                startDescent(feet);
+            }
+            case SURFACE -> {
+                warning("%s - grabe hier wieder runter und dann nach %s.", why, dirName(turned));
+                dir = turned;
+                descendAlong = Integer.MIN_VALUE;
+                surfaceStuck = 0;
+                noPath = 0;
+            }
+            default -> {
+                if (crawlMode() && recoveries >= 3) {
+                    noCrawl = true;
+                    info("Mehrmals Probleme mit dem 1x1-Einstieg - grabe vorerst 2 hoch.");
+                }
+                warning("%s - fange hier neu an, nach %s.", why, dirName(turned));
+                initRun(turned);
+            }
+        }
+        settleTicks = recoveries >= RECOVER_PAUSE_AFTER ? RECOVER_PAUSE : RECOVER_SETTLE;
+        if (settleTicks == RECOVER_PAUSE) info("Viele Probleme hintereinander - warte eine Minute.");
+    }
+
+    /** 1x1-Kriechgang - ausser er musste nach Einstiegsproblemen auf 2 hoch ausweichen. */
+    private boolean crawlMode() {
+        return crawl.get() && !noCrawl;
     }
 
     private static String dirName(Direction d) {

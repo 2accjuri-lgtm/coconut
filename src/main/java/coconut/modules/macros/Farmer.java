@@ -19,6 +19,7 @@ import coconut.setting.IntSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.util.player.InvUtils;
+import coconut.util.player.MacroScreens;
 import coconut.util.player.SmoothLook;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -29,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -51,6 +53,8 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.network.packet.s2c.play.EntityDamageS2CPacket;
 import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
@@ -124,6 +128,12 @@ public class Farmer extends Module {
         .defaultValue(true)
         .build());
 
+    private final Setting<Boolean> flee = sgGeneral.add(new BoolSetting.Builder()
+        .name("flee")
+        .description("Ein anderer Spieler in der Naehe oder von einem Mob getroffen: /spawn, dann per /rtp woanders weiter.")
+        .defaultValue(true)
+        .build());
+
     /** Was gefarmt wird und unter welchem Suchwort es in /order steht. */
     private static final Block FARM_BLOCK = Blocks.SAND;
     private static final Item FARM_ITEM = Items.SAND;
@@ -148,6 +158,17 @@ public class Farmer extends Module {
     /** Wegplanung: so viele naechste Sandbloecke werden durchgerechnet. */
     private static final int PLAN_CANDIDATES = 60;
     private static final int MAX_LANE_TURNS = 4;
+    /** Nur zusammenhaengender Sand ab so vielen Bloecken zaehlt - einzelne Bloecke sind den Weg nicht wert. */
+    private static final int MIN_CLUSTER = 16;
+    /** Wegsuche: ein Schritt kostet 1, ein Sandblock, der dafuer weg muss, so viel mehr. */
+    private static final int DIG_COST = 3;
+    /** So weit ist ein anderer Spieler "in der Naehe" (Bloecke); nach /spawn so lange auf den Teleport warten. */
+    private static final double PLAYER_RANGE = 64;
+    private static final int SPAWN_WAIT = 300;
+    /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
+    private static final int CLOSE_GUARD = 60;
+    private static final int TOTEM_STOCK = 1;
+    private static final double TOTEM_MAX_PRICE = 1000;
     private static final int MAX_STEP_DOWN = 3;
     /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
     private static final float AIM_TOLERANCE = 4;
@@ -205,11 +226,15 @@ public class Farmer extends Module {
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
 
-    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, REPAIR, SHOP, ORDER }
+    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, REPAIR, SHOP, ORDER, SPAWN }
     private enum OrderStep { CLOSE, LIST, DELIVER_MENU, CONFIRM, RESULT }
 
     private Phase phase = Phase.START;
-    private final SmoothLook head = new SmoothLook();
+    /** Schneller als beim Auto Miner: beim Sand kommt es auf jeden Tick an. */
+    private final SmoothLook head = new SmoothLook(0.045, 900);
+    /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
+    private volatile boolean hitByEntity;
+    private int closeGuard;
 
     // Ein-/Ausschalten, Reconnect
     private boolean manualOff;
@@ -253,6 +278,8 @@ public class Farmer extends Module {
     // Reparieren (Schaufel in der Nebenhand, Flaschen werfen) und Nachkauf im /shop
     private int repairSwapSlot = -1;
     private int swapStage;
+    /** Totem gerade in die Nebenhand getauscht: so lange warten. */
+    private int totemWait;
     private int orbWait;
     private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
     private int shopCooldown;
@@ -379,6 +406,12 @@ public class Farmer extends Module {
 
     @EventHandler
     private void onReceive(PacketEvent.Receive event) {
+        // Schaden mit Verursacher (Mob, Pfeil, Spieler) - Fall, Kaktus, Hunger haben keinen
+        if (event.packet instanceof EntityDamageS2CPacket dmg && mc.player != null && dmg.entityId() == mc.player.getId()
+            && (dmg.sourceCauseId() >= 0 || dmg.sourceDirectId() >= 0)) {
+            hitByEntity = true;
+            return;
+        }
         if (!(event.packet instanceof GameMessageS2CPacket msg) || msg.overlay()) return;
         String text = msg.content().getString();
         if (text.contains("Geliefert")) deliveredChat = text;
@@ -397,6 +430,21 @@ public class Farmer extends Module {
         if (rtpGap > 0) rtpGap--;
         if (shopCooldown > 0) shopCooldown--;
         needCooldown.replaceAll((k, v) -> Math.max(0, v - 1));
+        // Nach dem Liefern oeffnet der Server die Order-Liste nochmal - zumachen
+        if (closeGuard > 0) {
+            closeGuard--;
+            if (phase == Phase.FARM && isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        }
+        // Spieler in der Naehe oder von einem Mob getroffen: weg hier
+        if (flee.get() && (phase == Phase.FARM || phase == Phase.SCAN || phase == Phase.EAT)) {
+            String threat = threat();
+            if (threat != null) {
+                startSpawn(threat);
+                return;
+            }
+        } else {
+            hitByEntity = false;
+        }
 
         switch (phase) {
             case START -> {
@@ -416,7 +464,44 @@ public class Farmer extends Module {
             }
             case ORDER -> orderTick();
             case FARM -> farmTick();
+            case SPAWN -> spawnTick();
         }
+    }
+
+    // ------------------------------------------------------------------ Weg vor Spielern und Mobs
+
+    /** Grund zum Fliehen: ein anderer echter Spieler (steht in der Tab-Liste) in der Naehe, oder Treffer durch ein Wesen. */
+    private String threat() {
+        if (hitByEntity) {
+            hitByEntity = false;
+            return "Von einem Mob/Spieler getroffen";
+        }
+        for (PlayerEntity p : mc.world.getPlayers()) {
+            if (p == mc.player || mc.getNetworkHandler().getPlayerListEntry(p.getUuid()) == null) continue;
+            if (p.squaredDistanceTo(mc.player) <= PLAYER_RANGE * PLAYER_RANGE) return "Spieler " + p.getName().getString() + " in der Naehe";
+        }
+        return null;
+    }
+
+    /** /spawn schicken und stillhalten (Bewegung bricht den Teleport ab), dann per /rtp woanders weiter. */
+    private void startSpawn(String why) {
+        mc.interactionManager.cancelBlockBreaking();
+        mc.options.useKey.setPressed(false);
+        releaseKeys();
+        target = null;
+        path.clear();
+        if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        warning("%s - /spawn, dann woanders weiter.", why);
+        rtpWorld = mc.world;
+        rtpPos = mc.player.getEntityPos();
+        mc.getNetworkHandler().sendChatCommand("spawn");
+        phase = Phase.SPAWN;
+        timer = SPAWN_WAIT;
+    }
+
+    private void spawnTick() {
+        releaseKeys();
+        if (teleported() || --timer <= 0) startRtp(null);
     }
 
     // ------------------------------------------------------------------ /rtp
@@ -527,7 +612,7 @@ public class Farmer extends Module {
 
     private void settleTick() {
         releaseKeys();
-        if (mc.currentScreen != null && !isContainer(mc.currentScreen)) return; // Ladescreen
+        if (!MacroScreens.passive(mc.currentScreen) && !isContainer(mc.currentScreen)) return; // Ladescreen
         if (!areaLoaded(mc.player.getBlockPos()) || mc.player.age < 20) {
             timer = SETTLE_TICKS;
             return;
@@ -599,13 +684,35 @@ public class Farmer extends Module {
         for (BlockPos b : BlockPos.iterate(feet.add(-n, -SCAN_DOWN, -n), feet.add(n, SCAN_UP, n))) {
             if (candidate(b, null)) found.add(b.toImmutable());
         }
-        return new ArrayList<>(found);
+        return clusters(found);
+    }
+
+    /** Nur Sand aus zusammenhaengenden Flaechen ab {@link #MIN_CLUSTER} Bloecken - einzelne Bloecke und Flecken lohnen den Weg nicht. */
+    private static List<BlockPos> clusters(Set<BlockPos> found) {
+        List<BlockPos> keep = new ArrayList<>();
+        Set<BlockPos> seen = new HashSet<>();
+        for (BlockPos start : found) {
+            if (!seen.add(start)) continue;
+            List<BlockPos> part = new ArrayList<>();
+            ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+            queue.add(start);
+            while (!queue.isEmpty()) {
+                BlockPos c = queue.poll();
+                part.add(c);
+                for (Direction d : Direction.values()) {
+                    BlockPos nb = c.offset(d);
+                    if (found.contains(nb) && seen.add(nb)) queue.add(nb);
+                }
+            }
+            if (part.size() >= MIN_CLUSTER) keep.addAll(part);
+        }
+        return keep;
     }
 
     // ------------------------------------------------------------------ Farmen
 
     private void farmTick() {
-        if (mc.currentScreen != null) {
+        if (!MacroScreens.passive(mc.currentScreen)) {
             releaseKeys();
             return;
         }
@@ -661,6 +768,11 @@ public class Farmer extends Module {
             }
         }
 
+        // Gekauftes Totem in die leere Nebenhand
+        if (standing && equipTotem()) {
+            releaseKeys();
+            return;
+        }
         // Ins Wasser gefallen: hochschwimmen, raus - und haengt er zu lange drin, woanders hin
         if (mc.player.isTouchingWater()) {
             if (++inWater > WATER_LIMIT) {
@@ -738,6 +850,8 @@ public class Farmer extends Module {
         if (planToItem()) return;
         // Zum naechsten Sand laufen
         if (planToSand()) return;
+        // Weiter weg (doppelter Umkreis) noch viel Sand: hinlaufen statt /rtp
+        if (planFar()) return;
         startRtp(harvested > 0 ? "Hier ist kein erreichbarer Sand mehr" : "Kein erreichbarer Sand");
     }
 
@@ -768,8 +882,8 @@ public class Farmer extends Module {
         Vec3d center = Vec3d.ofCenter(target);
         head.lookAt(mc.player, center);
         // Nachgerutschter Sand liegt jetzt vor dem Ziel: den nehmen, den man ohnehin anschaut
-        if (!crosshairOn(target) && mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK
-            && !hit.getBlockPos().equals(target) && candidate(hit.getBlockPos(), mc.player.getBlockPos())
+        BlockHitResult hit = MacroScreens.look(mc);
+        if (hit != null && !hit.getBlockPos().equals(target) && candidate(hit.getBlockPos(), mc.player.getBlockPos())
             && hit.getBlockPos().getSquaredDistance(target) <= 3) {
             target = hit.getBlockPos().toImmutable();
             breakingTicks = 0;
@@ -788,7 +902,7 @@ public class Farmer extends Module {
             giveUp(target);
             return;
         }
-        Direction side = ((BlockHitResult) mc.crosshairTarget).getSide();
+        Direction side = MacroScreens.look(mc).getSide();
         if (mc.interactionManager.updateBlockBreakingProgress(target, side)) {
             mc.world.spawnBlockBreakingParticle(target, side);
             mc.player.swingHand(Hand.MAIN_HAND);
@@ -796,6 +910,14 @@ public class Farmer extends Module {
         if (mc.world.getBlockState(target).isAir()) {
             if (!(mc.world.getBlockState(target.up()).getBlock() instanceof FallingBlock)) mined.add(target);
             target = null;
+            // Gleich weiter zum naechsten Block der Bahn - kein leerer Tick dazwischen
+            if (lane != null && path.isEmpty()) {
+                BlockPos next = stripTarget();
+                if (next != null) {
+                    startMining(next);
+                    if (target != null) head.lookAt(mc.player, Vec3d.ofCenter(target));
+                }
+            }
         }
     }
 
@@ -1027,32 +1149,82 @@ public class Farmer extends Module {
     }
 
     private boolean crosshairOn(BlockPos b) {
-        return mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b);
+        BlockHitResult hit = MacroScreens.look(mc);
+        return hit != null && hit.getBlockPos().equals(b);
     }
 
     // ------------------------------------------------------------------ Wege
 
-    /** Breitensuche ueber begehbare Felder (Fusshoehe) bis zum Umkreis; liefert die Vorgaenger. */
+    /** Ergebnis der Wegsuche: Vorgaenger und Kosten je Feld (Fusshoehe). */
+    private record Explore(Map<BlockPos, BlockPos> prev, Map<BlockPos, Integer> cost) {}
+
     private Map<BlockPos, BlockPos> explore(BlockPos start) {
-        Map<BlockPos, BlockPos> prev = new LinkedHashMap<>(); // Reihenfolge = Weglaenge
-        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        return explore(start, radius.get() + 4).prev();
+    }
+
+    /**
+     * Wegsuche (kuerzester Weg nach Kosten) ueber begehbare Felder bis {@code r} weit. Durch Sand darf er
+     * sich graben - das kostet {@link #DIG_COST} je Block mehr, so laeuft er lieber aussen herum, kommt aber
+     * auch durch Duenenwaende und aus Mulden, die 2 hoch sind.
+     */
+    private Explore explore(BlockPos start, int r) {
+        Map<BlockPos, BlockPos> prev = new HashMap<>();
+        Map<BlockPos, Integer> cost = new HashMap<>();
+        PriorityQueue<long[]> queue = new PriorityQueue<>((x, y) -> Long.compare(x[0], y[0]));
         prev.put(start, start);
-        queue.add(start);
-        int r = radius.get() + 4;
-        while (!queue.isEmpty() && prev.size() < MAX_NODES) {
-            BlockPos cur = queue.poll();
+        cost.put(start, 0);
+        queue.add(new long[] {0, start.asLong()});
+        while (!queue.isEmpty() && cost.size() < MAX_NODES) {
+            long[] top = queue.poll();
+            BlockPos cur = BlockPos.fromLong(top[1]);
+            int c = cost.get(cur);
+            if (top[0] > c) continue;
             for (Direction d : HORIZONTAL) {
                 for (int dy = 1; dy >= -MAX_STEP_DOWN; dy--) {
                     BlockPos n = cur.offset(d).up(dy);
-                    if (Math.abs(n.getX() - start.getX()) > r || Math.abs(n.getZ() - start.getZ()) > r || prev.containsKey(n)) continue;
-                    if (!standable(n) || !stepClear(cur, n)) continue;
+                    if (Math.abs(n.getX() - start.getX()) > r || Math.abs(n.getZ() - start.getZ()) > r) continue;
+                    int digs = enterable(cur, n);
+                    if (digs < 0) continue;
+                    int nc = c + 1 + digs * DIG_COST;
+                    Integer old = cost.get(n);
+                    if (old != null && old <= nc) break;
+                    cost.put(n, nc);
                     prev.put(n, cur);
-                    queue.add(n);
-                    break; // ein Feld pro Richtung: das hoechste begehbare
+                    queue.add(new long[] {nc, n.asLong()});
+                    break; // ein Feld pro Richtung: das hoechste erreichbare
                 }
             }
         }
-        return prev;
+        return new Explore(prev, cost);
+    }
+
+    /**
+     * Kann man von {@code from} nach {@code to} (Nachbarfeld, bis 1 hoch, bis 3 runter)? -1 = nein, sonst
+     * wie viele Sandbloecke dafuer weg muessen (Fuss- und Kopfhoehe des Ziels).
+     */
+    private int enterable(BlockPos from, BlockPos to) {
+        BlockState floor = mc.world.getBlockState(to.down());
+        if (floor.getCollisionShape(mc.world, to.down()).isEmpty() || !floor.getFluidState().isEmpty() || hurts(floor)) return -1;
+        int digs = 0;
+        for (BlockPos c : new BlockPos[] {to, to.up()}) {
+            if (free(c)) continue;
+            if (!diggable(c)) return -1;
+            digs++;
+        }
+        for (Direction d : HORIZONTAL) {
+            if (hurts(mc.world.getBlockState(to.offset(d))) || hurts(mc.world.getBlockState(to.up().offset(d)))) return -1;
+        }
+        if (to.getY() > from.getY()) return free(from.up(2)) ? digs : -1; // Sprung: ueber dem Kopf muss frei sein (Sand dort wuerde auf einen fallen)
+        if (to.getY() < from.getY() && digs > 0) return -1; // runter nur in Freies
+        for (int y = to.getY() + 2; y <= from.getY() + 1; y++) {
+            if (!free(new BlockPos(to.getX(), y, to.getZ()))) return -1;
+        }
+        return digs;
+    }
+
+    /** Darf auf dem Weg weg: Sand, der nirgends an Fluessigkeit grenzt. */
+    private boolean diggable(BlockPos c) {
+        return mc.world.getBlockState(c).isOf(FARM_BLOCK) && !avoid.contains(c) && safeToMine(c, null);
     }
 
     /** Hier kann man stehen: Fuesse und Kopf frei und trocken, fester Boden, nichts Verletzendes daneben. */
@@ -1142,10 +1314,9 @@ public class Farmer extends Module {
         List<BlockPos> sand = sandAround(feet, radius.get());
         if (sand.isEmpty()) return false;
         sand.sort(Comparator.comparingDouble(b -> b.getSquaredDistance(feet)));
-        Map<BlockPos, BlockPos> prev = explore(feet);
-        Map<BlockPos, Integer> dist = new HashMap<>();
-        int i = 0;
-        for (BlockPos p : prev.keySet()) dist.put(p, i++); // Reihenfolge der Breitensuche = Weglaenge
+        Explore ex = explore(feet, radius.get() + 4);
+        Map<BlockPos, BlockPos> prev = ex.prev();
+        Map<BlockPos, Integer> dist = ex.cost();
         BlockPos bestStand = null, bestSand = null;
         int bestCost = Integer.MAX_VALUE;
         int reach = (int) Math.ceil(PLAN_REACH);
@@ -1174,6 +1345,38 @@ public class Farmer extends Module {
         return true;
     }
 
+    /**
+     * Im doppelten Umkreis (bis 64) noch genug Sand: so nah wie moeglich hinlaufen (auch durch Sand) - dort
+     * geht es normal weiter. Nur wenn das spuerbar naeher heranfuehrt, sonst /rtp.
+     */
+    private boolean planFar() {
+        BlockPos feet = mc.player.getBlockPos();
+        int r = Math.min(radius.get() * 2, 64);
+        List<BlockPos> sand = sandAround(feet, r);
+        if (sand.size() < minSand.get()) return false;
+        BlockPos goalSand = sand.stream().min(Comparator.comparingDouble(b -> b.getSquaredDistance(feet))).orElse(null);
+        Explore ex = explore(feet, r + 4);
+        BlockPos best = null;
+        double bestD = Math.sqrt(feet.getSquaredDistance(goalSand)) - 3;
+        for (BlockPos c : ex.prev().keySet()) {
+            double d = Math.sqrt(c.getSquaredDistance(goalSand));
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        if (best == null) return false;
+        info("Hier ist der Sand weg - laufe zu %d Sand weiter weg (%d %d %d).", sand.size(), goalSand.getX(), goalSand.getY(), goalSand.getZ());
+        buildPath(ex.prev(), best);
+        pathFor = null;
+        pathItem = null;
+        walkStuck = 0;
+        lane = Direction.getFacing(goalSand.getX() - best.getX(), 0, goalSand.getZ() - best.getZ());
+        shiftSteps = 0;
+        afterShift = null;
+        return true;
+    }
+
     private void buildPath(Map<BlockPos, BlockPos> prev, BlockPos goal) {
         path.clear();
         BlockPos c = goal;
@@ -1194,6 +1397,14 @@ public class Farmer extends Module {
             return;
         }
         BlockPos next = path.peekFirst();
+        // Sand auf dem Weg (die Wegsuche graebt sich durch): erst weg damit, Fuesse zuerst - der Rest rutscht nach
+        for (BlockPos c : new BlockPos[] {next, next.up()}) {
+            if (!free(c) && diggable(c) && mc.player.isOnGround()) {
+                releaseMovement();
+                startMining(c);
+                return;
+            }
+        }
         Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
         if (Math.hypot(dx, dz) > 0.25) head.look((float) Math.toDegrees(Math.atan2(-dx, dz)), 25);
@@ -1339,6 +1550,33 @@ public class Farmer extends Module {
         return mendingLowShovel() >= 0 && findXp() >= 0;
     }
 
+    /**
+     * Ein Totem im Inventar, die Nebenhand leer: hinein damit (wie Taste F, ohne Inventarklick). Belegte
+     * Nebenhand wird nie ueberschrieben. Danach kurz warten, bis der Server getauscht hat.
+     * @return true, wenn gerade getauscht wird
+     */
+    private boolean equipTotem() {
+        if (totemWait > 0) {
+            totemWait--;
+            return true;
+        }
+        if (!mc.player.getOffHandStack().isEmpty()) return false;
+        int t = -1;
+        for (int i = 0; i < 36 && t < 0; i++) if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) t = i;
+        if (t < 0) return false;
+        mc.interactionManager.cancelBlockBreaking();
+        if (t >= 9) {
+            int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+            InvUtils.move().from(t).toHotbar(spare);
+            t = spare;
+        }
+        mc.player.getInventory().setSelectedSlot(t);
+        swapHands();
+        totemWait = 4;
+        info("Totem in die Nebenhand.");
+        return true;
+    }
+
     /** Taste F: Hand und Nebenhand tauschen (wie Vanilla, ohne Inventar-Klick). */
     private void swapHands() {
         ((IClientPlayerInteractionManager) mc.interactionManager).coconut$syncSelected();
@@ -1375,7 +1613,7 @@ public class Farmer extends Module {
     /** Nach unten schauen und Flaschen werfen, bis die Schaufel (fast) heil ist; danach zurueck in die Hand. */
     private void repairTick() {
         releaseKeys();
-        if (mc.currentScreen != null) return;
+        if (!MacroScreens.passive(mc.currentScreen)) return;
         if (swapStage > 0) {
             swapStage--;
             return;
@@ -1452,11 +1690,20 @@ public class Farmer extends Module {
     }
 
     private boolean shopNeeded() {
-        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("shovel", shopShovelNeeded());
+        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("shovel", shopShovelNeeded()) || due("totem", shopTotemNeeded());
+    }
+
+    /** Kein Totem im Inventar und nicht in der Nebenhand? */
+    private boolean shopTotemNeeded() {
+        if (!buyInShop.get()) return false;
+        for (int i = 0; i <= KitEntry.OFFHAND; i++) if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) return false;
+        return true;
     }
 
     private void startShopping() {
-        boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), shovel = due("shovel", shopShovelNeeded());
+        boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), shovel = due("shovel", shopShovelNeeded()),
+            totem = due("totem", shopTotemNeeded());
+        MacroScreens.closePassive(mc); // der Einkauf braucht ein freies Fenster
         mc.interactionManager.cancelBlockBreaking();
         target = null;
         path.clear();
@@ -1476,6 +1723,10 @@ public class Farmer extends Module {
             any.add(new KitRun.AnyOf("Schaufel", Farmer::shopShovel, Farmer::shovelWorth, 1, SHOVEL_MAX_PRICE));
             names.add("Schaufel");
         }
+        if (totem) {
+            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", TOTEM_STOCK, TOTEM_MAX_PRICE));
+            names.add("Totem");
+        }
         info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
         phase = Phase.SHOP;
         shopRun.start(mc, new KitRun.Plan(kit, any, true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), true));
@@ -1491,6 +1742,7 @@ public class Farmer extends Module {
         if (due("food", shopFoodNeeded())) failed.add("food");
         if (due("xp", shopXpNeeded())) failed.add("xp");
         if (due("shovel", shopShovelNeeded())) failed.add("shovel");
+        if (due("totem", shopTotemNeeded())) failed.add("totem");
         for (String w : failed) needCooldown.put(w, SHOP_RETRY);
         if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         if (failed.contains("shovel")) {
@@ -1569,7 +1821,7 @@ public class Farmer extends Module {
     }
 
     private void eatTick() {
-        if (mc.currentScreen != null) return;
+        if (!MacroScreens.passive(mc.currentScreen)) return;
         boolean done = mc.player.getHungerManager().getFoodLevel() > foodBefore || --timer <= 0 || !goodFood(mc.player.getMainHandStack());
         if (done) {
             mc.options.useKey.setPressed(false);
@@ -1745,7 +1997,8 @@ public class Farmer extends Module {
                     }
                 }
                 info("%d Sand an %s geliefert (%s/Stk%s).", count, chosen.owner(), Money.format(chosen.unitPrice()), pay);
-                skipOrders.add(orderId(chosen)); // war sie nicht voll, nimmt "Ganzes Inventar" alles - sonst ist sie jetzt voll
+                // Blieb Sand uebrig, ist die Order jetzt voll - beim naechsten Mal ueberspringen. Sonst nahm sie alles und hat noch Platz.
+                if (now > 0) skipOrders.add(orderId(chosen));
                 if (now > 0 && deliveries < MAX_DELIVERIES) {
                     beginOrderCommand();
                     return;
@@ -1803,6 +2056,7 @@ public class Farmer extends Module {
         orderCooldown = cooldown;
         lastSandCount = countItem(FARM_ITEM);
         idle = 0;
+        closeGuard = CLOSE_GUARD;
         phase = Phase.FARM;
     }
 
@@ -1824,6 +2078,7 @@ public class Farmer extends Module {
         return switch (phase) {
             case RTP, RTP_MENU, RTP_WAIT, SETTLE -> "rtp";
             case ORDER -> "order";
+            case SPAWN -> "spawn";
             case SHOP -> "shop";
             case REPAIR -> "repariert";
             default -> harvested + " Sand";
