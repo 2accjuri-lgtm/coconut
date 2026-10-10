@@ -191,7 +191,10 @@ public class Farmer extends Module {
     private static final int TELEPORT_TIMEOUT = 400;
     /** /rtp hat keine Abklingzeit: nach einem Fehlschlag nur kurz warten (2 s). */
     private static final int RTP_GAP = 40;
-    private static final int MAX_RTP_FAILS = 10;
+    private static final int MAX_RTP_FAILS = 30;
+    /** Wartezeit aus einer Server-Antwort ("noch 18s", "18 Sekunden"); hoechstens so lange (2 min). */
+    private static final Pattern WAIT_SECONDS = Pattern.compile("(\\d+)\\s*(?:s\\b|sek|sekunde)", Pattern.CASE_INSENSITIVE);
+    private static final int MAX_RTP_WAIT = 2400;
     // Reparieren und Nachkauf
     private static final int REPAIR_TIMEOUT = 400;
     private static final int ORB_WAIT = 120;
@@ -236,6 +239,10 @@ public class Farmer extends Module {
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
+    /** Letzte Server-Antwort (Aktionsleiste/[HugoSMP]) und wann; wann zuletzt /rtp geschickt wurde. */
+    private volatile String serverText;
+    private volatile long serverTextAt;
+    private long rtpSentAt;
     /** Wegen eines Spielers zum Spawn: dort sind immer Spieler - die zaehlen nicht, bis er per /rtp weg ist. */
     private ClientWorld spawnWorld;
     private Vec3d spawnPos;
@@ -424,8 +431,14 @@ public class Farmer extends Module {
             hitByEntity = true;
             return;
         }
-        if (!(event.packet instanceof GameMessageS2CPacket msg) || msg.overlay()) return;
+        if (!(event.packet instanceof GameMessageS2CPacket msg)) return;
         String text = msg.content().getString();
+        // Antwort des Servers (Aktionsleiste oder [HugoSMP]-Meldung) - z. B. warum /rtp nicht teleportiert
+        if (msg.overlay() || text.startsWith("[HugoSMP]")) {
+            serverText = text;
+            serverTextAt = System.currentTimeMillis();
+        }
+        if (msg.overlay()) return;
         if (text.contains("Geliefert")) deliveredChat = text;
     }
 
@@ -562,6 +575,7 @@ public class Farmer extends Module {
         rtpWorld = mc.world;
         rtpPos = mc.player.getEntityPos();
         stable = 0;
+        rtpSentAt = System.currentTimeMillis();
         mc.getNetworkHandler().sendChatCommand("rtp");
         phase = Phase.RTP_MENU;
         timer = MENU_TIMEOUT;
@@ -596,7 +610,11 @@ public class Farmer extends Module {
         }
         stable = 0;
         if (--timer <= 0) {
-            // Kein Menue: vielleicht teleportiert der Server direkt - noch etwas warten
+            // Kein Menue: vielleicht teleportiert der Server direkt - noch etwas warten, ausser er hat schon geantwortet
+            if (replyToRtp() != null) {
+                rtpFailed("Kein /rtp-Menue");
+                return;
+            }
             phase = Phase.RTP_WAIT;
             timer = TELEPORT_TIMEOUT;
         }
@@ -620,10 +638,24 @@ public class Farmer extends Module {
             stop(why + " - " + MAX_RTP_FAILS + "x hintereinander.");
             return;
         }
+        // Hat der Server geantwortet (z. B. "noch 18s im Kampf", Wartezeit)? Dann genau so lange warten
+        String reply = replyToRtp();
         rtpGap = RTP_GAP;
-        info("%s - nochmal.", why);
+        if (reply != null) {
+            java.util.regex.Matcher m = WAIT_SECONDS.matcher(reply);
+            if (m.find()) rtpGap = Math.min(MAX_RTP_WAIT, (Integer.parseInt(m.group(1)) + 1) * 20);
+            info("%s - Server: \"%s\" - nochmal in %d s.", why, reply.trim(), rtpGap / 20);
+        } else {
+            info("%s - nochmal.", why);
+        }
         phase = Phase.RTP;
         timer = 0;
+    }
+
+    /** Was der Server seit dem letzten /rtp geantwortet hat (null = nichts). */
+    private String replyToRtp() {
+        String t = serverText;
+        return t != null && !t.isBlank() && serverTextAt >= rtpSentAt && rtpSentAt > 0 ? t : null;
     }
 
     private boolean teleported() {
@@ -2060,8 +2092,10 @@ public class Farmer extends Module {
                     Matcher m = DELIVERED_CHAT.matcher(chat);
                     if (m.find()) {
                         pay = ", " + m.group(2);
-                        double v = Money.parse(m.group(2));
-                        if (v > 0) earned += (long) v;
+                        // HugoSMP schreibt "$474.264" - Punkt und Komma sind hier Tausendertrenner
+                        String digits = m.group(2).replaceAll("[^0-9]", "");
+                        long v = digits.isEmpty() ? 0 : Long.parseLong(digits);
+                        if (v > 0) earned += v;
                         long n = (long) Money.parse(m.group(1));
                         if (n > 0) count = n;
                     }
