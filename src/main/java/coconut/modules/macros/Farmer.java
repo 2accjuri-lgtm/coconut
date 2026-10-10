@@ -158,6 +158,8 @@ public class Farmer extends Module {
     /** Wegplanung: so viele naechste Sandbloecke werden durchgerechnet. */
     private static final int PLAN_CANDIDATES = 60;
     private static final int MAX_LANE_TURNS = 4;
+    /** So lange (Ticks) darf ein einzelner Block dauern, dann wird er aufgegeben. */
+    private static final int TARGET_LIMIT = 60;
     /** Nur zusammenhaengender Sand ab so vielen Bloecken zaehlt - einzelne Bloecke sind den Weg nicht wert. */
     private static final int MIN_CLUSTER = 16;
     /** Wegsuche: ein Schritt kostet 1, ein Sandblock, der dafuer weg muss, so viel mehr. */
@@ -175,7 +177,7 @@ public class Farmer extends Module {
     /** Kommt beim Laufen so lange nicht vom Fleck: Ziel verwerfen. */
     private static final int WALK_STUCK = 40;
     /** So lange ohne eingesammelten Sand: woanders hin (/rtp). */
-    private static final int IDLE_LIMIT = 1200;
+    private static final int IDLE_LIMIT = 600;
     /** Im Wasser: so lange schwimmen, dann /rtp. */
     private static final int WATER_LIMIT = 200;
     /** Wie oft ein Block zurueckgesetzt werden darf, bevor er gemieden wird; so viele gemiedene: Gebiet geschuetzt. */
@@ -250,6 +252,9 @@ public class Farmer extends Module {
     // Farmen
     private BlockPos target;
     private int breakingTicks;
+    /** Ticks am aktuellen Ziel (egal warum es nicht bricht) und von welchem Ziel einmal umgeschwenkt wurde - nie zurueck. */
+    private int targetTicks;
+    private BlockPos retargetedFrom;
     private final ArrayDeque<BlockPos> path = new ArrayDeque<>();
     /** Das Ziel des Weges: ein Block zum Abbauen (null = ein Drop zum Einsammeln). */
     private BlockPos pathFor;
@@ -785,7 +790,7 @@ public class Farmer extends Module {
         }
 
         if (++idle > IDLE_LIMIT) {
-            startRtp("Seit 60 s keinen Sand bekommen");
+            startRtp("Seit 30 s keinen Sand bekommen");
             return;
         }
 
@@ -874,17 +879,27 @@ public class Farmer extends Module {
         }
         target = b.toImmutable();
         breakingTicks = 0;
+        targetTicks = 0;
+        retargetedFrom = null;
     }
 
     private void mineTarget() {
         releaseMovement();
         if (!selectShovel()) return;
+        // Bricht seit 3 s nicht (Blick kommt nicht hin, zwei Bloecke verdecken sich gegenseitig ...): aufgeben, naechster
+        if (++targetTicks > TARGET_LIMIT) {
+            giveUp(target);
+            return;
+        }
         Vec3d center = Vec3d.ofCenter(target);
         head.lookAt(mc.player, center);
         // Nachgerutschter Sand liegt jetzt vor dem Ziel: den nehmen, den man ohnehin anschaut
         BlockHitResult hit = MacroScreens.look(mc);
-        if (hit != null && !hit.getBlockPos().equals(target) && candidate(hit.getBlockPos(), mc.player.getBlockPos())
+        if (hit != null && !hit.getBlockPos().equals(target) && !hit.getBlockPos().equals(retargetedFrom) && retargetedFrom == null && candidate(hit.getBlockPos(), mc.player.getBlockPos())
             && hit.getBlockPos().getSquaredDistance(target) <= 3) {
+            // Nur einmal umschwenken und nie zurueck - sonst springt er zwischen zwei Bloecken hin und her,
+            // und ohne Effizienz faengt der Abbau jedes Mal von vorn an
+            retargetedFrom = target;
             target = hit.getBlockPos().toImmutable();
             breakingTicks = 0;
         }
@@ -1490,6 +1505,14 @@ public class Farmer extends Module {
             releaseKeys();
             // Gleich kaputte Schaufel mit Reparatur (Flaschen kommen aus dem Shop) oder eine neue Schaufel: warten
             if (buyInShop.get()) {
+                // Der Shop hatte keine (HugoSMP verkauft evtl. keine Schaufeln): mit der Hand weiter, spaeter nochmal kaufen
+                if (needCooldown.getOrDefault("shovel", 0) > 0) {
+                    if (!noShovelTold) {
+                        noShovelTold = true;
+                        info("Keine Schaufel zu bekommen - grabe mit der Hand weiter.");
+                    }
+                    return true;
+                }
                 if (!noShovelTold) {
                     noShovelTold = true;
                     info("Keine brauchbare Schaufel - warte auf Reparatur bzw. den Nachkauf im /shop.");
@@ -1745,10 +1768,6 @@ public class Farmer extends Module {
         if (due("totem", shopTotemNeeded())) failed.add("totem");
         for (String w : failed) needCooldown.put(w, SHOP_RETRY);
         if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
-        if (failed.contains("shovel")) {
-            stop("Keine Schaufel und im /shop keine bekommen.");
-            return;
-        }
         lastSandCount = countItem(FARM_ITEM);
         idle = 0;
         noShovelTold = false;
