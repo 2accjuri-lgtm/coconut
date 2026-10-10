@@ -182,9 +182,11 @@ public class AutoTotem extends Module {
 
         if (!canClick()) return;
 
-        // Auto Miner repariert gerade mit der Spitzhacke in der Nebenhand - nicht dazwischenfunken
+        // Auto Miner/Farmer reparieren gerade mit dem Werkzeug in der Nebenhand - nicht dazwischenfunken
         coconut.modules.macros.AutoMiner miner = coconut.module.Modules.get(coconut.modules.macros.AutoMiner.class);
         if (miner != null && miner.holdsOffhand()) return;
+        coconut.modules.macros.Farmer farmer = coconut.module.Modules.get(coconut.modules.macros.Farmer.class);
+        if (farmer != null && farmer.holdsOffhand()) return;
 
         // Nach einem Klick erst die Antwort des Servers abwarten
         if (++ticks < Math.max(SETTLE_TICKS, delay.get())) return;

@@ -1,15 +1,20 @@
 package coconut.modules.macros;
 
+import coconut.Coconut;
 import coconut.event.EventHandler;
 import coconut.event.events.packet.PacketEvent;
 import coconut.event.events.render.Render3DEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.market.BuyOrder;
+import coconut.iface.IClientPlayerInteractionManager;
 import coconut.market.GuiParser;
+import coconut.market.KitEntry;
 import coconut.market.Money;
 import coconut.market.mc.ItemRecognizer;
+import coconut.market.mc.KitRun;
 import coconut.module.Categories;
 import coconut.module.Module;
+import coconut.setting.BoolSetting;
 import coconut.setting.IntSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
@@ -37,18 +42,24 @@ import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.client.gui.screen.ingame.InventoryScreen;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.component.DataComponentTypes;
+import net.minecraft.enchantment.Enchantments;
+import net.minecraft.entity.ExperienceOrbEntity;
 import net.minecraft.entity.ItemEntity;
+import net.minecraft.entity.projectile.thrown.ExperienceBottleEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
+import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.util.Hand;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
@@ -63,7 +74,12 @@ import net.minecraft.world.World;
  * schauen - ist zu wenig da, gleich das naechste {@code /rtp}. Sonst baut er den Sand mit der
  * Schaufel ab wie ein Spieler (weicher Kopf, Abbauen erst mit dem Fadenkreuz auf dem Block), laeuft
  * zu den naechsten Bloecken und sammelt die Drops ein. Ist das Inventar voll, liefert er den Sand per
- * {@code /order sand} an die Order, die am meisten pro Stueck zahlt ("Ganzes Inventar liefern").
+ * {@code /order sand} an die Order, die am meisten pro Stueck zahlt ("Ganzes Inventar liefern") - nur echter Sand,
+ * verdaechtiger Sand und andere Sorten in der Suche werden uebersprungen.
+ *
+ * <p>Isst von selbst und repariert die Schaufel (Reparatur-Verzauberung + Erfahrungsflaschen, Schaufel dafuer in der
+ * Nebenhand). Fehlt Essen, fehlen Flaschen oder gibt es keine Schaufel mehr, kauft er im {@code /shop} nach (wie der
+ * Kit-Einkauf, {@link KitRun}).
  *
  * <p>Wasser: Sand, an dem Wasser liegt (auch weiter oben im Stapel, der nachrutscht), baut er nicht ab -
  * sonst laeuft das Wasser in die Grube, und er steht schwimmend in einer Gegend, die er nicht mehr
@@ -92,6 +108,20 @@ public class Farmer extends Module {
         .defaultValue(20)
         .range(1, 500)
         .sliderRange(1, 200)
+        .build());
+
+    private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
+        .name("repair-at")
+        .description("Schaufel mit Reparatur-Verzauberung reparieren (Erfahrungsflaschen), wenn nur noch so viel Prozent Haltbarkeit uebrig sind.")
+        .defaultValue(20)
+        .range(1, 90)
+        .sliderRange(1, 90)
+        .build());
+
+    private final Setting<Boolean> buyInShop = sgGeneral.add(new BoolSetting.Builder()
+        .name("buy-in-shop")
+        .description("Im /shop nachkaufen, wenn es fehlt: Essen und Erfahrungsflaschen (je 64) und eine Schaufel, falls keine mehr da ist.")
+        .defaultValue(true)
         .build());
 
     /** Was gefarmt wird und unter welchem Suchwort es in /order steht. */
@@ -127,8 +157,22 @@ public class Farmer extends Module {
     // /rtp
     private static final int MENU_TIMEOUT = 100;
     private static final int TELEPORT_TIMEOUT = 400;
-    private static final int RTP_GAP = 200;
-    private static final int MAX_RTP_FAILS = 15;
+    /** /rtp hat keine Abklingzeit: nach einem Fehlschlag nur kurz warten (2 s). */
+    private static final int RTP_GAP = 40;
+    private static final int MAX_RTP_FAILS = 10;
+    // Reparieren und Nachkauf
+    private static final int REPAIR_TIMEOUT = 400;
+    private static final int ORB_WAIT = 120;
+    private static final int SHOP_AMOUNT = 64;
+    private static final double FOOD_MAX_PRICE = 500;
+    private static final double XP_MAX_PRICE = 500;
+    private static final double SHOVEL_MAX_PRICE = 5000;
+    private static final int SHOP_CLICK_DELAY = 4;
+    /** Nachkauf fehlgeschlagen: diese Ware erst nach 2 min wieder; zwischen zwei Shop-Gaengen mindestens 5 s. */
+    private static final int SHOP_RETRY = 2400;
+    private static final int SHOP_GAP = 100;
+    /** So viele freie Plaetze braucht ein Nachkauf - sonst erst den Sand liefern. */
+    private static final int SHOP_ROOM = 3;
     /** So weit muss es gehen, damit es als Teleport zaehlt (ohne Weltwechsel). */
     private static final double TELEPORT_DISTANCE = 64;
     /** Nach dem Teleport so lange stehen, bis die Gegend da ist. */
@@ -148,11 +192,11 @@ public class Farmer extends Module {
     private static final int SLOT_FILTER = 49;
     private static final int SLOT_NEXT = 50;
     private static final int SLOT_CONFIRM = 8;
-    private static final Pattern DELIVERED_CHAT = Pattern.compile("Geliefert:\\s*([\\d.,]+)\\.?\\s*Auszahlung:\\s*(\\$?[\\d.,]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DELIVERED_CHAT = Pattern.compile("Geliefert:\\s*(\\d[\\d.,]*?)\\.?\\s+Auszahlung:\\s*(\\$?\\d[\\d.,]*\\d|\\$?\\d)", Pattern.CASE_INSENSITIVE);
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
 
-    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, ORDER }
+    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, REPAIR, SHOP, ORDER }
     private enum OrderStep { CLOSE, LIST, DELIVER_MENU, CONFIRM, RESULT }
 
     private Phase phase = Phase.START;
@@ -188,8 +232,16 @@ public class Farmer extends Module {
     private int inWater;
     private int harvested;
     private int lastSandCount;
-    private boolean noShovelTold, noFoodTold;
+    private boolean noShovelTold, noFoodTold, xpEmptyTold;
     private int foodBefore;
+
+    // Reparieren (Schaufel in der Nebenhand, Flaschen werfen) und Nachkauf im /shop
+    private int repairSwapSlot = -1;
+    private int swapStage;
+    private int orbWait;
+    private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
+    private int shopCooldown;
+    private final Map<String, Integer> needCooldown = new HashMap<>();
 
     // /order
     private OrderStep orderStep;
@@ -238,7 +290,8 @@ public class Farmer extends Module {
             if (phase == Phase.RTP_MENU || phase == Phase.RTP_WAIT) {
                 phase = Phase.RTP_WAIT;
                 if (timer < 100) timer = 100;
-            } else if (phase == Phase.EAT || phase == Phase.ORDER || phase == Phase.FARM || phase == Phase.SCAN) {
+            } else if (phase == Phase.EAT || phase == Phase.ORDER || phase == Phase.FARM || phase == Phase.SCAN
+                || phase == Phase.REPAIR || phase == Phase.SHOP) {
                 beginSettle();
             }
             return;
@@ -251,12 +304,17 @@ public class Farmer extends Module {
         skipOrders.clear();
         noShovelTold = false;
         noFoodTold = false;
+        shopCooldown = 0;
+        needCooldown.clear();
+        repairSwapSlot = -1;
+        swapStage = 0;
         phase = Phase.START;
         info("Farme Sand - schaue zuerst hier, sonst /rtp.");
     }
 
     @Override
     public void onDeactivate() {
+        shopRun.abort(mc, "Farmer aus");
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
         head.reset();
@@ -318,6 +376,8 @@ public class Farmer extends Module {
         head.update(mc.player);
         if (orderCooldown > 0) orderCooldown--;
         if (rtpGap > 0) rtpGap--;
+        if (shopCooldown > 0) shopCooldown--;
+        needCooldown.replaceAll((k, v) -> Math.max(0, v - 1));
 
         switch (phase) {
             case START -> {
@@ -330,6 +390,11 @@ public class Farmer extends Module {
             case SETTLE -> settleTick();
             case SCAN -> scanTick();
             case EAT -> eatTick();
+            case REPAIR -> repairTick();
+            case SHOP -> {
+                shopRun.tick(mc);
+                if (!shopRun.running()) finishShopping();
+            }
             case ORDER -> orderTick();
             case FARM -> farmTick();
         }
@@ -413,7 +478,7 @@ public class Farmer extends Module {
         }
         if (--timer <= 0) {
             if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
-            rtpFailed("Kein Teleport nach /rtp (Abklingzeit oder im Kampf?)");
+            rtpFailed("Kein Teleport nach /rtp (im Kampf?)");
         }
     }
 
@@ -422,9 +487,8 @@ public class Farmer extends Module {
             stop(why + " - " + MAX_RTP_FAILS + "x hintereinander.");
             return;
         }
-        // Abklingzeit beim /rtp: jedes Mal laenger warten (10 s, 20 s, ... bis 1 min)
-        rtpGap = RTP_GAP * Math.min(rtpFails, 6);
-        info("%s - neuer Versuch in %d s.", why, rtpGap / 20);
+        rtpGap = RTP_GAP;
+        info("%s - nochmal.", why);
         phase = Phase.RTP;
         timer = 0;
     }
@@ -519,12 +583,30 @@ public class Farmer extends Module {
             startOrder();
             return;
         }
+        boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
+        // Essen, Flaschen oder Schaufel fehlen: im /shop nachkaufen - braucht Platz, sonst erst den Sand liefern
+        if (standing && shopCooldown == 0 && shopNeeded()) {
+            if (freeSlots() < SHOP_ROOM && countItem(FARM_ITEM) > 0) {
+                if (orderCooldown == 0) {
+                    info("Zu wenig Platz fuer den Nachkauf - liefere erst den Sand.");
+                    startOrder();
+                    return;
+                }
+            } else {
+                startShopping();
+                return;
+            }
+        }
+        if (standing && needsRepair()) {
+            startRepair();
+            return;
+        }
         if (mc.player.getHungerManager().getFoodLevel() <= EAT_AT && mc.player.isOnGround()) {
             if (findFood() >= 0) {
                 startEating();
                 return;
             }
-            if (!noFoodTold) {
+            if (!noFoodTold && !buyInShop.get()) {
                 noFoodTold = true;
                 warning("Kein Essen dabei.");
             }
@@ -942,27 +1024,53 @@ public class Farmer extends Module {
 
     // ------------------------------------------------------------------ Schaufel, Essen, Inventar
 
-    private boolean selectShovel() {
+    private static boolean isShovel(ItemStack s) {
+        return !s.isEmpty() && s.isIn(ItemTags.SHOVELS);
+    }
+
+    private static int usesLeft(ItemStack s) {
+        return s.isDamageable() ? s.getMaxDamage() - s.getDamage() : Integer.MAX_VALUE;
+    }
+
+    private static double durability(ItemStack s) {
+        return s.isDamageable() ? 1 - s.getDamage() / (double) s.getMaxDamage() : 1;
+    }
+
+    /** Beste Schaufel im Inventar: erst die ueber repair-at, sonst jede, die nicht gleich kaputt geht. -1 = keine. */
+    private int bestShovel() {
         PlayerInventory inv = mc.player.getInventory();
         int best = -1;
-        int bestLeft = -1;
+        double bestScore = -1;
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getStack(i);
-            if (s.isEmpty() || !s.isIn(ItemTags.SHOVELS)) continue;
-            int left = s.isDamageable() ? s.getMaxDamage() - s.getDamage() : Integer.MAX_VALUE;
-            if (left <= 2) continue; // nicht kaputt machen
-            if (left > bestLeft || i == inv.getSelectedSlot() && left == bestLeft) {
+            if (!isShovel(s) || usesLeft(s) <= 2) continue; // nicht kaputt machen
+            double score = (durability(s) >= repairAt.get() / 100.0 ? 1_000_000 : 0) + Math.min(usesLeft(s), 999_999);
+            if (score > bestScore || i == inv.getSelectedSlot() && score == bestScore) {
                 best = i;
-                bestLeft = left;
+                bestScore = score;
             }
         }
+        return best;
+    }
+
+    private boolean selectShovel() {
+        PlayerInventory inv = mc.player.getInventory();
+        int best = bestShovel();
         if (best < 0) {
-            if (!noShovelTold) {
-                noShovelTold = true;
-                stop("Keine (heile) Schaufel im Inventar.");
+            releaseKeys();
+            // Gleich kaputte Schaufel mit Reparatur (Flaschen kommen aus dem Shop) oder eine neue Schaufel: warten
+            if (buyInShop.get()) {
+                if (!noShovelTold) {
+                    noShovelTold = true;
+                    info("Keine brauchbare Schaufel - warte auf Reparatur bzw. den Nachkauf im /shop.");
+                }
+                idle = 0;
+                return false;
             }
+            stop("Keine (heile) Schaufel im Inventar.");
             return false;
         }
+        noShovelTold = false;
         if (best >= 9) {
             int hotbar = inv.getSelectedSlot();
             InvUtils.move().from(best).toHotbar(hotbar);
@@ -970,6 +1078,247 @@ public class Farmer extends Module {
         }
         if (inv.getSelectedSlot() != best) inv.setSelectedSlot(best);
         return true;
+    }
+
+    // ------------------------------------------------------------------ Reparieren
+
+    /** Gibt es eine gute Schaufel (ueber repair-at)? */
+    private boolean goodShovel() {
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = mc.player.getInventory().getStack(i);
+            if (isShovel(s) && durability(s) >= repairAt.get() / 100.0) return true;
+        }
+        return false;
+    }
+
+    /** Die Schaufel zum Reparieren: Reparatur-Verzauberung, unter repair-at, keine andere gute da. -1 = keine. */
+    private int mendingLowShovel() {
+        if (goodShovel()) return -1;
+        int best = -1;
+        double lowest = 2;
+        for (int i = 0; i <= KitEntry.OFFHAND; i++) {
+            ItemStack s = mc.player.getInventory().getStack(i);
+            if (!isShovel(s) || durability(s) >= repairAt.get() / 100.0 || !hasMending(s)) continue;
+            if (durability(s) < lowest) {
+                lowest = durability(s);
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private static boolean hasMending(ItemStack s) {
+        return s.getEnchantments().getEnchantmentEntries().stream().anyMatch(e -> e.getKey().matchesKey(Enchantments.MENDING));
+    }
+
+    private int findXp() {
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isOf(Items.EXPERIENCE_BOTTLE)) return i;
+        return -1;
+    }
+
+    private boolean needsRepair() {
+        return mendingLowShovel() >= 0 && findXp() >= 0;
+    }
+
+    /** Taste F: Hand und Nebenhand tauschen (wie Vanilla, ohne Inventar-Klick). */
+    private void swapHands() {
+        ((IClientPlayerInteractionManager) mc.interactionManager).coconut$syncSelected();
+        mc.getNetworkHandler().sendPacket(new PlayerActionC2SPacket(PlayerActionC2SPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ORIGIN, Direction.DOWN));
+    }
+
+    private void startRepair() {
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        path.clear();
+        releaseKeys();
+        info("Repariere die Schaufel mit Erfahrungsflaschen (Schaufel in der Nebenhand).");
+        phase = Phase.REPAIR;
+        timer = REPAIR_TIMEOUT;
+        repairSwapSlot = -1;
+        swapStage = 0;
+        orbWait = 0;
+        xpEmptyTold = false;
+        // Schaufel in die Nebenhand: dann bleiben die Flaschen in der Hand, die Erfahrung repariert sie trotzdem
+        int shovel = mendingLowShovel();
+        if (shovel >= 0 && shovel != KitEntry.OFFHAND) {
+            if (shovel >= 9) {
+                int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+                InvUtils.move().from(shovel).toHotbar(spare);
+                shovel = spare;
+            }
+            mc.player.getInventory().setSelectedSlot(shovel);
+            swapHands();
+            repairSwapSlot = shovel;
+            swapStage = 4; // kurz warten, bis der Server getauscht hat
+        }
+    }
+
+    /** Nach unten schauen und Flaschen werfen, bis die Schaufel (fast) heil ist; danach zurueck in die Hand. */
+    private void repairTick() {
+        releaseKeys();
+        if (mc.currentScreen != null) return;
+        if (swapStage > 0) {
+            swapStage--;
+            return;
+        }
+        boolean inOffhand = isShovel(mc.player.getOffHandStack());
+        ItemStack shovel = inOffhand ? mc.player.getOffHandStack() : mc.player.getMainHandStack();
+        int xp = findXp();
+        if (!isShovel(shovel) || durability(shovel) >= 0.97 || --timer <= 0 || xp < 0) {
+            if (xp < 0 && !xpEmptyTold) {
+                xpEmptyTold = true;
+                info("Keine Erfahrungsflaschen mehr.");
+            }
+            // Erst weiter, wenn alle Erfahrung eingesammelt ist
+            if (xpFlying() && ++orbWait < ORB_WAIT) return;
+            orbWait = 0;
+            if (repairSwapSlot >= 0) {
+                mc.player.getInventory().setSelectedSlot(repairSwapSlot);
+                swapHands();
+                repairSwapSlot = -1;
+                swapStage = 4;
+                return;
+            }
+            idle = 0;
+            phase = Phase.FARM;
+            return;
+        }
+        int keep = inOffhand ? repairSwapSlot : mc.player.getInventory().getSelectedSlot();
+        if (xp >= 9) {
+            int spare = 8;
+            while (spare == keep || spare == mc.player.getInventory().getSelectedSlot() && !inOffhand) spare--;
+            InvUtils.move().from(xp).toHotbar(spare);
+            xp = spare;
+        }
+        head.pitch(90);
+        if (mc.player.getPitch() >= 80 && timer % 2 == 0) {
+            int before = mc.player.getInventory().getSelectedSlot();
+            mc.player.getInventory().setSelectedSlot(xp);
+            mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+            if (!inOffhand) mc.player.getInventory().setSelectedSlot(before);
+        }
+    }
+
+    /** Fliegen noch Flaschen oder liegen Erfahrungskugeln in der Naehe? */
+    private boolean xpFlying() {
+        Box box = mc.player.getBoundingBox().expand(8);
+        return !mc.world.getEntitiesByClass(ExperienceOrbEntity.class, box, e -> true).isEmpty()
+            || !mc.world.getEntitiesByClass(ExperienceBottleEntity.class, box, e -> true).isEmpty();
+    }
+
+    /** Fuer Auto Totem: die Nebenhand gehoert gerade dem Reparieren - nichts hineinlegen. */
+    public boolean holdsOffhand() {
+        return isActive() && phase == Phase.REPAIR && (repairSwapSlot >= 0 || swapStage > 0);
+    }
+
+    // ------------------------------------------------------------------ Nachkauf im /shop
+
+    /** Hungrig und kein Essen mehr dabei? */
+    private boolean shopFoodNeeded() {
+        return buyInShop.get() && mc.player.getHungerManager().getFoodLevel() <= EAT_AT && findFood() < 0;
+    }
+
+    /** Schaufel mit Reparatur muss repariert werden, aber keine Flaschen dabei? */
+    private boolean shopXpNeeded() {
+        return buyInShop.get() && findXp() < 0 && mendingLowShovel() >= 0;
+    }
+
+    /** Keine brauchbare Schaufel mehr - und keine, die sich reparieren liesse? */
+    private boolean shopShovelNeeded() {
+        return buyInShop.get() && bestShovel() < 0 && mendingLowShovel() < 0;
+    }
+
+    private boolean due(String ware, boolean needed) {
+        return needed && needCooldown.getOrDefault(ware, 0) == 0;
+    }
+
+    private boolean shopNeeded() {
+        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("shovel", shopShovelNeeded());
+    }
+
+    private void startShopping() {
+        boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), shovel = due("shovel", shopShovelNeeded());
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        path.clear();
+        releaseKeys();
+        List<KitEntry> kit = new ArrayList<>();
+        List<KitRun.AnyOf> any = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        if (food) {
+            any.add(new KitRun.AnyOf("Essen", Farmer::shopFood, Farmer::foodWorth, SHOP_AMOUNT, FOOD_MAX_PRICE));
+            names.add("Essen");
+        }
+        if (xp) {
+            kit.add(new KitEntry(-1, "minecraft:experience_bottle", SHOP_AMOUNT, XP_MAX_PRICE));
+            names.add("Erfahrungsflaschen");
+        }
+        if (shovel) {
+            any.add(new KitRun.AnyOf("Schaufel", Farmer::shopShovel, Farmer::shovelWorth, 1, SHOVEL_MAX_PRICE));
+            names.add("Schaufel");
+        }
+        info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
+        phase = Phase.SHOP;
+        shopRun.start(mc, new KitRun.Plan(kit, any, true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), true));
+        if (!shopRun.running()) finishShopping();
+    }
+
+    private void finishShopping() {
+        if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        if (shopRun.spent() > 0) info("Im Shop ausgegeben: %s.", Money.format(shopRun.spent()));
+        shopCooldown = SHOP_GAP;
+        // Was nicht geklappt hat (kein Geld, ausverkauft), erst in 2 min wieder - nur diese Ware
+        List<String> failed = new ArrayList<>();
+        if (due("food", shopFoodNeeded())) failed.add("food");
+        if (due("xp", shopXpNeeded())) failed.add("xp");
+        if (due("shovel", shopShovelNeeded())) failed.add("shovel");
+        for (String w : failed) needCooldown.put(w, SHOP_RETRY);
+        if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
+        if (failed.contains("shovel")) {
+            stop("Keine Schaufel und im /shop keine bekommen.");
+            return;
+        }
+        lastSandCount = countItem(FARM_ITEM);
+        idle = 0;
+        noShovelTold = false;
+        phase = Phase.FARM;
+    }
+
+    private void shopSay(String line) {
+        info("%s", line.startsWith("Shop") ? line : "Shop: " + line);
+    }
+
+    private static Item itemOf(String key) {
+        Identifier id = Identifier.tryParse(key);
+        return id != null && Registries.ITEM.containsId(id) ? Registries.ITEM.get(id) : null;
+    }
+
+    private static boolean shopFood(String key) {
+        Item item = itemOf(key);
+        return item != null && goodFood(new ItemStack(item));
+    }
+
+    private static double foodWorth(String key) {
+        Item item = itemOf(key);
+        var food = item == null ? null : item.getComponents().get(DataComponentTypes.FOOD);
+        return food == null ? 0 : food.nutrition() + food.saturation();
+    }
+
+    private static boolean shopShovel(String key) {
+        Item item = itemOf(key);
+        return item != null && new ItemStack(item).isIn(ItemTags.SHOVELS);
+    }
+
+    /** Was eine Schaufel taugt: Haltbarkeit (schnell genug fuer Sand ist jede). */
+    private static double shovelWorth(String key) {
+        Item item = itemOf(key);
+        return item == null ? 0 : Math.max(1, new ItemStack(item).getMaxDamage());
+    }
+
+    private int freeSlots() {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isEmpty()) n++;
+        return n;
     }
 
     private static boolean goodFood(ItemStack s) {
@@ -1256,6 +1605,8 @@ public class Farmer extends Module {
         return switch (phase) {
             case RTP, RTP_MENU, RTP_WAIT, SETTLE -> "rtp";
             case ORDER -> "order";
+            case SHOP -> "shop";
+            case REPAIR -> "repariert";
             default -> harvested + " Sand";
         };
     }
