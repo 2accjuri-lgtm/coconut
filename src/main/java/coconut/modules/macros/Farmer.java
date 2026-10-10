@@ -176,8 +176,12 @@ public class Farmer extends Module {
     private static final float AIM_TOLERANCE = 4;
     /** Kommt beim Laufen so lange nicht vom Fleck: Ziel verwerfen. */
     private static final int WALK_STUCK = 40;
-    /** So lange ohne eingesammelten Sand: anderes Ziel nehmen (kein /rtp - das gibt es nur, wenn gar kein Sand erreichbar ist). */
-    private static final int IDLE_LIMIT = 200;
+    /**
+     * So lange (echte Zeit, ms) ohne eingesammelten Sand: anderes Ziel nehmen (kein /rtp - das gibt es nur, wenn gar
+     * kein Sand erreichbar ist). Zaehlt immer, auch beim Laufen und Neuplanen - nur auf dem Weg zu weit entferntem
+     * Sand nicht, solange er dabei vorankommt.
+     */
+    private static final long IDLE_MS = 10_000;
     /** Im Wasser: so lange schwimmen, dann /rtp. */
     private static final int WATER_LIMIT = 200;
     /** Wie oft ein Block zurueckgesetzt werden darf, bevor er gemieden wird; so viele gemiedene: Gebiet geschuetzt. */
@@ -285,7 +289,10 @@ public class Farmer extends Module {
     private int laneTurns;
     private Vec3d lastPos;
     private int walkStuck;
-    private int idle;
+    /** Wann zuletzt Fortschritt war (Sand bekommen, neu angefangen); Weg zu weit entferntem Sand und wo er dabei zuletzt war. */
+    private long progressAt;
+    private boolean farWalk;
+    private BlockPos farWalkFrom;
     private int inWater;
     private int harvested;
     private int lastSandCount;
@@ -402,7 +409,7 @@ public class Farmer extends Module {
         mined.clear();
         avoidedHere = 0;
         walkStuck = 0;
-        idle = 0;
+        progress();
         inWater = 0;
         lastPos = null;
     }
@@ -785,7 +792,7 @@ public class Farmer extends Module {
         int sand = countItem(FARM_ITEM);
         if (sand > lastSandCount) {
             harvested += sand - lastSandCount;
-            idle = 0;
+            progress();
             avoidedHere = 0;
         }
         lastSandCount = sand;
@@ -846,7 +853,7 @@ public class Farmer extends Module {
         }
 
         // Unterwegs (ein Weg wird gelaufen) zaehlt nicht - Festhaengen dort erkennt der Weg selbst
-        if (path.isEmpty() && ++idle > IDLE_LIMIT) {
+        if (System.currentTimeMillis() - progressAt > IDLE_MS) {
             switchTarget();
             return;
         }
@@ -879,6 +886,7 @@ public class Farmer extends Module {
         }
         pathFor = null;
         pathItem = null;
+        farWalk = false;
         releaseMovement();
 
         // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min)
@@ -922,7 +930,7 @@ public class Farmer extends Module {
      * andere Richtung - die Suche nimmt dann den naechsten Sand.
      */
     private void switchTarget() {
-        idle = 0;
+        progress();
         mc.interactionManager.cancelBlockBreaking();
         if (target != null) avoid.add(target);
         if (pathFor != null) avoid.add(pathFor);
@@ -941,6 +949,11 @@ public class Farmer extends Module {
         Direction other = bestLane(feet, old);
         if (other != null) lane = other;
         info("Seit 10 s kein Sand - nehme ein anderes Ziel.");
+    }
+
+    /** Fortschritt: die 10 s ohne Sand fangen von vorn an. */
+    private void progress() {
+        progressAt = System.currentTimeMillis();
     }
 
     private void releaseMovement() {
@@ -1465,6 +1478,9 @@ public class Farmer extends Module {
         }
         if (best == null) return false;
         info("Hier ist der Sand weg - laufe zu %d Sand weiter weg (%d %d %d).", sand.size(), goalSand.getX(), goalSand.getY(), goalSand.getZ());
+        farWalk = true;
+        farWalkFrom = feet;
+        progress();
         buildPath(ex.prev(), best);
         pathFor = null;
         pathItem = null;
@@ -1495,6 +1511,10 @@ public class Farmer extends Module {
             return;
         }
         BlockPos next = path.peekFirst();
+        if (farWalk && !mc.player.getBlockPos().equals(farWalkFrom)) {
+            farWalkFrom = mc.player.getBlockPos();
+            progress();
+        }
         // Sand auf dem Weg (die Wegsuche graebt sich durch): erst weg damit, Fuesse zuerst - der Rest rutscht nach
         for (BlockPos c : new BlockPos[] {next, next.up()}) {
             if (!free(c) && diggable(c) && mc.player.isOnGround()) {
@@ -1600,7 +1620,7 @@ public class Farmer extends Module {
                     noShovelTold = true;
                     info("Keine brauchbare Schaufel - warte auf Reparatur bzw. den Nachkauf im /shop.");
                 }
-                idle = 0;
+                progress();
                 return false;
             }
             stop("Keine (heile) Schaufel im Inventar.");
@@ -1742,7 +1762,7 @@ public class Farmer extends Module {
                 swapStage = 4;
                 return;
             }
-            idle = 0;
+            progress();
             phase = Phase.FARM;
             return;
         }
@@ -1852,7 +1872,7 @@ public class Farmer extends Module {
         for (String w : failed) needCooldown.put(w, SHOP_RETRY);
         if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         lastSandCount = countItem(FARM_ITEM);
-        idle = 0;
+        progress();
         noShovelTold = false;
         phase = Phase.FARM;
     }
@@ -2159,7 +2179,7 @@ public class Farmer extends Module {
         if (deliveries > 0 && earned > 0) info("Bisher %s verdient.", Money.format(earned));
         orderCooldown = cooldown;
         lastSandCount = countItem(FARM_ITEM);
-        idle = 0;
+        progress();
         closeGuard = CLOSE_GUARD;
         phase = Phase.FARM;
     }
