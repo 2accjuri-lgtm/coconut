@@ -182,6 +182,14 @@ public class Farmer extends Module {
      * Sand nicht, solange er dabei vorankommt.
      */
     private static final long IDLE_MS = 10_000;
+    /** So lange ohne Sand (Zielwechsel zaehlen nicht als Neuanfang): /rtp. */
+    private static final long RTP_NO_SAND_MS = 60_000;
+    /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
+    private static final int MAX_CLIMB = 8;
+    private static final int CLIMB_TIMEOUT = 400;
+    /** Damit wird hochgebaut (vor Sand, der beim Farmen ohnehin reichlich da ist). */
+    private static final Set<Item> PILLAR_BLOCKS = Set.of(Items.COBBLESTONE, Items.DIRT, Items.STONE, Items.COBBLED_DEEPSLATE,
+        Items.NETHERRACK, Items.SANDSTONE, Items.RED_SANDSTONE, Items.ANDESITE, Items.DIORITE, Items.GRANITE, Items.DEEPSLATE, Items.TUFF);
     /** Im Wasser: so lange schwimmen, dann /rtp. */
     private static final int WATER_LIMIT = 200;
     /** Wie oft ein Block zurueckgesetzt werden darf, bevor er gemieden wird; so viele gemiedene: Gebiet geschuetzt. */
@@ -291,8 +299,15 @@ public class Farmer extends Module {
     private int walkStuck;
     /** Wann zuletzt Fortschritt war (Sand bekommen, neu angefangen); Weg zu weit entferntem Sand und wo er dabei zuletzt war. */
     private long progressAt;
+    /** Wann zuletzt wirklich Sand kam (oder es frisch losging) - nach 1 min ohne: /rtp. */
+    private long sandAt;
     private boolean farWalk;
     private BlockPos farWalkFrom;
+    /** Hochbauen: bis zu dieser Fusshoehe (MIN = nicht); nach dem Weg dorthin so hoch; Sprung-Basis; Ticks. */
+    private int climbY = Integer.MIN_VALUE;
+    private int climbAfterPath = Integer.MIN_VALUE;
+    private int climbBase = Integer.MIN_VALUE;
+    private int climbTicks;
     private int inWater;
     private int harvested;
     private int lastSandCount;
@@ -398,6 +413,8 @@ public class Farmer extends Module {
         shiftSteps = 0;
         afterShift = null;
         laneTurns = 0;
+        climbY = Integer.MIN_VALUE;
+        climbAfterPath = Integer.MIN_VALUE;
         target = null;
         breakingTicks = 0;
         path.clear();
@@ -409,7 +426,7 @@ public class Farmer extends Module {
         mined.clear();
         avoidedHere = 0;
         walkStuck = 0;
-        progress();
+        freshSand();
         inWater = 0;
         lastPos = null;
     }
@@ -792,7 +809,7 @@ public class Farmer extends Module {
         int sand = countItem(FARM_ITEM);
         if (sand > lastSandCount) {
             harvested += sand - lastSandCount;
-            progress();
+            freshSand();
             avoidedHere = 0;
         }
         lastSandCount = sand;
@@ -853,6 +870,10 @@ public class Farmer extends Module {
         }
 
         // Unterwegs (ein Weg wird gelaufen) zaehlt nicht - Festhaengen dort erkennt der Weg selbst
+        if (System.currentTimeMillis() - sandAt > RTP_NO_SAND_MS) {
+            startRtp("Seit 1 min kein Sand");
+            return;
+        }
         if (System.currentTimeMillis() - progressAt > IDLE_MS) {
             switchTarget();
             return;
@@ -869,6 +890,11 @@ public class Farmer extends Module {
             }
         }
 
+        // Hochbauen laeuft
+        if (climbY != Integer.MIN_VALUE) {
+            climbTick();
+            return;
+        }
         // Weg laufen (zu einem Block oder einem Drop)
         if (!path.isEmpty()) {
             if (pathFor != null && !candidate(pathFor, null) || pathItem != null && !pathItem.isAlive()) {
@@ -888,6 +914,12 @@ public class Farmer extends Module {
         pathItem = null;
         farWalk = false;
         releaseMovement();
+        // Am Fuss der Kante angekommen: jetzt hochbauen
+        if (climbAfterPath != Integer.MIN_VALUE) {
+            startClimb(climbAfterPath);
+            climbAfterPath = Integer.MIN_VALUE;
+            return;
+        }
 
         // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min)
         if (looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
@@ -920,6 +952,8 @@ public class Farmer extends Module {
         if (planToItem()) return;
         // Zum naechsten Sand laufen
         if (planToSand()) return;
+        // Sand zu hoch oben (Kante, Hang): hinlaufen und hochbauen
+        if (planClimb()) return;
         // Weiter weg (doppelter Umkreis) noch viel Sand: hinlaufen statt /rtp
         if (planFar()) return;
         startRtp(harvested > 0 ? "Hier ist kein erreichbarer Sand mehr" : "Kein erreichbarer Sand");
@@ -944,6 +978,8 @@ public class Farmer extends Module {
         shiftSteps = 0;
         afterShift = null;
         laneTurns = 0;
+        climbY = Integer.MIN_VALUE;
+        climbAfterPath = Integer.MIN_VALUE;
         releaseMovement();
         BlockPos feet = mc.player.getBlockPos();
         Direction other = bestLane(feet, old);
@@ -954,6 +990,12 @@ public class Farmer extends Module {
     /** Fortschritt: die 10 s ohne Sand fangen von vorn an. */
     private void progress() {
         progressAt = System.currentTimeMillis();
+    }
+
+    /** Sand bekommen oder frisch angefangen: beide Uhren von vorn (10 s Zielwechsel, 1 min /rtp). */
+    private void freshSand() {
+        progress();
+        sandAt = progressAt;
     }
 
     private void releaseMovement() {
@@ -1262,6 +1304,118 @@ public class Farmer extends Module {
     private boolean crosshairOn(BlockPos b) {
         BlockHitResult hit = MacroScreens.look(mc);
         return hit != null && hit.getBlockPos().equals(b);
+    }
+
+    // ------------------------------------------------------------------ Hochbauen
+
+    /**
+     * Sand liegt zu hoch (Duenenkante, Hang - mehr als 3 ueber den Fuessen) und sonst ist nichts erreichbar:
+     * so nah wie moeglich hinlaufen, dann wie ein Spieler hochbauen (springen, Block unter sich setzen), bis
+     * der Sand in Reichweite ist.
+     */
+    private boolean planClimb() {
+        BlockPos feet = mc.player.getBlockPos();
+        if (pillarSlot() < 0) return false;
+        List<BlockPos> high = new ArrayList<>();
+        for (BlockPos b : sandAround(feet, radius.get())) if (b.getY() >= feet.getY() + 3 && b.getY() <= feet.getY() + MAX_CLIMB + 1) high.add(b);
+        if (high.isEmpty()) return false;
+        high.sort(Comparator.comparingDouble(b -> Math.hypot(b.getX() - feet.getX(), b.getZ() - feet.getZ())));
+        Explore ex = explore(feet, radius.get() + 4);
+        for (int k = 0; k < Math.min(20, high.size()); k++) {
+            BlockPos b = high.get(k);
+            BlockPos best = null;
+            double bestD = Double.MAX_VALUE;
+            for (BlockPos c : ex.prev().keySet()) {
+                if (c.getX() == b.getX() && c.getZ() == b.getZ()) continue; // nie unter den Sand selbst
+                double d = Math.hypot(c.getX() - b.getX(), c.getZ() - b.getZ());
+                if (d > 2.5 || d >= bestD || b.getY() - c.getY() > MAX_CLIMB + 1) continue;
+                if (!climbable(c, b.getY() - 1)) continue;
+                bestD = d;
+                best = c;
+            }
+            if (best == null) continue;
+            info("Sand %d Bloecke hoeher - laufe hin und baue mich hoch.", b.getY() - feet.getY());
+            if (best.equals(feet)) {
+                startClimb(b.getY() - 1);
+            } else {
+                buildPath(ex.prev(), best);
+                pathFor = null;
+                pathItem = null;
+                walkStuck = 0;
+                climbAfterPath = b.getY() - 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Hier laesst sich bis {@code toY} hochbauen: darueber frei, kein Wasser, kein Fallsand ueber dem Kopf. */
+    private boolean climbable(BlockPos c, int toY) {
+        for (int y = c.getY() + 2; y <= toY + 2; y++) {
+            BlockPos p = new BlockPos(c.getX(), y, c.getZ());
+            if (!free(p) || mc.world.getBlockState(p.up()).getBlock() instanceof FallingBlock) return false;
+        }
+        return true;
+    }
+
+    private void startClimb(int toY) {
+        climbY = toY;
+        climbTicks = 0;
+        progress();
+        climbBase = Integer.MIN_VALUE;
+        releaseKeys();
+    }
+
+    /** Hochbauen: nach unten schauen, springen, im Sprung den Block unter sich setzen - bis die Hoehe erreicht ist. */
+    private void climbTick() {
+        BlockPos feet = mc.player.getBlockPos();
+        if (feet.getY() >= climbY && mc.player.isOnGround() || ++climbTicks > CLIMB_TIMEOUT) {
+            climbY = Integer.MIN_VALUE;
+            releaseKeys();
+            return;
+        }
+        int slot = pillarSlot();
+        if (slot < 0 || !free(feet.up(2))) {
+            climbY = Integer.MIN_VALUE;
+            releaseKeys();
+            return;
+        }
+        releaseMovement();
+        if (mc.player.getInventory().getSelectedSlot() != slot) mc.player.getInventory().setSelectedSlot(slot);
+        head.pitch(90);
+        if (mc.player.isOnGround()) {
+            climbBase = feet.getY();
+            mc.options.jumpKey.setPressed(head.aligned(mc.player, 10));
+            return;
+        }
+        mc.options.jumpKey.setPressed(false);
+        if (climbBase == Integer.MIN_VALUE) return;
+        BlockPos cell = new BlockPos(feet.getX(), climbBase, feet.getZ());
+        if (!free(cell) || mc.player.getY() < climbBase + 1.0) return;
+        BlockPos support = cell.down();
+        BlockHitResult hit = new BlockHitResult(new Vec3d(support.getX() + 0.5, support.getY() + 1.0, support.getZ() + 0.5), Direction.UP, support, false);
+        if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
+        climbBase = Integer.MIN_VALUE;
+    }
+
+    /** Ein Block zum Hochbauen in der Schnellleiste (holt ihn sonst dorthin): normale Bloecke zuerst, notfalls Sand. -1 = keiner. */
+    private int pillarSlot() {
+        int best = -1;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = mc.player.getInventory().getStack(i);
+            if (s.isEmpty()) continue;
+            if (PILLAR_BLOCKS.contains(s.getItem())) {
+                best = i;
+                break;
+            }
+            if (best < 0 && (s.isOf(Items.SAND) || s.isOf(Items.RED_SAND))) best = i;
+        }
+        if (best >= 9) {
+            int spare = mc.player.getInventory().getSelectedSlot() == 7 ? 6 : 7;
+            InvUtils.move().from(best).toHotbar(spare);
+            best = spare;
+        }
+        return best;
     }
 
     // ------------------------------------------------------------------ Wege
@@ -1620,7 +1774,7 @@ public class Farmer extends Module {
                     noShovelTold = true;
                     info("Keine brauchbare Schaufel - warte auf Reparatur bzw. den Nachkauf im /shop.");
                 }
-                progress();
+                freshSand();
                 return false;
             }
             stop("Keine (heile) Schaufel im Inventar.");
@@ -1762,7 +1916,7 @@ public class Farmer extends Module {
                 swapStage = 4;
                 return;
             }
-            progress();
+            freshSand();
             phase = Phase.FARM;
             return;
         }
@@ -1872,7 +2026,7 @@ public class Farmer extends Module {
         for (String w : failed) needCooldown.put(w, SHOP_RETRY);
         if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         lastSandCount = countItem(FARM_ITEM);
-        progress();
+        freshSand();
         noShovelTold = false;
         phase = Phase.FARM;
     }
@@ -2179,7 +2333,7 @@ public class Farmer extends Module {
         if (deliveries > 0 && earned > 0) info("Bisher %s verdient.", Money.format(earned));
         orderCooldown = cooldown;
         lastSandCount = countItem(FARM_ITEM);
-        progress();
+        freshSand();
         closeGuard = CLOSE_GUARD;
         phase = Phase.FARM;
     }
