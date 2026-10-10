@@ -27,6 +27,7 @@
     "ItemEntityRendererMixin",
     "ItemGroupsAccessor",
     "KeyBindingAccessor",
+    "KeyboardInputMixin",
     "KeyboardMixin",
     "LeverBlockMixin",
     "LivingEntityMixin",

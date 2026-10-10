@@ -23,6 +23,10 @@ public interface KeyBindingAccessor {
     @Accessor("timesPressed")
     void coconut$setTimesPressed(int i);
 
+    /** Der echte Tastenzustand - ohne isPressed/isDown, das andere Mods umleiten koennen. */
+    @Accessor("pressed")
+    boolean coconut$isDownRaw();
+
     @Invoker("reset")
     void coconut$invokeReset();
 }
