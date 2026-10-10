@@ -1,0 +1,1262 @@
+package coconut.modules.macros;
+
+import coconut.event.EventHandler;
+import coconut.event.events.packet.PacketEvent;
+import coconut.event.events.render.Render3DEvent;
+import coconut.event.events.world.TickEvent;
+import coconut.market.BuyOrder;
+import coconut.market.GuiParser;
+import coconut.market.Money;
+import coconut.market.mc.ItemRecognizer;
+import coconut.module.Categories;
+import coconut.module.Module;
+import coconut.setting.IntSetting;
+import coconut.setting.Setting;
+import coconut.setting.SettingGroup;
+import coconut.util.player.InvUtils;
+import coconut.util.player.SmoothLook;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.FallingBlock;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.ingame.CreativeInventoryScreen;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
+import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.ItemTags;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.screen.slot.Slot;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
+import net.minecraft.world.World;
+
+/**
+ * Farmt Sand (HugoSMP): per {@code /rtp} in die normale Welt, dort im kleinen Umkreis nach Sand
+ * schauen - ist zu wenig da, gleich das naechste {@code /rtp}. Sonst baut er den Sand mit der
+ * Schaufel ab wie ein Spieler (weicher Kopf, Abbauen erst mit dem Fadenkreuz auf dem Block), laeuft
+ * zu den naechsten Bloecken und sammelt die Drops ein. Ist das Inventar voll, liefert er den Sand per
+ * {@code /order sand} an die Order, die am meisten pro Stueck zahlt ("Ganzes Inventar liefern").
+ *
+ * <p>Wasser: Sand, an dem Wasser liegt (auch weiter oben im Stapel, der nachrutscht), baut er nicht ab -
+ * sonst laeuft das Wasser in die Grube, und er steht schwimmend in einer Gegend, die er nicht mehr
+ * versteht. Er laeuft auch nie durch Wasser; faellt er doch hinein, schwimmt er hoch und sucht neu,
+ * und haengt er zu lange darin, geht es per {@code /rtp} weiter.
+ *
+ * <p>Nie abgebaut: Sand unter den eigenen Fuessen oder ueber dem Kopf (Fallsand erstickt). Bloecke, die
+ * der Server zuruecksetzt (geschuetztes Gebiet), werden gemieden; kommen davon zu viele, geht es per
+ * {@code /rtp} woanders hin. Der Server-Wechsel beim {@code /rtp} und ein Reconnect halten ihn nicht
+ * auf - er bleibt an, bis du ihn ausschaltest.
+ */
+public class Farmer extends Module {
+    private final SettingGroup sgGeneral = settings.getDefaultGroup();
+
+    private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
+        .name("radius")
+        .description("So weit (Bloecke) schaut er nach dem Teleport nach Sand und laeuft fuer den Abbau.")
+        .defaultValue(12)
+        .range(4, 32)
+        .sliderRange(4, 32)
+        .build());
+
+    private final Setting<Integer> minSand = sgGeneral.add(new IntSetting.Builder()
+        .name("min-sand")
+        .description("Weniger sicherer Sand im Umkreis: gar nicht erst anfangen, gleich das naechste /rtp.")
+        .defaultValue(20)
+        .range(1, 500)
+        .sliderRange(1, 200)
+        .build());
+
+    /** Was gefarmt wird und unter welchem Suchwort es in /order steht. */
+    private static final Block FARM_BLOCK = Blocks.SAND;
+    private static final Item FARM_ITEM = Items.SAND;
+    private static final String ORDER_WORD = "sand";
+    private static final String ORDER_KEY = "minecraft:sand";
+
+    private static final int EAT_AT = 14;
+    private static final int EAT_TIMEOUT = 80;
+    /** So weit hoch/runter vom Standort wird gesucht. */
+    private static final int SCAN_UP = 6;
+    private static final int SCAN_DOWN = 8;
+    /** Reichweite fuer einen Block von einem geplanten Standplatz aus (etwas unter der echten 4.5). */
+    private static final double PLAN_REACH = 4.2;
+    /** Wegsuche: hoechstens so viele Felder, so tief darf ein Schritt runter gehen (kein Fallschaden). */
+    private static final int MAX_NODES = 4000;
+    private static final int MAX_STEP_DOWN = 3;
+    /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
+    private static final float AIM_TOLERANCE = 4;
+    /** Kommt beim Laufen so lange nicht vom Fleck: Ziel verwerfen. */
+    private static final int WALK_STUCK = 40;
+    /** So lange ohne eingesammelten Sand: woanders hin (/rtp). */
+    private static final int IDLE_LIMIT = 1200;
+    /** Im Wasser: so lange schwimmen, dann /rtp. */
+    private static final int WATER_LIMIT = 200;
+    /** Wie oft ein Block zurueckgesetzt werden darf, bevor er gemieden wird; so viele gemiedene: Gebiet geschuetzt. */
+    private static final int BLOCK_FAILS = 2;
+    private static final int PROTECTED_LIMIT = 6;
+    /** So viele Drops liegen herum: erst einsammeln, dann weiter abbauen. */
+    private static final int COLLECT_AT = 6;
+
+    // /rtp
+    private static final int MENU_TIMEOUT = 100;
+    private static final int TELEPORT_TIMEOUT = 400;
+    private static final int RTP_GAP = 200;
+    private static final int MAX_RTP_FAILS = 15;
+    /** So weit muss es gehen, damit es als Teleport zaehlt (ohne Weltwechsel). */
+    private static final double TELEPORT_DISTANCE = 64;
+    /** Nach dem Teleport so lange stehen, bis die Gegend da ist. */
+    private static final int SETTLE_TICKS = 40;
+
+    // /order
+    /** Befehle bei offenem Menue fuehrt HugoSMP nicht aus: erst schliessen, dann so lange warten. */
+    private static final int AFTER_CLOSE = 6;
+    /** Nach einem neuen Menue so lange warten, bis der Inhalt da ist. */
+    private static final int STABLE = 3;
+    private static final int ORDER_TIMEOUT = 100;
+    private static final int ORDER_PAGES = 3;
+    private static final int MAX_DELIVERIES = 8;
+    /** Keine Sand-Order gefunden: so lange warten (2 min); nach einem Fehler so lange (30 s). */
+    private static final int NO_ORDER_WAIT = 2400;
+    private static final int ORDER_ERROR_WAIT = 600;
+    private static final int SLOT_FILTER = 49;
+    private static final int SLOT_NEXT = 50;
+    private static final int SLOT_CONFIRM = 8;
+    private static final Pattern DELIVERED_CHAT = Pattern.compile("Geliefert:\\s*([\\d.,]+)\\.?\\s*Auszahlung:\\s*(\\$?[\\d.,]+)", Pattern.CASE_INSENSITIVE);
+
+    private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
+
+    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, ORDER }
+    private enum OrderStep { CLOSE, LIST, DELIVER_MENU, CONFIRM, RESULT }
+
+    private Phase phase = Phase.START;
+    private final SmoothLook head = new SmoothLook();
+
+    // Ein-/Ausschalten, Reconnect
+    private boolean manualOff;
+    private boolean resume;
+    private int timer;
+
+    // /rtp
+    private int rtpFails;
+    private int rtpGap;
+    private ClientWorld rtpWorld;
+    private Vec3d rtpPos;
+
+    // Farmen
+    private BlockPos target;
+    private int breakingTicks;
+    private final ArrayDeque<BlockPos> path = new ArrayDeque<>();
+    /** Das Ziel des Weges: ein Block zum Abbauen (null = ein Drop zum Einsammeln). */
+    private BlockPos pathFor;
+    private ItemEntity pathItem;
+    private final Set<Integer> ignoredItems = new HashSet<>();
+    private final Map<BlockPos, Integer> fails = new HashMap<>();
+    private final Set<BlockPos> avoid = new HashSet<>();
+    /** Selbst abgebaut - taucht der Block wieder auf, ohne dass Sand von oben kam, hat der Server ihn zurueckgesetzt. */
+    private final Set<BlockPos> mined = new HashSet<>();
+    private int avoidedHere;
+    private Vec3d lastPos;
+    private int walkStuck;
+    private int idle;
+    private int inWater;
+    private int harvested;
+    private int lastSandCount;
+    private boolean noShovelTold, noFoodTold;
+    private int foodBefore;
+
+    // /order
+    private OrderStep orderStep;
+    private int orderWait;
+    private int orderCooldown;
+    private int lastSync;
+    private int stable;
+    private int filterClicks;
+    private int page;
+    private String lastPageSig;
+    private int deliveries;
+    private int sandBefore;
+    private int sandSeen;
+    private int sandQuiet;
+    private BuyOrder chosen;
+    /** Orders, die schon beliefert wurden (voll) - beim naechsten Durchgang ueberspringen. */
+    private final Set<String> skipOrders = new HashSet<>();
+    private volatile String deliveredChat;
+    private long earned;
+
+    public Farmer() {
+        super(Categories.Macros, "farmer", "Farmt Sand: /rtp in die normale Welt, Sand mit der Schaufel abbauen, voll per /order sand liefern.",
+            "farm", "sand", "auto farm");
+    }
+
+    /** Von Hand aus- bzw. eingeschaltet - dann wird nach einem Server-Wechsel nichts fortgesetzt. */
+    @Override
+    public void toggle() {
+        manualOff = isActive();
+        resume = false;
+        super.toggle();
+        manualOff = false;
+    }
+
+    @Override
+    public void onActivate() {
+        if (mc.player == null) {
+            toggle();
+            return;
+        }
+        head.reset();
+        resetFarm();
+        // Server-Wechsel beim /rtp oder Reconnect: das Modul blieb an - weitermachen
+        if (resume) {
+            resume = false;
+            if (phase == Phase.RTP_MENU || phase == Phase.RTP_WAIT) {
+                phase = Phase.RTP_WAIT;
+                if (timer < 100) timer = 100;
+            } else if (phase == Phase.EAT || phase == Phase.ORDER || phase == Phase.FARM || phase == Phase.SCAN) {
+                beginSettle();
+            }
+            return;
+        }
+        rtpFails = 0;
+        rtpGap = 0;
+        orderCooldown = 0;
+        harvested = 0;
+        earned = 0;
+        skipOrders.clear();
+        noShovelTold = false;
+        noFoodTold = false;
+        phase = Phase.START;
+        info("Farme Sand - schaue zuerst hier, sonst /rtp.");
+    }
+
+    @Override
+    public void onDeactivate() {
+        releaseKeys();
+        if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
+        head.reset();
+        if (!manualOff) {
+            resume = true; // Verbindung weg / Server-Wechsel: beim Beitreten weiter
+        } else if (phase == Phase.ORDER && mc.player != null && isContainer(mc.currentScreen)) {
+            mc.player.closeHandledScreen();
+        }
+    }
+
+    private void resetFarm() {
+        target = null;
+        breakingTicks = 0;
+        path.clear();
+        pathFor = null;
+        pathItem = null;
+        ignoredItems.clear();
+        fails.clear();
+        avoid.clear();
+        mined.clear();
+        avoidedHere = 0;
+        walkStuck = 0;
+        idle = 0;
+        inWater = 0;
+        lastPos = null;
+    }
+
+    private void releaseKeys() {
+        if (mc.options == null) return;
+        mc.options.forwardKey.setPressed(false);
+        mc.options.backKey.setPressed(false);
+        mc.options.leftKey.setPressed(false);
+        mc.options.rightKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
+        mc.options.sneakKey.setPressed(false);
+        mc.options.useKey.setPressed(false);
+    }
+
+    /** Fuer den Mixin: solange er abbaut, darf Vanilla den Abbau nicht jeden Tick abbrechen. */
+    public boolean mining() {
+        return isActive() && phase == Phase.FARM;
+    }
+
+    @EventHandler
+    private void onReceive(PacketEvent.Receive event) {
+        if (!(event.packet instanceof GameMessageS2CPacket msg) || msg.overlay()) return;
+        String text = msg.content().getString();
+        if (text.contains("Geliefert")) deliveredChat = text;
+    }
+
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (mc.player != null) head.update(mc.player);
+    }
+
+    @EventHandler
+    private void onTick(TickEvent.Post event) {
+        if (mc.player == null || mc.world == null || mc.interactionManager == null || mc.getNetworkHandler() == null) return;
+        head.update(mc.player);
+        if (orderCooldown > 0) orderCooldown--;
+        if (rtpGap > 0) rtpGap--;
+
+        switch (phase) {
+            case START -> {
+                if (mc.player.age < 40 || !areaLoaded(mc.player.getBlockPos())) return;
+                phase = Phase.SCAN;
+            }
+            case RTP -> rtpTick();
+            case RTP_MENU -> rtpMenuTick();
+            case RTP_WAIT -> rtpWaitTick();
+            case SETTLE -> settleTick();
+            case SCAN -> scanTick();
+            case EAT -> eatTick();
+            case ORDER -> orderTick();
+            case FARM -> farmTick();
+        }
+    }
+
+    // ------------------------------------------------------------------ /rtp
+
+    private void startRtp(String why) {
+        releaseKeys();
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        path.clear();
+        if (why != null) info("%s - /rtp.", why);
+        phase = Phase.RTP;
+        timer = 0;
+    }
+
+    private void rtpTick() {
+        releaseKeys();
+        if (rtpGap > 0) return;
+        // Befehle bei offenem Menue fuehrt HugoSMP nicht aus
+        if (mc.currentScreen != null) {
+            if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+            else mc.setScreen(null);
+            timer = AFTER_CLOSE;
+            return;
+        }
+        if (timer > 0) {
+            timer--;
+            return;
+        }
+        rtpWorld = mc.world;
+        rtpPos = mc.player.getEntityPos();
+        stable = 0;
+        mc.getNetworkHandler().sendChatCommand("rtp");
+        phase = Phase.RTP_MENU;
+        timer = MENU_TIMEOUT;
+    }
+
+    private void rtpMenuTick() {
+        // Manche Server teleportieren ohne Menue
+        if (teleported()) {
+            beginSettle();
+            return;
+        }
+        if (mc.currentScreen instanceof HandledScreen<?> screen && isContainer(screen)) {
+            if (stable < STABLE) {
+                stable++;
+                return;
+            }
+            ScreenHandler h = screen.getScreenHandler();
+            for (Slot s : h.slots) {
+                if (s.inventory instanceof PlayerInventory || s.getStack().isEmpty()) continue;
+                String name = ItemRecognizer.plain(s.getStack().getName()).toLowerCase(Locale.ROOT);
+                if (name.contains("normale welt") || name.contains("overworld") || name.contains("oberwelt")) {
+                    mc.interactionManager.clickSlot(h.syncId, s.id, 0, SlotActionType.PICKUP, mc.player);
+                    stable = 0;
+                    phase = Phase.RTP_WAIT;
+                    timer = TELEPORT_TIMEOUT;
+                    return;
+                }
+            }
+            mc.player.closeHandledScreen();
+            rtpFailed("Im /rtp-Menue gibt es keine normale Welt");
+            return;
+        }
+        stable = 0;
+        if (--timer <= 0) {
+            // Kein Menue: vielleicht teleportiert der Server direkt - noch etwas warten
+            phase = Phase.RTP_WAIT;
+            timer = TELEPORT_TIMEOUT;
+        }
+    }
+
+    private void rtpWaitTick() {
+        releaseKeys();
+        if (teleported()) {
+            if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+            beginSettle();
+            return;
+        }
+        if (--timer <= 0) {
+            if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+            rtpFailed("Kein Teleport nach /rtp (Abklingzeit oder im Kampf?)");
+        }
+    }
+
+    private void rtpFailed(String why) {
+        if (++rtpFails > MAX_RTP_FAILS) {
+            stop(why + " - " + MAX_RTP_FAILS + "x hintereinander.");
+            return;
+        }
+        // Abklingzeit beim /rtp: jedes Mal laenger warten (10 s, 20 s, ... bis 1 min)
+        rtpGap = RTP_GAP * Math.min(rtpFails, 6);
+        info("%s - neuer Versuch in %d s.", why, rtpGap / 20);
+        phase = Phase.RTP;
+        timer = 0;
+    }
+
+    private boolean teleported() {
+        if (rtpWorld == null || rtpPos == null) return false;
+        if (mc.world != rtpWorld) return true;
+        return mc.player.getEntityPos().distanceTo(rtpPos) > TELEPORT_DISTANCE;
+    }
+
+    private void beginSettle() {
+        releaseKeys();
+        phase = Phase.SETTLE;
+        timer = SETTLE_TICKS;
+        stable = 0;
+    }
+
+    private void settleTick() {
+        releaseKeys();
+        if (mc.currentScreen != null && !isContainer(mc.currentScreen)) return; // Ladescreen
+        if (!areaLoaded(mc.player.getBlockPos()) || mc.player.age < 20) {
+            timer = SETTLE_TICKS;
+            return;
+        }
+        if (!mc.player.isOnGround() && !mc.player.isTouchingWater()) return;
+        if (--timer > 0) return;
+        rtpFails = 0;
+        resetFarm();
+        phase = Phase.SCAN;
+    }
+
+    // ------------------------------------------------------------------ Umschauen
+
+    private void scanTick() {
+        releaseKeys();
+        if (mc.world.getRegistryKey() != World.OVERWORLD) {
+            startRtp("Nicht in der normalen Welt");
+            return;
+        }
+        if (inventoryFull()) {
+            phase = Phase.FARM; // liefert dort (oder wartet auf eine Order)
+            return;
+        }
+        int n = countSand();
+        if (n < minSand.get()) {
+            startRtp(n == 0 ? "Kein Sand in der Naehe" : "Nur " + n + " Sand in der Naehe");
+            return;
+        }
+        BlockPos p = mc.player.getBlockPos();
+        info("%d Sand bei %d %d %d - baue ab.", n, p.getX(), p.getY(), p.getZ());
+        resetFarm();
+        lastSandCount = countItem(FARM_ITEM);
+        phase = Phase.FARM;
+    }
+
+    private int countSand() {
+        BlockPos feet = mc.player.getBlockPos();
+        int r = radius.get(), n = 0;
+        for (BlockPos b : BlockPos.iterate(feet.add(-r, -SCAN_DOWN, -r), feet.add(r, SCAN_UP, r))) {
+            if (candidate(b, null)) n++;
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------------ Farmen
+
+    private void farmTick() {
+        if (mc.currentScreen != null) {
+            releaseKeys();
+            return;
+        }
+        if (mc.world.getRegistryKey() != World.OVERWORLD) {
+            startRtp("Nicht in der normalen Welt");
+            return;
+        }
+        // Drops zaehlen als Fortschritt
+        int sand = countItem(FARM_ITEM);
+        if (sand > lastSandCount) {
+            harvested += sand - lastSandCount;
+            idle = 0;
+            avoidedHere = 0;
+        }
+        lastSandCount = sand;
+
+        if (inventoryFull()) {
+            mc.interactionManager.cancelBlockBreaking();
+            releaseKeys();
+            if (orderCooldown > 0) {
+                if (orderCooldown % 600 == 0) info("Inventar voll - warte auf eine Sand-Order (%d s).", orderCooldown / 20);
+                return;
+            }
+            startOrder();
+            return;
+        }
+        if (mc.player.getHungerManager().getFoodLevel() <= EAT_AT && mc.player.isOnGround()) {
+            if (findFood() >= 0) {
+                startEating();
+                return;
+            }
+            if (!noFoodTold) {
+                noFoodTold = true;
+                warning("Kein Essen dabei.");
+            }
+        }
+
+        // Ins Wasser gefallen: hochschwimmen, raus - und haengt er zu lange drin, woanders hin
+        if (mc.player.isTouchingWater()) {
+            if (++inWater > WATER_LIMIT) {
+                startRtp("Haengt im Wasser fest");
+                return;
+            }
+            mc.options.jumpKey.setPressed(true);
+        } else {
+            inWater = 0;
+        }
+
+        if (++idle > IDLE_LIMIT) {
+            startRtp("Seit 60 s keinen Sand bekommen");
+            return;
+        }
+
+        // Aktuelles Ziel abbauen
+        if (target != null) {
+            if (!stillMinable(target)) {
+                target = null;
+                mc.interactionManager.cancelBlockBreaking();
+            } else {
+                mineTarget();
+                return;
+            }
+        }
+
+        // Weg laufen (zu einem Block oder einem Drop)
+        if (!path.isEmpty()) {
+            if (pathFor != null && !candidate(pathFor, null) || pathItem != null && !pathItem.isAlive()) {
+                path.clear();
+            } else {
+                // Unterwegs schon in Reichweite: gleich abbauen
+                if (pathFor != null && reachableNow(pathFor)) {
+                    path.clear();
+                    startMining(pathFor);
+                    return;
+                }
+                followPath();
+                return;
+            }
+        }
+        pathFor = null;
+        pathItem = null;
+        releaseMovement();
+
+        // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min)
+        if (looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
+        // Von hier aus erreichbar: abbauen
+        BlockPos here = bestReachable();
+        if (here != null) {
+            startMining(here);
+            return;
+        }
+        // Drops in der Naehe einsammeln
+        if (planToItem()) return;
+        // Zum naechsten Sand laufen
+        if (planToSand()) return;
+        startRtp(harvested > 0 ? "Hier ist kein erreichbarer Sand mehr" : "Kein erreichbarer Sand");
+    }
+
+    private void releaseMovement() {
+        mc.options.forwardKey.setPressed(false);
+        mc.options.backKey.setPressed(false);
+        mc.options.leftKey.setPressed(false);
+        mc.options.rightKey.setPressed(false);
+        if (!mc.player.isTouchingWater()) mc.options.jumpKey.setPressed(false);
+    }
+
+    private void startMining(BlockPos b) {
+        // Schon einmal abgebaut, ohne dass Sand von oben nachrutschen konnte, und wieder da: der Server hat ihn zurueckgesetzt
+        if (mined.remove(b)) {
+            if (fails.merge(b.toImmutable(), 1, Integer::sum) >= BLOCK_FAILS) {
+                avoid.add(b.toImmutable());
+                if (++avoidedHere >= PROTECTED_LIMIT) startRtp("Der Server laesst hier nichts abbauen (geschuetzt?)");
+                return;
+            }
+        }
+        target = b.toImmutable();
+        breakingTicks = 0;
+    }
+
+    private void mineTarget() {
+        releaseMovement();
+        if (!selectShovel()) return;
+        Vec3d center = Vec3d.ofCenter(target);
+        head.lookAt(mc.player, center);
+        if (!crosshairOn(target)) {
+            if (head.aligned(mc.player, AIM_TOLERANCE)) {
+                // Blick ist da, trifft aber etwas anderes: von hier aus nicht sichtbar
+                if (++breakingTicks > 20) giveUp(target);
+            }
+            return;
+        }
+        BlockState s = mc.world.getBlockState(target);
+        float delta = s.calcBlockBreakingDelta(mc.player, mc.world, target);
+        int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 100;
+        if (++breakingTicks > expected * 3 / 2 + 20) {
+            giveUp(target);
+            return;
+        }
+        Direction side = ((BlockHitResult) mc.crosshairTarget).getSide();
+        if (mc.interactionManager.updateBlockBreakingProgress(target, side)) {
+            mc.world.spawnBlockBreakingParticle(target, side);
+            mc.player.swingHand(Hand.MAIN_HAND);
+        }
+        if (mc.world.getBlockState(target).isAir()) {
+            if (!(mc.world.getBlockState(target.up()).getBlock() instanceof FallingBlock)) mined.add(target);
+            target = null;
+        }
+    }
+
+    /** Ging nicht kaputt oder ist nicht zu treffen: nach {@link #BLOCK_FAILS} Versuchen meiden. */
+    private void giveUp(BlockPos b) {
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        if (fails.merge(b, 1, Integer::sum) >= BLOCK_FAILS) {
+            avoid.add(b);
+            if (++avoidedHere >= PROTECTED_LIMIT) startRtp("Der Server laesst hier nichts abbauen (geschuetzt?)");
+        }
+    }
+
+    private boolean stillMinable(BlockPos b) {
+        return mc.world.getBlockState(b).isOf(FARM_BLOCK) && !avoid.contains(b) && safeToMine(b, mc.player.getBlockPos());
+    }
+
+    /**
+     * Von der aktuellen Stelle aus abbaubar - der, zu dem der Kopf am wenigsten drehen muss (so faellt
+     * nachrutschender Sand immer wieder in dasselbe Feld und der Blick bleibt fast stehen), bei Gleichstand
+     * der hoehere und naehere.
+     */
+    private BlockPos bestReachable() {
+        BlockPos feet = mc.player.getBlockPos();
+        Vec3d eye = mc.player.getEyePos();
+        double reach = mc.player.getBlockInteractionRange() - 0.3;
+        int r = (int) Math.ceil(reach);
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (BlockPos b : BlockPos.iterate(feet.add(-r, -r, -r), feet.add(r, r + 1, r))) {
+            if (!candidate(b, feet)) continue;
+            double d = eye.distanceTo(Vec3d.ofCenter(b));
+            if (d > reach) continue;
+            double score = turn(eye, b) + d * 3 - (b.getY() - feet.getY()) * 2;
+            if (score >= bestScore || !visible(eye, b)) continue;
+            bestScore = score;
+            best = b.toImmutable();
+        }
+        return best;
+    }
+
+    /** So weit (Grad) muesste der Kopf zum Block drehen. */
+    private double turn(Vec3d eye, BlockPos b) {
+        Vec3d d = Vec3d.ofCenter(b).subtract(eye);
+        double yaw = Math.toDegrees(Math.atan2(-d.x, d.z)), pitch = -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z)));
+        return Math.abs(net.minecraft.util.math.MathHelper.wrapDegrees(yaw - mc.player.getYaw())) + Math.abs(pitch - mc.player.getPitch());
+    }
+
+    private boolean reachableNow(BlockPos b) {
+        Vec3d eye = mc.player.getEyePos();
+        return mc.player.isOnGround() && eye.distanceTo(Vec3d.ofCenter(b)) <= mc.player.getBlockInteractionRange() - 0.3
+            && safeToMine(b, mc.player.getBlockPos()) && visible(eye, b);
+    }
+
+    /**
+     * Ein Sandblock, den man gefahrlos abbauen darf. {@code stand}: von dort aus wird abgebaut - dann
+     * nichts in der eigenen Saeule (unter den Fuessen faellt man, darueber erstickt einen der Fallsand).
+     */
+    private boolean candidate(BlockPos b, BlockPos stand) {
+        if (!mc.world.getBlockState(b).isOf(FARM_BLOCK) || avoid.contains(b)) return false;
+        return safeToMine(b, stand);
+    }
+
+    private boolean safeToMine(BlockPos b, BlockPos stand) {
+        if (stand != null && b.getX() == stand.getX() && b.getZ() == stand.getZ()) return false;
+        // Hoechstens einen Block unter den Fuessen: so bleibt jede Grube 1 tief - man kommt immer wieder heraus,
+        // steht nie auf einer Saeule, und die Drops liegen erreichbar
+        if (stand != null && b.getY() < stand.getY() - 1) return false;
+        // Der Stapel, der nachrutscht, darf nirgends an Wasser oder Lava liegen - sonst laeuft es in die Grube
+        BlockPos c = b;
+        for (int i = 0; i < 64; i++) {
+            for (Direction d : Direction.values()) {
+                if (d == Direction.DOWN && i > 0) continue;
+                if (!mc.world.getBlockState(c.offset(d)).getFluidState().isEmpty()) return false;
+            }
+            BlockPos up = c.up();
+            if (!(mc.world.getBlockState(up).getBlock() instanceof FallingBlock)) break;
+            if (stand != null && up.getX() == stand.getX() && up.getZ() == stand.getZ()) return false;
+            c = up;
+        }
+        // Mindestens eine Seite frei - sonst ist er eingeschlossen und nicht zu sehen
+        for (Direction d : Direction.values()) {
+            BlockPos n = b.offset(d);
+            if (mc.world.getBlockState(n).getCollisionShape(mc.world, n).isEmpty()) return true;
+        }
+        return false;
+    }
+
+    private boolean visible(Vec3d eye, BlockPos b) {
+        BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, Vec3d.ofCenter(b), RaycastContext.ShapeType.OUTLINE,
+            RaycastContext.FluidHandling.NONE, mc.player));
+        return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b);
+    }
+
+    private boolean crosshairOn(BlockPos b) {
+        return mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b);
+    }
+
+    // ------------------------------------------------------------------ Wege
+
+    /** Breitensuche ueber begehbare Felder (Fusshoehe) bis zum Umkreis; liefert die Vorgaenger. */
+    private Map<BlockPos, BlockPos> explore(BlockPos start) {
+        Map<BlockPos, BlockPos> prev = new LinkedHashMap<>(); // Reihenfolge = Weglaenge
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        prev.put(start, start);
+        queue.add(start);
+        int r = radius.get() + 4;
+        while (!queue.isEmpty() && prev.size() < MAX_NODES) {
+            BlockPos cur = queue.poll();
+            for (Direction d : HORIZONTAL) {
+                for (int dy = 1; dy >= -MAX_STEP_DOWN; dy--) {
+                    BlockPos n = cur.offset(d).up(dy);
+                    if (Math.abs(n.getX() - start.getX()) > r || Math.abs(n.getZ() - start.getZ()) > r || prev.containsKey(n)) continue;
+                    if (!standable(n) || !stepClear(cur, n)) continue;
+                    prev.put(n, cur);
+                    queue.add(n);
+                    break; // ein Feld pro Richtung: das hoechste begehbare
+                }
+            }
+        }
+        return prev;
+    }
+
+    /** Hier kann man stehen: Fuesse und Kopf frei und trocken, fester Boden, nichts Verletzendes daneben. */
+    private boolean standable(BlockPos p) {
+        if (!free(p) || !free(p.up())) return false;
+        BlockState floor = mc.world.getBlockState(p.down());
+        if (floor.getCollisionShape(mc.world, p.down()).isEmpty() || !floor.getFluidState().isEmpty() || hurts(floor)) return false;
+        for (Direction d : HORIZONTAL) {
+            if (hurts(mc.world.getBlockState(p.offset(d))) || hurts(mc.world.getBlockState(p.up().offset(d)))) return false;
+        }
+        return true;
+    }
+
+    /** Begehbar: keine Kollision, kein Wasser/Lava, nichts Verletzendes, kein Spinnennetz. */
+    private boolean free(BlockPos p) {
+        BlockState s = mc.world.getBlockState(p);
+        return s.getCollisionShape(mc.world, p).isEmpty() && s.getFluidState().isEmpty() && !hurts(s)
+            && !s.isOf(Blocks.COBWEB) && !s.isOf(Blocks.POWDER_SNOW);
+    }
+
+    /** Hoch: Platz zum Springen ueber dem Kopf. Runter: die Saeule bis dahin frei. */
+    private boolean stepClear(BlockPos from, BlockPos to) {
+        if (to.getY() > from.getY()) return free(from.up(2)) && free(to.up());
+        for (int y = to.getY() + 2; y <= from.getY() + 1; y++) {
+            if (!free(new BlockPos(to.getX(), y, to.getZ()))) return false;
+        }
+        return true;
+    }
+
+    private static boolean hurts(BlockState s) {
+        return s.isIn(BlockTags.FIRE) || s.isIn(BlockTags.CAMPFIRES) || s.isOf(Blocks.MAGMA_BLOCK) || s.isOf(Blocks.CACTUS)
+            || s.isOf(Blocks.SWEET_BERRY_BUSH) || s.isOf(Blocks.WITHER_ROSE) || s.isOf(Blocks.POINTED_DRIPSTONE)
+            || !s.getFluidState().isEmpty() && s.getFluidState().isIn(net.minecraft.registry.tag.FluidTags.LAVA);
+    }
+
+    /** Sand-Drops am Boden, die noch nicht in Greifweite liegen. */
+    private List<ItemEntity> looseItems(BlockPos feet) {
+        int r = radius.get();
+        Box grab = mc.player.getBoundingBox().expand(1, 0.5, 1);
+        return mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(r, 6, r),
+            e -> e.getStack().isOf(FARM_ITEM) && !ignoredItems.contains(e.getId()) && e.isOnGround() && !grab.intersects(e.getBoundingBox()));
+    }
+
+    /**
+     * Naechsten Drop einsammeln, der zu Fuss erreichbar ist: aufgehoben wird alles bis gut einen Block
+     * neben einem auf derselben Hoehe - also reicht das Feld des Drops oder eins daneben.
+     */
+    private boolean planToItem() {
+        BlockPos feet = mc.player.getBlockPos();
+        List<ItemEntity> items = looseItems(feet);
+        if (items.isEmpty()) return false;
+        Map<BlockPos, BlockPos> prev = explore(feet);
+        items.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(mc.player)));
+        for (ItemEntity e : items) {
+            BlockPos at = e.getBlockPos();
+            BlockPos cell = null;
+            if (prev.containsKey(at)) {
+                cell = at;
+            } else {
+                for (BlockPos n : BlockPos.iterate(at.add(-1, 0, -1), at.add(1, 0, 1))) {
+                    if (!prev.containsKey(n)) continue;
+                    if (Math.hypot(n.getX() + 0.5 - e.getX(), n.getZ() + 0.5 - e.getZ()) > 1.2) continue;
+                    cell = n.toImmutable();
+                    break;
+                }
+            }
+            if (cell == null) {
+                ignoredItems.add(e.getId());
+                continue;
+            }
+            if (cell.equals(feet)) continue; // liegt schon hier - wird aufgehoben, sobald er darf
+            buildPath(prev, cell);
+            pathFor = null;
+            pathItem = e;
+            walkStuck = 0;
+            return true;
+        }
+        return false;
+    }
+
+    /** Naechsten Standplatz, von dem aus Sand erreichbar ist. */
+    private boolean planToSand() {
+        BlockPos feet = mc.player.getBlockPos();
+        int r = radius.get();
+        List<BlockPos> sand = new ArrayList<>();
+        for (BlockPos b : BlockPos.iterate(feet.add(-r, -SCAN_DOWN, -r), feet.add(r, SCAN_UP, r))) {
+            if (candidate(b, null)) sand.add(b.toImmutable());
+        }
+        if (sand.isEmpty()) return false;
+        Map<BlockPos, BlockPos> prev = explore(feet);
+        // Felder in der Reihenfolge der Breitensuche = nach Weglaenge
+        for (BlockPos stand : prev.keySet()) {
+            if (stand.equals(feet)) continue;
+            Vec3d eye = new Vec3d(stand.getX() + 0.5, stand.getY() + 1.62, stand.getZ() + 0.5);
+            BlockPos best = null;
+            int bestY = Integer.MIN_VALUE;
+            for (BlockPos b : sand) {
+                if (b.getY() <= bestY || eye.squaredDistanceTo(Vec3d.ofCenter(b)) > PLAN_REACH * PLAN_REACH) continue;
+                if (!safeToMine(b, stand) || !visible(eye, b)) continue;
+                best = b;
+                bestY = b.getY();
+            }
+            if (best != null) {
+                buildPath(prev, stand);
+                pathFor = best;
+                pathItem = null;
+                walkStuck = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void buildPath(Map<BlockPos, BlockPos> prev, BlockPos goal) {
+        path.clear();
+        BlockPos c = goal;
+        while (true) {
+            BlockPos b = prev.get(c);
+            if (b == null || b.equals(c)) break;
+            path.addFirst(c);
+            c = b;
+        }
+        lastPos = mc.player.getEntityPos();
+    }
+
+    private void followPath() {
+        // Erreichte Felder abhaken
+        while (!path.isEmpty() && reached(path.peekFirst())) path.removeFirst();
+        if (path.isEmpty()) {
+            releaseMovement();
+            return;
+        }
+        BlockPos next = path.peekFirst();
+        Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
+        double dx = goal.x - pos.x, dz = goal.z - pos.z;
+        if (Math.hypot(dx, dz) > 0.25) head.look((float) Math.toDegrees(Math.atan2(-dx, dz)), 25);
+        double rad = Math.toRadians(mc.player.getYaw());
+        double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
+        double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
+        mc.options.forwardKey.setPressed(along > 0.1);
+        mc.options.backKey.setPressed(along < -0.1);
+        mc.options.rightKey.setPressed(side > 0.1);
+        mc.options.leftKey.setPressed(side < -0.1);
+        boolean up = next.getY() > mc.player.getBlockPos().getY();
+        mc.options.jumpKey.setPressed(mc.player.isTouchingWater() || mc.player.isOnGround() && (up && Math.hypot(dx, dz) < 1.3 || mc.player.horizontalCollision));
+
+        // Haengt fest (Zaun, Ast, unsichtbare Kante): Ziel verwerfen
+        if (lastPos != null && pos.squaredDistanceTo(lastPos) < 0.0004) {
+            if (++walkStuck > WALK_STUCK) {
+                if (pathFor != null) {
+                    avoid.add(pathFor);
+                    avoidedHere++;
+                }
+                if (pathItem != null) ignoredItems.add(pathItem.getId());
+                path.clear();
+                walkStuck = 0;
+                releaseMovement();
+            }
+        } else {
+            walkStuck = 0;
+        }
+        lastPos = pos;
+    }
+
+    private boolean reached(BlockPos cell) {
+        Vec3d c = Vec3d.ofBottomCenter(cell), p = mc.player.getEntityPos();
+        return Math.hypot(c.x - p.x, c.z - p.z) < 0.3 && Math.abs(p.y - cell.getY()) < 0.6;
+    }
+
+    private boolean areaLoaded(BlockPos pos) {
+        int cx = pos.getX() >> 4, cz = pos.getZ() >> 4;
+        int r = (radius.get() >> 4) + 1;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (!mc.world.getChunkManager().isChunkLoaded(cx + dx, cz + dz)) return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ Schaufel, Essen, Inventar
+
+    private boolean selectShovel() {
+        PlayerInventory inv = mc.player.getInventory();
+        int best = -1;
+        int bestLeft = -1;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (s.isEmpty() || !s.isIn(ItemTags.SHOVELS)) continue;
+            int left = s.isDamageable() ? s.getMaxDamage() - s.getDamage() : Integer.MAX_VALUE;
+            if (left <= 2) continue; // nicht kaputt machen
+            if (left > bestLeft || i == inv.getSelectedSlot() && left == bestLeft) {
+                best = i;
+                bestLeft = left;
+            }
+        }
+        if (best < 0) {
+            if (!noShovelTold) {
+                noShovelTold = true;
+                stop("Keine (heile) Schaufel im Inventar.");
+            }
+            return false;
+        }
+        if (best >= 9) {
+            int hotbar = inv.getSelectedSlot();
+            InvUtils.move().from(best).toHotbar(hotbar);
+            best = hotbar;
+        }
+        if (inv.getSelectedSlot() != best) inv.setSelectedSlot(best);
+        return true;
+    }
+
+    private static boolean goodFood(ItemStack s) {
+        if (s.isEmpty() || s.get(DataComponentTypes.FOOD) == null) return false;
+        return !s.isOf(Items.ROTTEN_FLESH) && !s.isOf(Items.SPIDER_EYE) && !s.isOf(Items.POISONOUS_POTATO) && !s.isOf(Items.PUFFERFISH)
+            && !s.isOf(Items.CHICKEN) && !s.isOf(Items.SUSPICIOUS_STEW) && !s.isOf(Items.CHORUS_FRUIT)
+            && !s.isOf(Items.ENCHANTED_GOLDEN_APPLE) && !s.isOf(Items.GOLDEN_APPLE);
+    }
+
+    private int findFood() {
+        for (int i = 0; i < 36; i++) if (goodFood(mc.player.getInventory().getStack(i))) return i;
+        return -1;
+    }
+
+    private void startEating() {
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        releaseKeys();
+        int food = findFood();
+        if (food >= 9) {
+            int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
+            InvUtils.move().from(food).toHotbar(spare);
+            food = spare;
+        }
+        mc.player.getInventory().setSelectedSlot(food);
+        foodBefore = mc.player.getHungerManager().getFoodLevel();
+        timer = EAT_TIMEOUT;
+        phase = Phase.EAT;
+    }
+
+    private void eatTick() {
+        if (mc.currentScreen != null) return;
+        boolean done = mc.player.getHungerManager().getFoodLevel() > foodBefore || --timer <= 0 || !goodFood(mc.player.getMainHandStack());
+        if (done) {
+            mc.options.useKey.setPressed(false);
+            phase = Phase.FARM;
+            return;
+        }
+        mc.options.useKey.setPressed(true);
+        if (!mc.player.isUsingItem()) mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+    }
+
+    private int countItem(Item item) {
+        int n = 0;
+        PlayerInventory inv = mc.player.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (s.isOf(item)) n += s.getCount();
+        }
+        return n;
+    }
+
+    /** Kein freier Platz und kein angefangener Sandstapel mehr. */
+    private boolean inventoryFull() {
+        PlayerInventory inv = mc.player.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (s.isEmpty() || s.isOf(FARM_ITEM) && s.getCount() < s.getMaxCount()) return false;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ /order sand
+
+    private void startOrder() {
+        mc.interactionManager.cancelBlockBreaking();
+        releaseKeys();
+        target = null;
+        path.clear();
+        if (countItem(FARM_ITEM) == 0) {
+            stop("Inventar voll, aber kein Sand darin - mach Platz.");
+            return;
+        }
+        info("Inventar voll - liefere %d Sand per /order %s.", countItem(FARM_ITEM), ORDER_WORD);
+        phase = Phase.ORDER;
+        deliveries = 0;
+        beginOrderCommand();
+    }
+
+    private void beginOrderCommand() {
+        orderStep = OrderStep.CLOSE;
+        orderWait = AFTER_CLOSE;
+        filterClicks = 0;
+        page = 1;
+        lastPageSig = null;
+        chosen = null;
+        stable = 0;
+    }
+
+    private void orderTick() {
+        releaseKeys();
+        switch (orderStep) {
+            case CLOSE -> {
+                if (mc.currentScreen != null) {
+                    if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+                    else mc.setScreen(null);
+                    orderWait = AFTER_CLOSE;
+                    return;
+                }
+                if (--orderWait > 0) return;
+                lastSync = -1;
+                mc.getNetworkHandler().sendChatCommand("order " + ORDER_WORD);
+                orderStep = OrderStep.LIST;
+                orderWait = ORDER_TIMEOUT;
+            }
+            case LIST -> {
+                ScreenHandler h = freshMenu(45);
+                if (h == null) return;
+                // Sortieren nach "Am meisten Geld pro Item"
+                ItemStack filter = h.getSlot(SLOT_FILTER).getStack();
+                if (!filter.isEmpty() && filterClicks < 4 && ItemRecognizer.plain(filter.getName()).equalsIgnoreCase("Filter")) {
+                    String marked = GuiParser.marked(ItemRecognizer.snapshot(SLOT_FILTER, filter).lore()).toLowerCase(Locale.ROOT);
+                    if (!marked.contains("geld pro item")) {
+                        filterClicks++;
+                        click(h, SLOT_FILTER);
+                        return;
+                    }
+                }
+                BuyOrder best = null;
+                int bestSlot = -1;
+                StringBuilder sig = new StringBuilder();
+                for (int i = 0; i < 45; i++) {
+                    ItemStack s = h.getSlot(i).getStack();
+                    if (s.isEmpty()) continue;
+                    sig.append(i).append(ItemRecognizer.plain(s.getName())).append(';');
+                    BuyOrder o = GuiParser.parseOrder(ItemRecognizer.snapshot(i, s), System.currentTimeMillis());
+                    if (o == null || !o.itemKey().equals(ORDER_KEY) || o.remaining() <= 0 || skipOrders.contains(orderId(o))) continue;
+                    if (best == null || o.unitPrice() > best.unitPrice()) {
+                        best = o;
+                        bestSlot = i;
+                    }
+                }
+                if (best != null) {
+                    chosen = best;
+                    click(h, bestSlot);
+                    orderStep = OrderStep.DELIVER_MENU;
+                    return;
+                }
+                // Naechste Seite, solange sie etwas anderes zeigt
+                String pageSig = sig.toString();
+                ItemStack next = h.getSlot(SLOT_NEXT).getStack();
+                if (page < ORDER_PAGES && !next.isEmpty() && !pageSig.equals(lastPageSig)
+                    && ItemRecognizer.plain(next.getName()).toLowerCase(Locale.ROOT).contains("chste")) {
+                    lastPageSig = pageSig;
+                    page++;
+                    click(h, SLOT_NEXT);
+                    return;
+                }
+                finishOrder(deliveries > 0 ? "Keine weitere Sand-Order" : "Keine offene Sand-Order", NO_ORDER_WAIT);
+            }
+            case DELIVER_MENU -> {
+                ScreenHandler h = freshMenu(9);
+                if (h == null) return;
+                int slot = slotNamed(h, "ganzes inventar");
+                if (slot < 0) {
+                    finishOrder("Im Order-Menue fehlt \"Ganzes Inventar liefern\"", ORDER_ERROR_WAIT);
+                    return;
+                }
+                click(h, slot);
+                orderStep = OrderStep.CONFIRM;
+            }
+            case CONFIRM -> {
+                ScreenHandler h = freshMenu(9);
+                if (h == null) return;
+                ItemStack confirm = h.getSlot(SLOT_CONFIRM).getStack();
+                List<String> lore = ItemRecognizer.snapshot(SLOT_CONFIRM, confirm).lore();
+                boolean ours = lore.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("du lieferst"));
+                if (confirm.isEmpty() || !ours) {
+                    finishOrder("Lieferung nicht bestaetigbar (kein \"Du lieferst\")", ORDER_ERROR_WAIT);
+                    return;
+                }
+                sandBefore = countItem(FARM_ITEM);
+                sandSeen = sandBefore;
+                sandQuiet = 0;
+                deliveredChat = null;
+                click(h, SLOT_CONFIRM);
+                orderStep = OrderStep.RESULT;
+                orderWait = ORDER_TIMEOUT;
+            }
+            case RESULT -> {
+                String chat = deliveredChat;
+                int now = countItem(FARM_ITEM);
+                // Erst wenn der Sand aus dem Inventar ist (die Meldung kann vorher kommen) und es sich nicht mehr aendert
+                if (now >= sandBefore) {
+                    if (--orderWait <= 0) finishOrder("Keine Lieferung angekommen", ORDER_ERROR_WAIT);
+                    return;
+                }
+                if (now != sandSeen) {
+                    sandSeen = now;
+                    sandQuiet = 0;
+                    return;
+                }
+                if (++sandQuiet < STABLE) return;
+                deliveries++;
+                String pay = "";
+                long count = sandBefore - now; // ungefaehr - waehrenddessen kann er Drops aufgehoben haben
+                if (chat != null) {
+                    Matcher m = DELIVERED_CHAT.matcher(chat);
+                    if (m.find()) {
+                        pay = ", " + m.group(2);
+                        double v = Money.parse(m.group(2));
+                        if (v > 0) earned += (long) v;
+                        long n = (long) Money.parse(m.group(1));
+                        if (n > 0) count = n;
+                    }
+                }
+                info("%d Sand an %s geliefert (%s/Stk%s).", count, chosen.owner(), Money.format(chosen.unitPrice()), pay);
+                skipOrders.add(orderId(chosen)); // war sie nicht voll, nimmt "Ganzes Inventar" alles - sonst ist sie jetzt voll
+                if (now > 0 && deliveries < MAX_DELIVERIES) {
+                    beginOrderCommand();
+                    return;
+                }
+                finishOrder(null, 0);
+            }
+        }
+    }
+
+    /** Ein neues Menue (andere Sync-ID) mit mindestens {@code size} eigenen Plaetzen, Inhalt schon da - sonst null. */
+    private ScreenHandler freshMenu(int size) {
+        if (!(mc.currentScreen instanceof HandledScreen<?> screen) || !isContainer(screen)) {
+            stable = 0;
+            if (--orderWait <= 0) finishOrder("Menue ging nicht auf", ORDER_ERROR_WAIT);
+            return null;
+        }
+        ScreenHandler h = screen.getScreenHandler();
+        if (h.syncId == lastSync || h.slots.size() - 36 < size) {
+            if (--orderWait <= 0) finishOrder("Menue kam nicht", ORDER_ERROR_WAIT);
+            return null;
+        }
+        if (stable < STABLE) {
+            stable++;
+            return null;
+        }
+        return h;
+    }
+
+    private void click(ScreenHandler h, int slot) {
+        mc.interactionManager.clickSlot(h.syncId, slot, 0, SlotActionType.PICKUP, mc.player);
+        lastSync = h.syncId;
+        stable = 0;
+        orderWait = ORDER_TIMEOUT;
+    }
+
+    private static int slotNamed(ScreenHandler h, String part) {
+        for (Slot s : h.slots) {
+            if (s.inventory instanceof PlayerInventory || s.getStack().isEmpty()) continue;
+            if (ItemRecognizer.plain(s.getStack().getName()).toLowerCase(Locale.ROOT).contains(part)) return s.id;
+        }
+        return -1;
+    }
+
+    private static String orderId(BuyOrder o) {
+        return o.owner().toLowerCase(Locale.ROOT) + "|" + o.unitPrice() + "|" + o.target();
+    }
+
+    private void finishOrder(String problem, int cooldown) {
+        if (mc.currentScreen != null) {
+            if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+            else mc.setScreen(null);
+        }
+        if (problem != null) info("%s - neuer Versuch in %d s.", problem, cooldown / 20);
+        if (deliveries > 0 && earned > 0) info("Bisher %s verdient.", Money.format(earned));
+        orderCooldown = cooldown;
+        lastSandCount = countItem(FARM_ITEM);
+        idle = 0;
+        phase = Phase.FARM;
+    }
+
+    /** Ein fremdes Behaelter-Fenster (Server-Menue) - nicht das eigene Inventar. */
+    private static boolean isContainer(Screen s) {
+        return s instanceof HandledScreen<?> && !(s instanceof InventoryScreen) && !(s instanceof CreativeInventoryScreen);
+    }
+
+    private void stop(String why) {
+        warning("Gestoppt: %s", why);
+        releaseKeys();
+        if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
+        phase = Phase.START;
+        toggle();
+    }
+
+    @Override
+    public String getInfoString() {
+        return switch (phase) {
+            case RTP, RTP_MENU, RTP_WAIT, SETTLE -> "rtp";
+            case ORDER -> "order";
+            default -> harvested + " Sand";
+        };
+    }
+}

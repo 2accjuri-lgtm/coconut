@@ -93,6 +93,7 @@ public class Modules {
         register(new coconut.modules.macros.AhFlip());
         register(new coconut.modules.macros.KitBuyer());
         register(new coconut.modules.macros.AutoMiner());
+        register(new coconut.modules.macros.Farmer());
 
         // --- Fun
         register(new coconut.modules.fun.SwingSpeed());

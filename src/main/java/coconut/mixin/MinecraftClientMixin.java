@@ -134,8 +134,9 @@ public abstract class MinecraftClientMixin {
 
     @WrapWithCondition(method = "handleInputEvents", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/MinecraftClient;handleBlockBreaking(Z)V"))
     private boolean wrapHandleBlockBreaking(MinecraftClient instance, boolean breaking) {
-        // Auto Miner baut selbst ab wie mit gehaltener Maustaste - ohne gedrueckte Angriffstaste wuerde
+        // Auto Miner und Farmer bauen selbst ab wie mit gehaltener Maustaste - ohne gedrueckte Angriffstaste wuerde
         // Vanilla den Abbau sonst jeden Tick abbrechen (ABORT zwischen START und STOP)
-        return !Modules.isActive(Freecam.class) && !Modules.isActive(AutoMiner.class);
+        coconut.modules.macros.Farmer farmer = Modules.get(coconut.modules.macros.Farmer.class);
+        return !Modules.isActive(Freecam.class) && !Modules.isActive(AutoMiner.class) && (farmer == null || !farmer.mining());
     }
 }
