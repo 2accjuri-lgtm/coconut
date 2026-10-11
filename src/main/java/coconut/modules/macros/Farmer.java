@@ -12,6 +12,8 @@ import coconut.market.KitEntry;
 import coconut.market.Money;
 import coconut.market.mc.ItemRecognizer;
 import coconut.market.mc.KitRun;
+import coconut.market.mc.SellRun;
+import coconut.util.player.SlotUtils;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
@@ -176,6 +178,11 @@ public class Farmer extends Module {
     /** So weit ist ein anderer Spieler "in der Naehe" (Bloecke); nach /spawn so lange auf den Teleport warten. */
     private static final double PLAYER_RANGE = 64;
     private static final int SPAWN_WAIT = 300;
+    /** Ab so vielen Plaetzen Muell: /sell. Klick-Pause; nach einem Verkauf Ruhe (10 s), ohne Verkaufsfenster (5 min). */
+    private static final int TRASH_SLOTS = 3;
+    private static final int SELL_CLICK_DELAY = 2;
+    private static final int SELL_GAP = 200;
+    private static final int SELL_RETRY = 6000;
     /** So lange (Ticks) nach dem Tod, dann "Wiederbeleben". */
     private static final int DEATH_RESPAWN = 20;
     /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
@@ -254,7 +261,7 @@ public class Farmer extends Module {
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
 
-    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, REPAIR, SHOP, ORDER, SPAWN }
+    private enum Phase { START, RTP, RTP_MENU, RTP_WAIT, SETTLE, SCAN, FARM, EAT, REPAIR, SHOP, ORDER, SPAWN, SELL }
     private enum OrderStep { CLOSE, LIST, DELIVER_MENU, CONFIRM, RESULT }
 
     private Phase phase = Phase.START;
@@ -262,6 +269,11 @@ public class Farmer extends Module {
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
+    /** Muell: /sell-Lauf, Ruhe danach, was /sell nicht nahm, und ob vor dem naechsten /rtp weggeworfen wird. */
+    private final SellRun sellRun = new SellRun();
+    private int sellCooldown;
+    private final Set<Item> sellRefused = new HashSet<>();
+    private boolean dropTrash;
     /** Todesbildschirm: so lange schon offen (dann wiederbeleben). */
     private int deathTicks;
     /** Steckt gerade im Block - einmal melden. */
@@ -409,6 +421,9 @@ public class Farmer extends Module {
         noFoodTold = false;
         shopCooldown = 0;
         needCooldown.clear();
+        sellCooldown = 0;
+        sellRefused.clear();
+        dropTrash = false;
         repairSwapSlot = -1;
         swapStage = 0;
         phase = Phase.START;
@@ -418,6 +433,7 @@ public class Farmer extends Module {
     @Override
     public void onDeactivate() {
         shopRun.abort(mc, "Farmer aus");
+        sellRun.abort(mc);
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
         head.reset();
@@ -502,6 +518,7 @@ public class Farmer extends Module {
             patchCache.clear();
         }
         if (shopCooldown > 0) shopCooldown--;
+        if (sellCooldown > 0) sellCooldown--;
         needCooldown.replaceAll((k, v) -> Math.max(0, v - 1));
         // Nach dem Liefern oeffnet der Server die Order-Liste nochmal - zumachen
         if (closeGuard > 0) {
@@ -561,6 +578,10 @@ public class Farmer extends Module {
             case ORDER -> orderTick();
             case FARM -> farmTick();
             case SPAWN -> spawnTick();
+            case SELL -> {
+                sellRun.tick(mc);
+                if (!sellRun.running()) finishSell();
+            }
         }
     }
 
@@ -645,6 +666,8 @@ public class Farmer extends Module {
         }
         rtpWorld = mc.world;
         rtpPos = mc.player.getEntityPos();
+        // Vor dem /rtp: Muell, den /sell nicht nimmt, wegwerfen
+        if (dropTrashTick()) return;
         stable = 0;
         rtpSentAt = System.currentTimeMillis();
         mc.getNetworkHandler().sendChatCommand("rtp");
@@ -872,6 +895,11 @@ public class Farmer extends Module {
             return;
         }
         boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
+        // 3 Plaetze Muell: per /sell verkaufen (klappt das nicht, fliegt er vor dem naechsten /rtp raus)
+        if (standing && sellCooldown == 0 && trashSlots() >= TRASH_SLOTS) {
+            startSell();
+            return;
+        }
         // Essen, Flaschen oder Schaufel fehlen: im /shop nachkaufen - braucht Platz, sonst erst den Sand liefern
         if (standing && shopCooldown == 0 && shopNeeded()) {
             if (freeSlots() < SHOP_ROOM && countItem(FARM_ITEM) > 0) {
@@ -1418,6 +1446,95 @@ public class Farmer extends Module {
         this.head.lookAt(mc.player, Vec3d.ofCenter(block));
         if (mc.interactionManager.updateBlockBreakingProgress(block, Direction.DOWN)) mc.player.swingHand(Hand.MAIN_HAND);
         return true;
+    }
+
+    // ------------------------------------------------------------------ Muell: /sell, sonst vor dem /rtp wegwerfen
+
+    /**
+     * Muell auf Platz {@code i}: alles, was er nicht braucht. Bleibt: Sand, Werkzeug/Ruestung (alles mit Haltbarkeit),
+     * Essen, Erfahrungsflaschen, Totems, Enderperlen, Shulkerkisten, Verzaubertes, Umbenanntes und ein Stapel Bloecke
+     * zum Hochbauen. Was /sell schon einmal nicht nahm, zaehlt nicht mehr als verkaufbar.
+     */
+    private boolean trash(PlayerInventory inv, int i) {
+        ItemStack s = inv.getStack(i);
+        if (s.isEmpty() || s.isOf(FARM_ITEM) || s.isDamageable() || goodFood(s) || s.hasEnchantments() || s.contains(DataComponentTypes.CUSTOM_NAME)) return false;
+        if (s.isOf(Items.EXPERIENCE_BOTTLE) || s.isOf(Items.TOTEM_OF_UNDYING) || s.isOf(Items.ENDER_PEARL) || Registries.ITEM.getId(s.getItem()).getPath().endsWith("shulker_box")) return false;
+        return !(PILLAR_BLOCKS.contains(s.getItem()) && i == pillarStack(inv));
+    }
+
+    /** Der groesste Stapel Bloecke zum Hochbauen - der bleibt. -1 = keiner. */
+    private static int pillarStack(PlayerInventory inv) {
+        int best = -1, most = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (PILLAR_BLOCKS.contains(s.getItem()) && s.getCount() > most) {
+                most = s.getCount();
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private int trashSlots() {
+        PlayerInventory inv = mc.player.getInventory();
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (trash(inv, i)) n++;
+        return n;
+    }
+
+    private void startSell() {
+        mc.interactionManager.cancelBlockBreaking();
+        releaseKeys();
+        target = null;
+        path.clear();
+        MacroScreens.closePassive(mc);
+        info("%d Plaetze Muell - verkaufe per /sell.", trashSlots());
+        phase = Phase.SELL;
+        sellRun.start(mc, (inv, i) -> trash(inv, i) && !sellRefused.contains(inv.getStack(i).getItem()), SELL_CLICK_DELAY);
+        if (!sellRun.running()) finishSell();
+    }
+
+    private void finishSell() {
+        if (sellRun.noWindow()) {
+            sellCooldown = SELL_RETRY;
+            dropTrash = true;
+            info("/sell oeffnet kein Fenster - werfe den Muell vor dem naechsten /rtp weg.");
+        } else {
+            sellRefused.addAll(sellRun.refused());
+            sellCooldown = SELL_GAP;
+            if (sellRun.sold() > 0) info("Per /sell verkauft: %d Teile.", sellRun.sold());
+            if (!sellRun.refused().isEmpty()) {
+                dropTrash = true;
+                info("/sell nahm nicht alles - der Rest fliegt vor dem naechsten /rtp raus.");
+            }
+        }
+        lastSandCount = countItem(FARM_ITEM);
+        freshSand();
+        phase = Phase.FARM;
+    }
+
+    /**
+     * Vor dem /rtp: Muell, den /sell nicht nimmt, wegwerfen - ein Stapel pro Tick. Gilt fuer alles, was /sell
+     * nicht nahm (oder alles, wenn /sell gar nicht geht).
+     * @return true, solange geworfen wird
+     */
+    private boolean dropTrashTick() {
+        if (!dropTrash) return false;
+        PlayerInventory inv = mc.player.getInventory();
+        for (int i = 0; i < 36; i++) {
+            if (!trash(inv, i)) continue;
+            if (!sellRefused.contains(inv.getStack(i).getItem()) && !sellBroken()) continue; // laesst sich noch verkaufen
+            mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, SlotUtils.indexToId(i), 1, SlotActionType.THROW, mc.player);
+            return true;
+        }
+        dropTrash = false;
+        info("Muell weggeworfen.");
+        return false;
+    }
+
+    /** /sell oeffnete kein Fenster - dann ist alles Muell zum Wegwerfen. */
+    private boolean sellBroken() {
+        return sellRun.noWindow();
     }
 
     // ------------------------------------------------------------------ Hochbauen
@@ -2500,6 +2617,7 @@ public class Farmer extends Module {
             case RTP, RTP_MENU, RTP_WAIT, SETTLE -> "rtp";
             case ORDER -> "order";
             case SPAWN -> "spawn";
+            case SELL -> "sell";
             case SHOP -> "shop";
             case REPAIR -> "repariert";
             default -> harvested + " Sand";
