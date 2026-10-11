@@ -180,6 +180,9 @@ public class Farmer extends Module {
     private static final int SPAWN_WAIT = 300;
     /** Ab so vielen Plaetzen Muell: /sell. Klick-Pause; nach einem Verkauf Ruhe (10 s), ohne Verkaufsfenster (5 min). */
     private static final int TRASH_SLOTS = 3;
+    /** Wegwerfen: so steil nach oben (Grad, negativ = hoch), hoechstens so lange darauf warten. */
+    private static final float DROP_PITCH = -40;
+    private static final int DROP_AIM_TICKS = 30;
     private static final int SELL_CLICK_DELAY = 2;
     private static final int SELL_GAP = 200;
     private static final int SELL_RETRY = 6000;
@@ -236,6 +239,10 @@ public class Farmer extends Module {
     /** Nachkauf fehlgeschlagen: diese Ware erst nach 2 min wieder; zwischen zwei Shop-Gaengen mindestens 5 s. */
     private static final int SHOP_RETRY = 2400;
     private static final int SHOP_GAP = 100;
+    /** Keine Schaufel: so oft (Ticks) neu im /ah suchen, bis eine da ist. */
+    private static final int SHOVEL_RETRY = 600;
+    /** Genau so wird im Auktionshaus gesucht: /ah shovel effi 5 mending unbreaking 3. */
+    private static final String AH_SHOVEL_QUERY = "shovel effi 5 mending unbreaking 3";
     /** So viele freie Plaetze braucht ein Nachkauf - sonst erst den Sand liefern. */
     private static final int SHOP_ROOM = 3;
     /** So weit muss es gehen, damit es als Teleport zaehlt (ohne Weltwechsel). */
@@ -274,6 +281,8 @@ public class Farmer extends Module {
     private int sellCooldown;
     private final Set<Item> sellRefused = new HashSet<>();
     private boolean dropTrash;
+    /** So lange schon zum Wegwerfen nach oben geschaut. */
+    private int dropAim;
     /** Todesbildschirm: so lange schon offen (dann wiederbeleben). */
     private int deathTicks;
     /** Steckt gerade im Block - einmal melden. */
@@ -424,6 +433,7 @@ public class Farmer extends Module {
         sellCooldown = 0;
         sellRefused.clear();
         dropTrash = false;
+        dropAim = 0;
         repairSwapSlot = -1;
         swapStage = 0;
         phase = Phase.START;
@@ -931,6 +941,15 @@ public class Farmer extends Module {
         // Gekauftes Totem in die leere Nebenhand
         if (standing && equipTotem()) {
             releaseKeys();
+            return;
+        }
+        // Keine Schaufel: nicht farmen (auch kein /rtp) - stehen bleiben, bis der Kauf im /ah klappt
+        if (buyInShop.get() && bestShovel() < 0 && !mc.player.isTouchingWater()) {
+            mc.interactionManager.cancelBlockBreaking();
+            releaseKeys();
+            target = null;
+            path.clear();
+            selectShovel(); // meldet einmal und haelt die Uhr fuer /rtp an
             return;
         }
         // Ins Wasser gefallen: hochschwimmen, raus - und haengt er zu lange drin, woanders hin
@@ -1451,14 +1470,13 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ Muell: /sell, sonst vor dem /rtp wegwerfen
 
     /**
-     * Muell auf Platz {@code i}: alles, was er nicht braucht. Bleibt: Sand, Werkzeug/Ruestung (alles mit Haltbarkeit),
-     * Essen, Erfahrungsflaschen, Totems, Enderperlen, Shulkerkisten, Verzaubertes, Umbenanntes und ein Stapel Bloecke
-     * zum Hochbauen. Was /sell schon einmal nicht nahm, zaehlt nicht mehr als verkaufbar.
+     * Muell auf Platz {@code i}: alles, was er zum Farmen nicht braucht. Bleibt nur: Sand, Schaufeln, Essen,
+     * Erfahrungsflaschen (Reparatur), Totems und der groesste Stapel Bloecke zum Hochbauen.
      */
     private boolean trash(PlayerInventory inv, int i) {
         ItemStack s = inv.getStack(i);
-        if (s.isEmpty() || s.isOf(FARM_ITEM) || s.isDamageable() || goodFood(s) || s.hasEnchantments() || s.contains(DataComponentTypes.CUSTOM_NAME)) return false;
-        if (s.isOf(Items.EXPERIENCE_BOTTLE) || s.isOf(Items.TOTEM_OF_UNDYING) || s.isOf(Items.ENDER_PEARL) || Registries.ITEM.getId(s.getItem()).getPath().endsWith("shulker_box")) return false;
+        if (s.isEmpty() || s.isOf(FARM_ITEM) || isShovel(s) || goodFood(s)) return false;
+        if (s.isOf(Items.EXPERIENCE_BOTTLE) || s.isOf(Items.TOTEM_OF_UNDYING)) return false;
         return !(PILLAR_BLOCKS.contains(s.getItem()) && i == pillarStack(inv));
     }
 
@@ -1520,6 +1538,14 @@ public class Farmer extends Module {
      */
     private boolean dropTrashTick() {
         if (!dropTrash) return false;
+        // Schraeg nach oben werfen: die Sachen fliegen ein paar Bloecke weit und landen nicht vor seinen Fuessen,
+        // wo er sie beim Warten auf den Teleport wieder aufsaugen wuerde (Sand-Drops sammelt er nur ein, wenn es Sand ist)
+        if (dropAim < DROP_AIM_TICKS && mc.player.getPitch() > DROP_PITCH + 5) {
+            releaseKeys();
+            head.pitch(DROP_PITCH);
+            dropAim++;
+            return true;
+        }
         PlayerInventory inv = mc.player.getInventory();
         for (int i = 0; i < 36; i++) {
             if (!trash(inv, i)) continue;
@@ -1528,6 +1554,7 @@ public class Farmer extends Module {
             return true;
         }
         dropTrash = false;
+        dropAim = 0;
         info("Muell weggeworfen.");
         return false;
     }
@@ -1993,17 +2020,10 @@ public class Farmer extends Module {
             releaseKeys();
             // Gleich kaputte Schaufel mit Reparatur (Flaschen kommen aus dem Shop) oder eine neue Schaufel: warten
             if (buyInShop.get()) {
-                // Der Shop hatte keine (HugoSMP verkauft evtl. keine Schaufeln): mit der Hand weiter, spaeter nochmal kaufen
-                if (needCooldown.getOrDefault("shovel", 0) > 0) {
-                    if (!noShovelTold) {
-                        noShovelTold = true;
-                        info("Keine Schaufel zu bekommen - grabe mit der Hand weiter.");
-                    }
-                    return true;
-                }
+                // Ohne Schaufel wird nicht gefarmt - kaufen, bis eine da ist
                 if (!noShovelTold) {
                     noShovelTold = true;
-                    info("Keine brauchbare Schaufel - warte auf Reparatur bzw. den Nachkauf im /shop.");
+                    info("Keine brauchbare Schaufel - kein Farmen ohne, kaufe eine (Versuch alle %d s).", SHOVEL_RETRY / 20);
                 }
                 freshSand();
                 return false;
@@ -2262,7 +2282,7 @@ public class Farmer extends Module {
         info("Keine Schaufel mehr - suche im /ah die billigste mit Effizienz V, Reparatur, Haltbarkeit III (bis %s).", Money.format(max));
         phase = Phase.SHOP;
         shopRun.start(mc, new KitRun.Plan(List.of(), List.of(), true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), false,
-            List.of(new KitRun.AhWant("Schaufel (Effi V, Reparatur, Haltbarkeit III)", Farmer::goodAhShovel, List.of("shovel", "schaufel"), 1, max))));
+            List.of(new KitRun.AhWant("Schaufel (Effi V, Reparatur, Haltbarkeit III)", Farmer::goodAhShovel, List.of(AH_SHOVEL_QUERY), 1, max))));
         if (!shopRun.running()) finishShopping();
     }
 
@@ -2283,8 +2303,9 @@ public class Farmer extends Module {
         if (shopWares.contains("xp") && due("xp", shopXpNeeded())) failed.add("xp");
         if (shopWares.contains("shovel") && due("shovel", shopShovelNeeded())) failed.add("shovel");
         if (shopWares.contains("totem") && due("totem", shopTotemNeeded())) failed.add("totem");
-        for (String w : failed) needCooldown.put(w, SHOP_RETRY);
-        if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
+        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : SHOP_RETRY);
+        if (failed.contains("shovel")) info("Keine passende Schaufel gekauft - neuer Versuch in %d s.", SHOVEL_RETRY / 20);
+        else if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         lastSandCount = countItem(FARM_ITEM);
         freshSand();
         noShovelTold = false;
