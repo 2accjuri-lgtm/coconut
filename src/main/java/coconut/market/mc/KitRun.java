@@ -85,11 +85,23 @@ public final class KitRun {
      * nur im Shop kaufen - kein Auktionshaus, danach nichts einraeumen.
      */
     public record Plan(List<KitEntry> kit, List<AnyOf> anyOf, boolean live, boolean pack, double shulkerMax, int clickDelayTicks, String self,
-                       boolean shopOnly) {
+                       boolean shopOnly, List<AhWant> ahWants) {
+        public Plan(List<KitEntry> kit, List<AnyOf> anyOf, boolean live, boolean pack, double shulkerMax, int clickDelayTicks, String self,
+                    boolean shopOnly) {
+            this(kit, anyOf, live, pack, shulkerMax, clickDelayTicks, self, shopOnly, List.of());
+        }
+
         public Plan(List<KitEntry> kit, boolean live, boolean pack, double shulkerMax, int clickDelayTicks, String self) {
             this(kit, List.of(), live, pack, shulkerMax, clickDelayTicks, self, false);
         }
     }
+
+    /**
+     * Nur im Auktionshaus: irgendein Angebot, dessen Schluessel {@code accepts} besteht (z. B. "Schaufel mit
+     * mindestens Effizienz V, Reparatur, Haltbarkeit III" - auch mit mehr Verzauberungen oder aus Netherite).
+     * Gesucht wird mit {@code queries}, genommen das billigste bis {@code maxUnit}.
+     */
+    public record AhWant(String name, Predicate<String> accepts, List<String> queries, int count, double maxUnit) {}
 
     /**
      * Irgendeine passende Ware: {@code accepts} entscheidet am Schluessel, {@code worth} sagt, was ein Stueck
@@ -109,6 +121,8 @@ public final class KitRun {
         /** Was im Shop dafuer gekauft wird - die Ware selbst, bei "irgendeine passende" die gewaehlte Sorte. */
         String shopKey;
         AnyOf any;
+        /** Gibt es nur im Auktionshaus (kein Shop-Eintrag). */
+        boolean ahOnly;
 
         Need(String key, String name, ItemStack sample, Predicate<String> matches, double maxUnit, List<String> queries, int missing) {
             this.key = key;
@@ -239,6 +253,11 @@ public final class KitRun {
             n.shopKey = null;
             byKey.put(n.key, n);
         }
+        for (AhWant w : plan.ahWants()) {
+            Need n = new Need("ah:" + w.name(), w.name(), ItemStack.EMPTY, w.accepts(), w.maxUnit(), w.queries(), w.count());
+            n.ahOnly = true;
+            byKey.put(n.key, n);
+        }
         for (Need n : byKey.values()) {
             n.missing -= count(mc, n.matches, plan.pack() ? 35 : KitEntry.OFFHAND);
             if (n.missing > 0) needs.add(n);
@@ -267,6 +286,11 @@ public final class KitRun {
         say.accept(sb.substring(0, sb.length() - 2));
 
         clicks = 0;
+        // Alles nur im Auktionshaus zu haben: gar nicht erst in den Shop
+        if (needs.stream().allMatch(n -> n.ahOnly)) {
+            startAh(mc);
+            return;
+        }
         command(mc, "shop", Phase.SHOP_OPEN);
     }
 

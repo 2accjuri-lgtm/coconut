@@ -16,6 +16,7 @@ import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
 import coconut.setting.IntSetting;
+import coconut.setting.StringSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.util.player.InvUtils;
@@ -134,6 +135,12 @@ public class Farmer extends Module {
         .defaultValue(true)
         .build());
 
+    private final Setting<String> shovelPrice = sgGeneral.add(new StringSetting.Builder()
+        .name("shovel-price")
+        .description("Keine Schaufel mehr: im /ah die billigste mit Effizienz V, Reparatur und Haltbarkeit III kaufen - hoechstens fuer so viel (z. B. 500k, 1m).")
+        .defaultValue("1m")
+        .build());
+
     /** Was gefarmt wird und unter welchem Suchwort es in /order steht. */
     private static final Block FARM_BLOCK = Blocks.SAND;
     private static final Item FARM_ITEM = Items.SAND;
@@ -169,6 +176,8 @@ public class Farmer extends Module {
     /** So weit ist ein anderer Spieler "in der Naehe" (Bloecke); nach /spawn so lange auf den Teleport warten. */
     private static final double PLAYER_RANGE = 64;
     private static final int SPAWN_WAIT = 300;
+    /** So lange (Ticks) nach dem Tod, dann "Wiederbeleben". */
+    private static final int DEATH_RESPAWN = 20;
     /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
     private static final int CLOSE_GUARD = 60;
     private static final int TOTEM_STOCK = 1;
@@ -253,6 +262,8 @@ public class Farmer extends Module {
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
+    /** Todesbildschirm: so lange schon offen (dann wiederbeleben). */
+    private int deathTicks;
     /** Steckt gerade im Block - einmal melden. */
     private boolean buriedTold;
     /** Gemerkt: gehoert der Sandblock zu einer grossen Flaeche? Wird regelmaessig geleert (es wird ja abgebaut). */
@@ -330,6 +341,8 @@ public class Farmer extends Module {
     private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
     private int shopCooldown;
     private final Map<String, Integer> needCooldown = new HashMap<>();
+    /** Welche Waren beim laufenden Einkauf dran sind. */
+    private final Set<String> shopWares = new HashSet<>();
 
     // /order
     private OrderStep orderStep;
@@ -494,6 +507,27 @@ public class Farmer extends Module {
         if (closeGuard > 0) {
             closeGuard--;
             if (phase == Phase.FARM && isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        }
+        // Gestorben: wiederbeleben - danach steht er am Spawn (viele Spieler) und macht per /rtp weiter
+        if (mc.currentScreen instanceof net.minecraft.client.gui.screen.DeathScreen) {
+            releaseKeys();
+            if (++deathTicks == DEATH_RESPAWN) {
+                warning("Gestorben - wiederbeleben, dann per /rtp weiter.");
+                mc.player.requestRespawn();
+            }
+            if (deathTicks > DEATH_RESPAWN * 5) deathTicks = 0; // nochmal versuchen
+            return;
+        }
+        if (deathTicks > 0) {
+            deathTicks = 0;
+            mc.interactionManager.cancelBlockBreaking();
+            target = null;
+            path.clear();
+            mc.options.useKey.setPressed(false);
+            phase = Phase.SPAWN;
+            timer = SPAWN_WAIT;
+            spawnSettle = SETTLE_TICKS; // schon am Spawn - nur ankommen lassen
+            return;
         }
         // Im Block steckend (Sand drauf gerutscht): erst freigraben - alles andere wartet
         if (phase != Phase.START && digFree()) return;
@@ -2064,6 +2098,15 @@ public class Farmer extends Module {
         boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), shovel = due("shovel", shopShovelNeeded()),
             totem = due("totem", shopTotemNeeded());
         MacroScreens.closePassive(mc); // der Einkauf braucht ein freies Fenster
+        // Schaufel gibt es im /shop nicht (HugoSMP) - zuerst im Auktionshaus die billigste gute kaufen, der Rest danach
+        if (shovel) {
+            startAhShovel();
+            return;
+        }
+        shopWares.clear();
+        if (food) shopWares.add("food");
+        if (xp) shopWares.add("xp");
+        if (totem) shopWares.add("totem");
         mc.interactionManager.cancelBlockBreaking();
         target = null;
         path.clear();
@@ -2093,16 +2136,36 @@ public class Farmer extends Module {
         if (!shopRun.running()) finishShopping();
     }
 
+    /** Im /ah die billigste Schaufel mit Effizienz V, Reparatur und Haltbarkeit III (Diamant oder Netherite, mehr Verzauberungen erlaubt). */
+    private void startAhShovel() {
+        shopWares.clear();
+        shopWares.add("shovel");
+        double max = Money.parse(shovelPrice.get());
+        if (max <= 0) max = 1_000_000;
+        info("Keine Schaufel mehr - suche im /ah die billigste mit Effizienz V, Reparatur, Haltbarkeit III (bis %s).", Money.format(max));
+        phase = Phase.SHOP;
+        shopRun.start(mc, new KitRun.Plan(List.of(), List.of(), true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), false,
+            List.of(new KitRun.AhWant("Schaufel (Effi V, Reparatur, Haltbarkeit III)", Farmer::goodAhShovel, List.of("shovel", "schaufel"), 1, max))));
+        if (!shopRun.running()) finishShopping();
+    }
+
+    /** Diamant- oder Netherite-Schaufel mit mindestens Effizienz V, Reparatur und Haltbarkeit III. */
+    private static boolean goodAhShovel(String key) {
+        if (!key.startsWith("minecraft:diamond_shovel#") && !key.startsWith("minecraft:netherite_shovel#")) return false;
+        return key.contains("minecraft:efficiency=5") && key.contains("minecraft:mending=1") && key.contains("minecraft:unbreaking=3");
+    }
+
     private void finishShopping() {
         if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
         if (shopRun.spent() > 0) info("Im Shop ausgegeben: %s.", Money.format(shopRun.spent()));
         shopCooldown = SHOP_GAP;
         // Was nicht geklappt hat (kein Geld, ausverkauft), erst in 2 min wieder - nur diese Ware
         List<String> failed = new ArrayList<>();
-        if (due("food", shopFoodNeeded())) failed.add("food");
-        if (due("xp", shopXpNeeded())) failed.add("xp");
-        if (due("shovel", shopShovelNeeded())) failed.add("shovel");
-        if (due("totem", shopTotemNeeded())) failed.add("totem");
+        // Nur was bei diesem Einkauf dran war (der Schaufel-Kauf im /ah kauft z. B. kein Totem)
+        if (shopWares.contains("food") && due("food", shopFoodNeeded())) failed.add("food");
+        if (shopWares.contains("xp") && due("xp", shopXpNeeded())) failed.add("xp");
+        if (shopWares.contains("shovel") && due("shovel", shopShovelNeeded())) failed.add("shovel");
+        if (shopWares.contains("totem") && due("totem", shopTotemNeeded())) failed.add("totem");
         for (String w : failed) needCooldown.put(w, SHOP_RETRY);
         if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         lastSandCount = countItem(FARM_ITEM);
