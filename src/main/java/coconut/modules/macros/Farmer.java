@@ -41,6 +41,7 @@ import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.FallingBlock;
+import net.minecraft.block.SnowBlock;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.ingame.CreativeInventoryScreen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
@@ -113,8 +114,16 @@ public class Farmer extends Module {
         .name("min-sand")
         .description("Weniger sicherer Sand im Umkreis: gar nicht erst anfangen, gleich das naechste /rtp.")
         .defaultValue(30)
-        .range(1, 1000)
-        .sliderRange(1, 300)
+        .range(1, Integer.MAX_VALUE)
+        .sliderRange(1, 1000)
+        .build());
+
+    private final Setting<Integer> spotMin = sgGeneral.add(new IntSetting.Builder()
+        .name("sand-per-3min")
+        .description("So viel Sand muss an einer Stelle alle 3 Minuten reinkommen - sonst /rtp zur naechsten. 0 = aus.")
+        .defaultValue(64)
+        .range(0, Integer.MAX_VALUE)
+        .sliderRange(0, 640)
         .build());
 
     private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
@@ -205,6 +214,8 @@ public class Farmer extends Module {
     private static final long IDLE_MS = 10_000;
     /** So lange ohne Sand (Zielwechsel zaehlen nicht als Neuanfang): /rtp. */
     private static final long RTP_NO_SAND_MS = 60_000;
+    /** An einer Stelle: alle 3 min (Ticks beim Farmen) mindestens sand-per-3min Sand - sonst weiter. */
+    private static final int SPOT_TICKS = 3600;
     /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
     private static final int MAX_CLIMB = 8;
     private static final int CLIMB_TIMEOUT = 400;
@@ -349,6 +360,8 @@ public class Farmer extends Module {
     private int climbTicks;
     private int inWater;
     private int harvested;
+    /** Ticks an dieser Stelle (nur beim Farmen gezaehlt) und Ernte zu Beginn des Zeitfensters. */
+    private int spotTicks, spotHarvest;
     private int lastSandCount;
     private boolean noShovelTold, noFoodTold, xpEmptyTold;
     private int foodBefore;
@@ -424,6 +437,8 @@ public class Farmer extends Module {
         rtpGap = 0;
         orderCooldown = 0;
         harvested = 0;
+        spotTicks = 0;
+        spotHarvest = 0;
         earned = 0;
         skipOrders.clear();
         noShovelTold = false;
@@ -655,6 +670,8 @@ public class Farmer extends Module {
         path.clear();
         if (why != null) info("%s - /rtp.", why);
         phase = Phase.RTP;
+        spotTicks = 0;
+        spotHarvest = harvested;
         timer = 0;
     }
 
@@ -950,7 +967,19 @@ public class Farmer extends Module {
             target = null;
             path.clear();
             selectShovel(); // meldet einmal und haelt die Uhr fuer /rtp an
+            spotTicks = 0;
+            spotHarvest = harvested;
             return;
+        }
+        // Alle 3 min: kam mindestens ein Stack Sand rein? Sonst lohnt die Stelle nicht - weiter
+        if (++spotTicks >= SPOT_TICKS) {
+            int got = harvested - spotHarvest;
+            spotTicks = 0;
+            spotHarvest = harvested;
+            if (got < spotMin.get()) {
+                startRtp("In 3 min nur " + got + " Sand (unter " + spotMin.get() + ")");
+                return;
+            }
         }
         // Ins Wasser gefallen: hochschwimmen, raus - und haengt er zu lange drin, woanders hin
         if (mc.player.isTouchingWater()) {
@@ -1134,6 +1163,14 @@ public class Farmer extends Module {
             retargetedFrom = target;
             target = hit.getBlockPos().toImmutable();
             breakingTicks = 0;
+        }
+        // Schnee/Gras auf dem Ziel: erst die Decke weg (geht mit der Schaufel sofort)
+        BlockHitResult aim = MacroScreens.look(mc);
+        if (aim != null && aim.getType() == HitResult.Type.BLOCK && !aim.getBlockPos().equals(target)
+            && aim.getBlockPos().getManhattanDistance(target) == 1 && cover(aim.getBlockPos())) {
+            if (mc.interactionManager.updateBlockBreakingProgress(aim.getBlockPos(), MacroScreens.look(mc).getSide())) mc.player.swingHand(Hand.MAIN_HAND);
+            breakingTicks = 0;
+            return;
         }
         if (!crosshairOn(target)) {
             if (head.aligned(mc.player, AIM_TOLERANCE)) {
@@ -1417,7 +1454,7 @@ public class Farmer extends Module {
         // Mindestens eine Seite frei - sonst ist er eingeschlossen und nicht zu sehen
         for (Direction d : Direction.values()) {
             BlockPos n = b.offset(d);
-            if (mc.world.getBlockState(n).getCollisionShape(mc.world, n).isEmpty()) return true;
+            if (mc.world.getBlockState(n).getCollisionShape(mc.world, n).isEmpty() || cover(n)) return true;
         }
         return false;
     }
@@ -1425,7 +1462,21 @@ public class Farmer extends Module {
     private boolean visible(Vec3d eye, BlockPos b) {
         BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, Vec3d.ofCenter(b), RaycastContext.ShapeType.OUTLINE,
             RaycastContext.FluidHandling.NONE, mc.player));
-        return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b);
+        if (hit.getType() != HitResult.Type.BLOCK) return false;
+        if (hit.getBlockPos().equals(b)) return true;
+        // Schnee (oder Gras, ein toter Busch) liegt direkt auf/an dem Sand: zaehlt als sichtbar - die Decke wird zuerst weggehauen
+        return hit.getBlockPos().getManhattanDistance(b) == 1 && cover(hit.getBlockPos());
+    }
+
+    /** Duenne Decke auf dem Sand, die sofort weggeht: Schnee (nicht der volle Block), Gras, tote Bueschen. */
+    private boolean cover(BlockPos c) {
+        BlockState st = mc.world.getBlockState(c);
+        return lowSnow(st) || st.isReplaceable() && st.getFluidState().isEmpty() && !(st.getBlock() instanceof FallingBlock);
+    }
+
+    /** Schneeschicht, die kein voller Block ist - man geht darauf/durch, sie ist kein Boden. */
+    private static boolean lowSnow(BlockState st) {
+        return st.isOf(Blocks.SNOW) && st.get(SnowBlock.LAYERS) < 8;
     }
 
     private boolean crosshairOn(BlockPos b) {
@@ -1461,7 +1512,8 @@ public class Farmer extends Module {
             warning("Steckt im Block (Erstickungsgefahr) - grabe mich frei.");
         }
         releaseMovement();
-        selectShovel();
+        // Nie ohne Schaufel abbauen: ohne geht es normal weiter (Kauf im /ah), statt mit der Hand zu graben
+        if (!selectShovel()) return false;
         this.head.lookAt(mc.player, Vec3d.ofCenter(block));
         if (mc.interactionManager.updateBlockBreakingProgress(block, Direction.DOWN)) mc.player.swingHand(Hand.MAIN_HAND);
         return true;
@@ -1727,7 +1779,7 @@ public class Farmer extends Module {
      */
     private int enterable(BlockPos from, BlockPos to) {
         BlockState floor = mc.world.getBlockState(to.down());
-        if (floor.getCollisionShape(mc.world, to.down()).isEmpty() || !floor.getFluidState().isEmpty() || hurts(floor)) return -1;
+        if (floor.getCollisionShape(mc.world, to.down()).isEmpty() || lowSnow(floor) || !floor.getFluidState().isEmpty() || hurts(floor)) return -1;
         int digs = 0;
         for (BlockPos c : new BlockPos[] {to, to.up()}) {
             if (free(c)) continue;
@@ -1754,7 +1806,7 @@ public class Farmer extends Module {
     private boolean standable(BlockPos p) {
         if (!free(p) || !free(p.up())) return false;
         BlockState floor = mc.world.getBlockState(p.down());
-        if (floor.getCollisionShape(mc.world, p.down()).isEmpty() || !floor.getFluidState().isEmpty() || hurts(floor)) return false;
+        if (floor.getCollisionShape(mc.world, p.down()).isEmpty() || lowSnow(floor) || !floor.getFluidState().isEmpty() || hurts(floor)) return false;
         for (Direction d : HORIZONTAL) {
             if (hurts(mc.world.getBlockState(p.offset(d))) || hurts(mc.world.getBlockState(p.up().offset(d)))) return false;
         }
@@ -1764,7 +1816,7 @@ public class Farmer extends Module {
     /** Begehbar: keine Kollision, kein Wasser/Lava, nichts Verletzendes, kein Spinnennetz. */
     private boolean free(BlockPos p) {
         BlockState s = mc.world.getBlockState(p);
-        return s.getCollisionShape(mc.world, p).isEmpty() && s.getFluidState().isEmpty() && !hurts(s)
+        return (s.getCollisionShape(mc.world, p).isEmpty() || lowSnow(s)) && s.getFluidState().isEmpty() && !hurts(s)
             && !s.isOf(Blocks.COBWEB) && !s.isOf(Blocks.POWDER_SNOW);
     }
 
