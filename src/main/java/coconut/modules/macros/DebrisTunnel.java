@@ -80,6 +80,8 @@ final class DebrisTunnel {
     private static final int MAX_BRIDGE = 8;
     private static final int BRIDGE_TIMEOUT = 100;
     private static final int WALK_STUCK = 40;
+    /** So lange (Ticks) nicht vom Fleck und nichts abgebaut/gesetzt: festgefahren - andere Richtung (kein /rtp). */
+    private static final int STILL_LIMIT = 200;
     private static final float AIM_TOLERANCE = 4;
     /** Tunnel: so viele Felder geradeaus auf einmal planen; im Laufen bis so viele Felder voraus graben. */
     private static final int TUNNEL_AHEAD = 4;
@@ -122,6 +124,9 @@ final class DebrisTunnel {
     private List<BlockPos> seen = List.of();
     private int avoided, turns, scanAge = SCAN_EVERY, walkStuck;
     private Vec3d lastPos;
+    /** Fortschritts-Waechter: letzter Standblock und wie lange schon dort ohne abgebauten/gesetzten Block. */
+    private BlockPos stillAt;
+    private int stillTicks;
 
     DebrisTunnel(SmoothLook head, Host host) {
         this.head = head;
@@ -148,6 +153,8 @@ final class DebrisTunnel {
         scanAge = SCAN_EVERY;
         walkStuck = 0;
         lastPos = null;
+        stillAt = null;
+        stillTicks = 0;
     }
 
     /**
@@ -159,6 +166,14 @@ final class DebrisTunnel {
     String tick(int tunnelY, int radius) {
         BlockPos feet = mc.player.getBlockPos();
         if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
+        // Kommt nicht voran (plant und verwirft immer wieder dasselbe): diese Richtung lassen, andere nehmen
+        if (!feet.equals(stillAt)) {
+            stillAt = feet;
+            stillTicks = 0;
+        } else if (++stillTicks > STILL_LIMIT) {
+            unstick(feet);
+            return null;
+        }
         if (target != null) {
             mineTick(feet);
             return null;
@@ -328,6 +343,32 @@ final class DebrisTunnel {
         return false;
     }
 
+    /** Festgefahren: alles an dieser Stelle verwerfen, die Richtung voraus als erledigt merken und abbiegen. */
+    private void unstick(BlockPos feet) {
+        stillTicks = 0;
+        mc.interactionManager.cancelBlockBreaking();
+        if (pathFor != null) debrisLater.put(pathFor, System.currentTimeMillis() + RETRY_MS);
+        if (pathItem != null) itemLater.put(pathItem.getId(), System.currentTimeMillis() + RETRY_MS);
+        BlockPos next = path.peekFirst();
+        if (next != null) walked.add(next);
+        if (target != null) {
+            // Debris nie aufgeben - nur spaeter nochmal; anderen Block meiden
+            if (isDebris(target)) debrisLater.put(target, System.currentTimeMillis() + RETRY_MS);
+            else avoid.add(target);
+        }
+        target = null;
+        bridge = null;
+        path.clear();
+        pathFor = null;
+        pathItem = null;
+        if (lane != null) {
+            walked.add(feet.offset(lane));
+            lane = lane.rotateYClockwise();
+        }
+        releaseMovement();
+        host.info("Komme hier nicht weiter - nehme eine andere Richtung.");
+    }
+
     // ------------------------------------------------------------------ Tunnel
 
     /**
@@ -429,6 +470,7 @@ final class DebrisTunnel {
             BlockPos to = bridge.up();
             bridge = null;
             bridged++;
+            stillTicks = 0;
             mc.options.sneakKey.setPressed(false);
             setPath(List.of(to));
             return;
@@ -895,6 +937,7 @@ final class DebrisTunnel {
 
     /** Block weg: merken und - wenn ein Weg laeuft - im selben Tick den naechsten anfangen (kein leerer Tick). */
     private void brokeTarget(BlockPos feet) {
+        stillTicks = 0;
         mined.add(target);
         target = null;
         walking = false;

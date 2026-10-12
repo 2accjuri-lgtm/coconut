@@ -141,15 +141,6 @@ public class Farmer extends Module {
         .visible(() -> crop.get() != Crop.Debris)
         .build());
 
-    private final Setting<Integer> spotMin = sgGeneral.add(new IntSetting.Builder()
-        .name("sand-per-3min")
-        .description("So viel Sand muss an einer Stelle alle 3 Minuten reinkommen - sonst /rtp zur naechsten. 0 = aus.")
-        .defaultValue(64)
-        .range(0, Integer.MAX_VALUE)
-        .sliderRange(0, 640)
-        .visible(() -> crop.get() != Crop.Debris)
-        .build());
-
     private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
         .name("repair-at")
         .description("Schaufel mit Reparatur-Verzauberung reparieren (Erfahrungsflaschen), wenn nur noch so viel Prozent Haltbarkeit uebrig sind.")
@@ -237,11 +228,9 @@ public class Farmer extends Module {
     private static final int TREE_COLLECT_WAIT = 30;
     /**
      * Waechter: so lange (Ticks) ohne jeden Fortschritt (Position, Phase, Inventar) gilt er als festgehangen und
-     * wird zurueckgesetzt. Mehr als {@link #STUCK_RESETS} Mal in {@link #STUCK_WINDOW_MS}: per /spawn neu anfangen.
+     * wird zurueckgesetzt - vor Ort, ohne /rtp (es wird hier neu geschaut und weitergemacht).
      */
     private static final int STUCK_TICKS = 1800;
-    private static final int STUCK_RESETS = 3;
-    private static final long STUCK_WINDOW_MS = 600_000;
     /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
     private static final int CLOSE_GUARD = 60;
     private static final int TOTEM_STOCK = 1;
@@ -257,10 +246,6 @@ public class Farmer extends Module {
      * Sand nicht, solange er dabei vorankommt.
      */
     private static final long IDLE_MS = 10_000;
-    /** So lange ohne Sand (Zielwechsel zaehlen nicht als Neuanfang): /rtp. */
-    private static final long RTP_NO_SAND_MS = 60_000;
-    /** An einer Stelle: alle 3 min (Ticks beim Farmen) mindestens sand-per-3min Sand - sonst weiter. */
-    private static final int SPOT_TICKS = 3600;
     /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
     private static final int MAX_CLIMB = 8;
     private static final int CLIMB_TIMEOUT = 400;
@@ -369,7 +354,6 @@ public class Farmer extends Module {
     private Phase watchPhase;
     private int watchInv;
     private int watchTicks;
-    private final ArrayDeque<Long> stuckResets = new ArrayDeque<>();
     private float dropYaw;
     /** Todesbildschirm: so lange schon offen (dann wiederbeleben). */
     private int deathTicks;
@@ -432,8 +416,6 @@ public class Farmer extends Module {
     private int walkStuck;
     /** Wann zuletzt Fortschritt war (Sand bekommen, neu angefangen); Weg zu weit entferntem Sand und wo er dabei zuletzt war. */
     private long progressAt;
-    /** Wann zuletzt wirklich Sand kam (oder es frisch losging) - nach 1 min ohne: /rtp. */
-    private long sandAt;
     private boolean farWalk;
     private BlockPos farWalkFrom;
     /** Hochbauen: bis zu dieser Fusshoehe (MIN = nicht); nach dem Weg dorthin so hoch; Sprung-Basis; Ticks. */
@@ -443,8 +425,6 @@ public class Farmer extends Module {
     private int climbTicks;
     private int inWater;
     private int harvested;
-    /** Ticks an dieser Stelle (nur beim Farmen gezaehlt) und Ernte zu Beginn des Zeitfensters. */
-    private int spotTicks, spotHarvest;
     private int lastSandCount;
     private boolean noShovelTold, noFoodTold, xpEmptyTold;
     private int foodBefore;
@@ -519,11 +499,8 @@ public class Farmer extends Module {
         rtpFails = 0;
         rtpGap = 0;
         watchTicks = 0;
-        stuckResets.clear();
         orderCooldown = 0;
         harvested = 0;
-        spotTicks = 0;
-        spotHarvest = 0;
         earned = 0;
         skipOrders.clear();
         waitAtSpawn = false;
@@ -931,10 +908,7 @@ public class Farmer extends Module {
         }
         if (++watchTicks < STUCK_TICKS) return false;
         watchTicks = 0;
-        long now = System.currentTimeMillis();
-        stuckResets.addLast(now);
-        while (!stuckResets.isEmpty() && now - stuckResets.peekFirst() > STUCK_WINDOW_MS) stuckResets.pollFirst();
-        warning("Haengt seit %d s fest (%s) - setze alles zurueck.", STUCK_TICKS / 20, phase.name().toLowerCase());
+        warning("Haengt seit %d s fest (%s) - setze zurueck und mache hier weiter.", STUCK_TICKS / 20, phase.name().toLowerCase());
         shopRun.abort(mc, "Farmer hing fest");
         if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
         mc.interactionManager.cancelBlockBreaking();
@@ -944,12 +918,7 @@ public class Farmer extends Module {
         resetFarm();
         dropTrash = false;
         dropAim = 0;
-        if (stuckResets.size() > STUCK_RESETS) {
-            stuckResets.clear();
-            startSpawn("Haengt immer wieder fest");
-        } else {
-            startRtp("Zurueckgesetzt");
-        }
+        phase = Phase.SCAN;
         return true;
     }
 
@@ -1061,8 +1030,6 @@ public class Farmer extends Module {
         path.clear();
         if (why != null) info("%s - /rtp.", why);
         phase = Phase.RTP;
-        spotTicks = 0;
-        spotHarvest = harvested;
         timer = 0;
     }
 
@@ -1405,20 +1372,8 @@ public class Farmer extends Module {
             releaseKeys();
             target = null;
             path.clear();
-            selectShovel(); // meldet einmal und haelt die Uhr fuer /rtp an
-            spotTicks = 0;
-            spotHarvest = harvested;
+            selectShovel(); // meldet einmal
             return;
-        }
-        // Alle 3 min: kam mindestens ein Stack Sand rein? Sonst lohnt die Stelle nicht - weiter (Debris ist dafuer zu selten)
-        if (!kind().nether() && ++spotTicks >= SPOT_TICKS) {
-            int got = harvested - spotHarvest;
-            spotTicks = 0;
-            spotHarvest = harvested;
-            if (got < spotMin.get()) {
-                startRtp("In 3 min nur " + got + " " + kind().unit() + " (unter " + spotMin.get() + ")");
-                return;
-            }
         }
         // Ins Wasser gefallen: hochschwimmen, raus - und haengt er zu lange drin, woanders hin
         if (mc.player.isTouchingWater()) {
@@ -1438,11 +1393,6 @@ public class Farmer extends Module {
             return;
         }
 
-        // Unterwegs (ein Weg wird gelaufen) zaehlt nicht - Festhaengen dort erkennt der Weg selbst
-        if (System.currentTimeMillis() - sandAt > RTP_NO_SAND_MS) {
-            startRtp("Seit 1 min kein " + kind().unit());
-            return;
-        }
         if (System.currentTimeMillis() - progressAt > IDLE_MS) {
             switchTarget();
             return;
@@ -1588,10 +1538,9 @@ public class Farmer extends Module {
         progressAt = System.currentTimeMillis();
     }
 
-    /** Sand bekommen oder frisch angefangen: beide Uhren von vorn (10 s Zielwechsel, 1 min /rtp). */
+    /** Sand bekommen oder frisch angefangen: die 10 s bis zum Zielwechsel fangen von vorn an. */
     private void freshSand() {
         progress();
-        sandAt = progressAt;
     }
 
     private void releaseMovement() {
