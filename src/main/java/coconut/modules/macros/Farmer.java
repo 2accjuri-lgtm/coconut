@@ -606,6 +606,16 @@ public class Farmer extends Module {
             serverText = text;
             serverTextAt = System.currentTimeMillis();
         }
+        // Der Server sagt, dass hier Spawn ist (Droppen verboten): merken - dann wird hier nichts mehr gedroppt
+        if (text.contains("keine Items droppen")) {
+            mc.execute(() -> {
+                if (mc.player == null) return;
+                spawnWorld = mc.world;
+                spawnPos = mc.player.getEntityPos();
+                dropTrash = false;
+                dropAim = 0;
+            });
+        }
         if (msg.overlay()) return;
         if (text.contains("Geliefert")) deliveredChat = text;
     }
