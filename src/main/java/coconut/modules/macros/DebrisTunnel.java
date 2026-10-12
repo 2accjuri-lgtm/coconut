@@ -22,10 +22,12 @@ import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 
 /**
  * Farmer, Sorte Debris: graebt im Nether einen 1x2-Tunnel auf fester Hoehe und baut jedes Ancient Debris ab,
@@ -69,7 +71,7 @@ final class DebrisTunnel {
     private static final int MAX_TURNS = 12;
     /** So viele Bloecke hintereinander ueber Leere bruecken, dann lieber abbiegen. */
     private static final int MAX_BRIDGE = 8;
-    private static final int BRIDGE_TIMEOUT = 60;
+    private static final int BRIDGE_TIMEOUT = 100;
     private static final int WALK_STUCK = 40;
     private static final float AIM_TOLERANCE = 4;
     /** Tunnel: so viele Felder geradeaus auf einmal planen; im Laufen bis so viele Felder voraus graben. */
@@ -337,6 +339,13 @@ final class DebrisTunnel {
                     if (y == 0 && bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down())) {
                         if (host.buildSlot() < 0) continue;
                         lane = d;
+                        // Erst das Feld freigraben - sonst versperrt die Wand Kante und Sicht auf die Setzflaeche
+                        for (BlockPos c : clearance(feet, to)) {
+                            if (!open(c)) {
+                                startMining(c);
+                                return null;
+                            }
+                        }
                         bridge = to.down();
                         bridgeDir = d;
                         bridgeTicks = 0;
@@ -373,7 +382,12 @@ final class DebrisTunnel {
         return st.isReplaceable() && st.getFluidState().isEmpty() && !hurts(st);
     }
 
-    /** Bodenblock an die Kante des eigenen Bodens setzen (geduckt, damit er nicht abrutscht). */
+    /**
+     * Bodenblock setzen wie ein Spieler beim Bruecken: geduckt an die Kante, nach unten schauen und den Block an eine
+     * Seite setzen, die er wirklich sieht - das Fadenkreuz muss genau diese Seite dieses Blocks treffen (nie durch einen
+     * Block hindurch, das erkennt der Anti-Cheat). Gesetzt wird mit genau diesem Treffer, und erst wenn der Blick schon
+     * einen Tick dort liegt (der Server hat ihn dann).
+     */
     private void bridgeTick(BlockPos feet) {
         if (!bridgeable(bridge)) {
             // Steht - jetzt darauf
@@ -386,20 +400,98 @@ final class DebrisTunnel {
         }
         int slot = host.buildSlot();
         BlockPos support = bridge.offset(bridgeDir.getOpposite());
-        if (slot < 0 || ++bridgeTicks > BRIDGE_TIMEOUT || !support.equals(feet.down()) || !floorSolid(feet)) {
+        boolean fell = mc.player.getY() < support.getY() + 0.9;
+        if (slot < 0 || ++bridgeTicks > BRIDGE_TIMEOUT || fell || !solid(support)) {
             avoid.add(bridge.up());
             bridge = null;
+            aimTicks = 0;
             mc.options.sneakKey.setPressed(false);
+            releaseMovement();
             return;
         }
-        mc.options.forwardKey.setPressed(false);
         mc.options.sneakKey.setPressed(true);
+        mc.options.sprintKey.setPressed(false);
         if (mc.player.getInventory().getSelectedSlot() != slot) mc.player.getInventory().setSelectedSlot(slot);
-        Vec3d face = Vec3d.ofCenter(support).add(bridgeDir.getOffsetX() * 0.5, 0, bridgeDir.getOffsetZ() * 0.5);
-        head.lookAt(mc.player, face);
-        if (!head.aligned(mc.player, 6) || bridgeTicks % 4 != 0) return;
-        BlockHitResult hit = new BlockHitResult(face, bridgeDir, support, false);
-        if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
+        // Trifft das Fadenkreuz schon eine Seite, an die der Block kaeme? Dann (nach einem Tick) setzen
+        BlockHitResult hit = MacroScreens.look(mc);
+        if (hit != null && hit.getBlockPos().offset(hit.getSide()).equals(bridge) && solid(hit.getBlockPos())) {
+            releaseMovement();
+            mc.options.sneakKey.setPressed(true);
+            if (++aimTicks >= 2 && mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) {
+                mc.player.swingHand(Hand.MAIN_HAND);
+                aimTicks = 0;
+            }
+            return;
+        }
+        aimTicks = 0;
+        // Eine sichtbare Seite suchen und hinschauen; sieht er keine, geduckt bis an die Kante ran
+        Vec3d aim = visibleFace();
+        if (aim != null) {
+            releaseMovement();
+            mc.options.sneakKey.setPressed(true);
+            head.lookAt(mc.player, aim);
+            return;
+        }
+        Vec3d edge = Vec3d.ofBottomCenter(support.up()).add(bridgeDir.getOffsetX() * 0.9, 0, bridgeDir.getOffsetZ() * 0.9);
+        head.lookAt(mc.player, Vec3d.ofCenter(support).add(bridgeDir.getOffsetX() * 0.5, -0.3, bridgeDir.getOffsetZ() * 0.5));
+        steerTo(edge);
+        mc.options.jumpKey.setPressed(false);
+        mc.options.sprintKey.setPressed(false);
+        mc.options.sneakKey.setPressed(true);
+    }
+
+    /** Fester Block, an den man etwas setzen kann. */
+    private boolean solid(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        return !st.getCollisionShape(mc.world, p).isEmpty() && st.getFluidState().isEmpty();
+    }
+
+    /**
+     * Ein Punkt auf einer Seite eines festen Nachbarn des Brueckenfeldes, den er von hier aus wirklich sieht (der
+     * Sichtstrahl trifft genau diese Seite) und erreicht. null = keiner.
+     */
+    private Vec3d visibleFace() {
+        Vec3d eye = mc.player.getEyePos();
+        double reach = mc.player.getBlockInteractionRange() - 0.2;
+        for (Direction d : Direction.values()) {
+            if (d == Direction.UP) continue;
+            BlockPos n = bridge.offset(d);
+            if (!solid(n)) continue;
+            Direction side = d.getOpposite();
+            Vec3d center = Vec3d.ofCenter(n).add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+            for (double u : new double[] {0, -0.3, 0.3}) {
+                for (double v : new double[] {0, -0.3, 0.3}) {
+                    Vec3d pt = facePoint(center, side, u, v);
+                    if (eye.distanceTo(pt) > reach) continue;
+                    BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)),
+                        RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+                    if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(n) && hit.getSide() == side) return pt;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Punkt auf einer Blockseite: {@code u}, {@code v} = Versatz in der Seite (Mitte = 0). */
+    private static Vec3d facePoint(Vec3d center, Direction side, double u, double v) {
+        return switch (side.getAxis()) {
+            case X -> center.add(0, u, v);
+            case Y -> center.add(u, 0, v);
+            case Z -> center.add(u, v, 0);
+        };
+    }
+
+    /** Tasten zu einem Punkt hin, relativ zum aktuellen Blick. */
+    private void steerTo(Vec3d goal) {
+        Vec3d pos = mc.player.getEntityPos();
+        double dx = goal.x - pos.x, dz = goal.z - pos.z;
+        double rad = Math.toRadians(mc.player.getYaw());
+        double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
+        double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
+        mc.options.forwardKey.setPressed(along > 0.05);
+        mc.options.backKey.setPressed(along < -0.05);
+        mc.options.rightKey.setPressed(side > 0.05);
+        mc.options.leftKey.setPressed(side < -0.05);
     }
 
     // ------------------------------------------------------------------ Wege
