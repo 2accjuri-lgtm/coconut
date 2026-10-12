@@ -215,6 +215,8 @@ public class Farmer extends Module {
     private static final int DROP_AIM_TICKS = 30;
     /** So lange (Ticks) nach dem Tod, dann "Wiederbeleben". */
     private static final int DEATH_RESPAWN = 20;
+    /** Holz: nach dem letzten Stamm so lange (Ticks) auf landende Drops warten, bevor es zum naechsten Baum geht. */
+    private static final int TREE_COLLECT_WAIT = 30;
     /**
      * Waechter: so lange (Ticks) ohne jeden Fortschritt (Position, Phase, Inventar) gilt er als festgehangen und
      * wird zurueckgesetzt. Mehr als {@link #STUCK_RESETS} Mal in {@link #STUCK_WINDOW_MS}: per /spawn neu anfangen.
@@ -317,6 +319,10 @@ public class Farmer extends Module {
     private Crop lastCrop;
     private Item orderItem = Items.SAND;
     private final ArrayDeque<Item> orderQueue = new ArrayDeque<>();
+    /** Holz: der Baum, der gerade gefaellt wird (alle seine Stammbloecke); danach erst die Drops, dann der naechste. */
+    private Set<BlockPos> tree;
+    private boolean collectTree;
+    private int collectTicks;
     /** Waechter: letzter Stand und wie lange er schon gleich ist; Zeitpunkte der letzten Resets. */
     private BlockPos watchPos;
     private Phase watchPhase;
@@ -499,6 +505,8 @@ public class Farmer extends Module {
     }
 
     private void resetFarm() {
+        tree = null;
+        collectTree = false;
         lane = null;
         shiftSteps = 0;
         afterShift = null;
@@ -567,6 +575,8 @@ public class Farmer extends Module {
         head.update(mc.player);
         if (crop.get() != lastCrop) {
             lastCrop = crop.get();
+            tree = null;
+            collectTree = false;
             patchCache.clear();
             avoid.clear();
             fails.clear();
@@ -684,6 +694,31 @@ public class Farmer extends Module {
 
     private String orderKey() {
         return "minecraft:" + itemPath(orderItem);
+    }
+
+    /** Holz: alle Stammbloecke dieses Baums - auch schraeg verbunden (Aeste der Schwarzeiche). */
+    private Set<BlockPos> treeOf(BlockPos start) {
+        Set<BlockPos> seen = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        seen.add(start.toImmutable());
+        queue.add(start.toImmutable());
+        while (!queue.isEmpty() && seen.size() < 256) {
+            BlockPos c = queue.poll();
+            for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                BlockPos nb = c.add(dx, dy, dz);
+                if (!seen.contains(nb) && farmBlock(mc.world.getBlockState(nb))) {
+                    seen.add(nb);
+                    queue.add(nb);
+                }
+            }
+        }
+        return seen;
+    }
+
+    /** Steht vom aktuellen Baum noch ein Stamm, der nicht gemieden wird? */
+    private boolean treeLeft() {
+        for (BlockPos b : tree) if (farmBlock(mc.world.getBlockState(b)) && !avoid.contains(b)) return true;
+        return false;
     }
 
     // ------------------------------------------------------------------ Waechter
@@ -1181,8 +1216,22 @@ public class Farmer extends Module {
             return;
         }
 
-        // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min)
-        if (looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
+        // Holz: Baum fertig (kein Stamm mehr) - erst alle Drops einsammeln, dann der naechste Baum
+        if (kind().trees()) {
+            if (tree != null && !treeLeft()) {
+                tree = null;
+                collectTree = true;
+                collectTicks = TREE_COLLECT_WAIT;
+            }
+            if (collectTree) {
+                if (planToItem()) return;
+                if (--collectTicks > 0) return; // Drops fliegen noch
+                collectTree = false;
+                info("Baum fertig und eingesammelt - naechster.");
+            }
+        }
+        // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min) - beim Holz erst nach dem Baum
+        if (!kind().trees() && looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
         // Bahn: 3 breit in Blickrichtung abtragen, dann einen Schritt vor
         if (lane == null && kind().lanes()) lane = bestLane(mc.player.getBlockPos(), null);
         if (lane != null && kind().lanes() && laneTurns <= MAX_LANE_TURNS) {
@@ -1208,14 +1257,23 @@ public class Farmer extends Module {
             startMining(here);
             return;
         }
-        // Drops in der Naehe einsammeln
-        if (planToItem()) return;
+        // Drops in der Naehe einsammeln (Holz: erst wenn der Baum fertig ist)
+        if ((tree == null || !kind().trees()) && planToItem()) return;
         // Zum naechsten Sand laufen
         if (planToSand()) return;
         // Sand zu hoch oben (Kante, Hang): hinlaufen und hochbauen
         if (planClimb()) return;
         // Weiter weg (doppelter Umkreis) noch viel Sand: hinlaufen statt /rtp
         if (planFar()) return;
+        // Holz: der Rest dieses Baums ist nicht zu erreichen - liegen lassen, einsammeln, naechster Baum
+        if (kind().trees() && tree != null) {
+            for (BlockPos b : tree) if (farmBlock(mc.world.getBlockState(b))) avoid.add(b);
+            tree = null;
+            collectTree = true;
+            collectTicks = TREE_COLLECT_WAIT;
+            info("Rest vom Baum nicht erreichbar - lasse ihn stehen.");
+            return;
+        }
         startRtp(harvested > 0 ? "Hier ist kein erreichbarer " + kind().unit() + " mehr" : "Kein erreichbarer " + kind().unit());
     }
 
@@ -1275,6 +1333,7 @@ public class Farmer extends Module {
                 return;
             }
         }
+        if (kind().trees() && tree == null) tree = treeOf(b);
         target = b.toImmutable();
         breakingTicks = 0;
         targetTicks = 0;
@@ -1534,6 +1593,8 @@ public class Farmer extends Module {
      * nichts in der eigenen Saeule (unter den Fuessen faellt man, darueber erstickt einen der Fallsand).
      */
     private boolean candidate(BlockPos b, BlockPos stand) {
+        // Holz: erst diesen Baum fertig machen - andere Baeume zaehlen so lange nicht
+        if (tree != null && kind().trees() && !tree.contains(b)) return false;
         if (!farmBlock(mc.world.getBlockState(b)) || avoid.contains(b)) return false;
         // Nur Sand aus einer Flaeche ab MIN_CLUSTER Bloecken - einzelne Bloecke und kleine Flecken sind kein Ziel
         if (!bigPatch(b)) return false;
