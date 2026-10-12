@@ -56,11 +56,18 @@ final class DebrisTunnel {
     /** So weit (Chunks) schickt der Server echte Bloecke; Debris weiter weg zaehlt nicht. */
     private static final int TRUST_CHUNKS = 2;
     /** Debris-Suche: so weit hoch/runter vom Standort, so oft (Ticks). */
-    private static final int SCAN_DY = 12;
+    private static final int SCAN_DY = 20;
     private static final int SCAN_EVERY = 10;
     /** Wegsuche: hoechstens so viele Felder je Ziel, so viele Ziele je Tick; ein Block, der weg muss, kostet so viel mehr. */
-    private static final int ROUTE_NODES = 4000;
-    private static final int ROUTES_PER_TICK = 3;
+    private static final int ROUTE_NODES = 12000;
+    private static final int ROUTES_PER_TICK = 2;
+    /** Wegsuche: so weit ueber/unter Start und Ziel hinaus. */
+    private static final int ROUTE_DY = 6;
+    /** Kein Weg zu einem Debris/Drop: nicht aufgeben, nach so langer Zeit (ms) nochmal versuchen. */
+    private static final long RETRY_MS = 15_000;
+    /** Springen: so tief immer (kein Schaden), mit Totem in der Nebenhand bis so tief. */
+    private static final int SAFE_DROP = 3;
+    private static final int TOTEM_DROP = 40;
     private static final int DIG_COST = 2;
     /** Haerter als das (Obsidian, Bedrock) wird nicht gegraben - Debris selbst schon. */
     private static final float MAX_HARDNESS = 10;
@@ -78,7 +85,7 @@ final class DebrisTunnel {
     private static final int TUNNEL_AHEAD = 4;
     private static final int DIG_AHEAD = 2;
     /** Debris-Drops so weit weg noch einsammeln. */
-    private static final int ITEM_RANGE = 10;
+    private static final int ITEM_RANGE = 24;
 
     private final MinecraftClient mc = MinecraftClient.getInstance();
     private final SmoothLook head;
@@ -109,7 +116,9 @@ final class DebrisTunnel {
     private final Set<BlockPos> mined = new HashSet<>();
     private final Set<BlockPos> walked = new HashSet<>();
     private final Map<BlockPos, Integer> fails = new HashMap<>();
-    private final Set<Integer> ignoredItems = new HashSet<>();
+    /** Debris bzw. Drops, zu denen gerade kein Weg ging: erst ab diesem Zeitpunkt wieder versuchen. */
+    private final Map<BlockPos, Long> debrisLater = new HashMap<>();
+    private final Map<Integer, Long> itemLater = new HashMap<>();
     private List<BlockPos> seen = List.of();
     private int avoided, turns, scanAge = SCAN_EVERY, walkStuck;
     private Vec3d lastPos;
@@ -131,7 +140,8 @@ final class DebrisTunnel {
         mined.clear();
         walked.clear();
         fails.clear();
-        ignoredItems.clear();
+        debrisLater.clear();
+        itemLater.clear();
         seen = List.of();
         avoided = 0;
         turns = 0;
@@ -212,7 +222,7 @@ final class DebrisTunnel {
                 if (!mc.world.getChunkManager().isChunkLoaded(x >> 4, z >> 4)) continue;
                 for (int y = minY; y <= maxY; y++) {
                     m.set(x, y, z);
-                    if (!mc.world.getBlockState(m).isOf(Blocks.ANCIENT_DEBRIS) || avoid.contains(m)) continue;
+                    if (!mc.world.getBlockState(m).isOf(Blocks.ANCIENT_DEBRIS) || avoid.contains(m) || later(debrisLater, m)) continue;
                     BlockPos b = m.toImmutable();
                     if (trusted(b)) out.add(b);
                 }
@@ -255,7 +265,7 @@ final class DebrisTunnel {
     private boolean planToDebris(BlockPos feet) {
         int routes = 0;
         for (BlockPos d : seen) {
-            if (avoid.contains(d) || !isDebris(d)) continue;
+            if (avoid.contains(d) || later(debrisLater, d) || !isDebris(d)) continue;
             // Wuerde an Lava/Wasser aufmachen: liegen lassen
             if (!digSafe(d, null)) {
                 avoid.add(d);
@@ -269,7 +279,7 @@ final class DebrisTunnel {
             if (routes++ >= ROUTES_PER_TICK) return false; // Rest im naechsten Tick
             List<BlockPos> r = route(feet, goals, d);
             if (r == null) {
-                avoid.add(d); // nicht gefahrlos hinzukommen
+                debrisLater.put(d, System.currentTimeMillis() + RETRY_MS); // gerade kein Weg - spaeter nochmal
                 continue;
             }
             if (r.isEmpty()) {
@@ -284,12 +294,18 @@ final class DebrisTunnel {
         return false;
     }
 
-    /** Debris-Drops, die nicht von selbst aufgehoben wurden (liegen in einer Nische): hinlaufen. */
+    /** Steht {@code key} auf der Spaeter-Liste (Zeit noch nicht um)? */
+    private static <K> boolean later(Map<K, Long> map, K key) {
+        Long t = map.get(key);
+        return t != null && System.currentTimeMillis() < t;
+    }
+
+    /** Debris-Drops, die nicht von selbst aufgehoben wurden (Nische, Grube, Kraterboden): hinlaufen bzw. hinspringen. */
     private boolean planToItem(BlockPos feet) {
         Box grab = mc.player.getBoundingBox().expand(1, 0.5, 1);
-        List<ItemEntity> items = mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, 6, ITEM_RANGE),
-            e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && e.isOnGround() && !ignoredItems.contains(e.getId())
-                && !grab.intersects(e.getBoundingBox()));
+        List<ItemEntity> items = mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, SCAN_DY, ITEM_RANGE),
+            e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && e.isOnGround() && !later(itemLater, e.getId())
+                && !grab.intersects(e.getBoundingBox()) && e.getBlockStateAtPos().getFluidState().isEmpty());
         if (items.isEmpty()) return false;
         items.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(mc.player)));
         for (ItemEntity e : items) {
@@ -302,7 +318,7 @@ final class DebrisTunnel {
             }
             List<BlockPos> r = route(feet, goals, at);
             if (r == null || r.isEmpty()) {
-                ignoredItems.add(e.getId());
+                itemLater.put(e.getId(), System.currentTimeMillis() + RETRY_MS);
                 continue;
             }
             setPath(r);
@@ -336,6 +352,15 @@ final class DebrisTunnel {
                         setPath(straight(to, d, tunnelY));
                         return null;
                     }
+                    // Runter zur Tunnelhoehe: lieber springen als ueber die Leere bruecken (nicht tiefer als knapp darunter)
+                    if (dy < 0 && y == dy) {
+                        BlockPos land = dropLanding(feet, d);
+                        if (land != null && land.getY() >= tunnelY - 2 && dropDigs(feet, land) >= 0) {
+                            lane = d;
+                            setPath(List.of(land));
+                            return null;
+                        }
+                    }
                     if (y == 0 && bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down())) {
                         if (host.buildSlot() < 0) continue;
                         lane = d;
@@ -352,6 +377,16 @@ final class DebrisTunnel {
                         return null;
                     }
                 }
+            }
+        }
+        // Nirgends weiter: runterspringen (tief nur mit Totem)
+        for (Direction d : order) {
+            BlockPos land = dropLanding(feet, d);
+            if (land != null && dropDigs(feet, land) >= 0) {
+                host.info(String.format("Kein Weg - springe %d Bloecke runter.", feet.getY() - land.getY()));
+                lane = d;
+                setPath(List.of(land));
+                return null;
             }
         }
         return "Der Tunnel kommt hier nicht weiter (Lava, Leere)";
@@ -509,6 +544,11 @@ final class DebrisTunnel {
     private static BlockPos[] clearance(BlockPos from, BlockPos to) {
         int dy = to.getY() - from.getY();
         if (dy > 0) return new BlockPos[] {from.up(2), to.up(), to};
+        if (dy < -1) {
+            // Sprung: nur das Feld an der Kante (Fuss- und Kopfhoehe) - darunter ist es frei
+            BlockPos edge = new BlockPos(to.getX(), from.getY(), to.getZ());
+            return new BlockPos[] {edge.up(), edge};
+        }
         if (dy < 0) return new BlockPos[] {to.up(2), to.up(), to};
         return new BlockPos[] {to.up(), to};
     }
@@ -535,6 +575,49 @@ final class DebrisTunnel {
         return digs;
     }
 
+    /** So tief darf er springen: ohne Schaden immer, tiefer nur mit Totem in der Nebenhand (der faengt den Sturz ab). */
+    private int maxDrop() {
+        return mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) ? TOTEM_DROP : SAFE_DROP;
+    }
+
+    /**
+     * Ueber die Kante in Richtung {@code d} springen: der Landeplatz (mindestens 2 tiefer) oder null. Die Fallstrecke
+     * muss frei sein (keine Fluessigkeit), unten fester Boden, keine Lava daneben - die Landung grenzt an Luft, ist also
+     * echt (kein Anti-ESP-Gelaende).
+     */
+    private BlockPos dropLanding(BlockPos from, Direction d) {
+        BlockPos edge = from.offset(d);
+        int limit = maxDrop();
+        for (int k = 1; k <= limit + 1; k++) {
+            BlockPos c = edge.down(k);
+            BlockState st = mc.world.getBlockState(c);
+            if (!st.getFluidState().isEmpty() || hurts(st)) return null;
+            if (open(c)) continue;
+            if (k <= 2) return null; // Boden da oder nur 1 tiefer: normaler Schritt
+            BlockPos land = edge.down(k - 1);
+            if (!floorSolid(land)) return null;
+            for (BlockPos n : new BlockPos[] {land, land.up()}) {
+                for (Direction h : HORIZONTAL) if (hurts(mc.world.getBlockState(n.offset(h)))) return null;
+            }
+            return land;
+        }
+        return null;
+    }
+
+    /** Sprung von {@code from} nach {@code land}: so viele Bloecke muessen an der Kante weg, -1 = geht nicht. */
+    private int dropDigs(BlockPos from, BlockPos land) {
+        int digs = 0;
+        for (BlockPos c : clearance(from, land)) {
+            if (open(c)) {
+                if (hurts(mc.world.getBlockState(c))) return -1;
+                continue;
+            }
+            if (!digSafe(c, from)) return -1;
+            digs++;
+        }
+        return digs;
+    }
+
     /** Fester Boden unter diesem Platz - kein Magma, keine Lava, kein Kies ueber Leere. */
     private boolean floorSolid(BlockPos at) {
         BlockPos f = at.down();
@@ -549,7 +632,7 @@ final class DebrisTunnel {
      */
     private List<BlockPos> route(BlockPos start, Set<BlockPos> goals, BlockPos toward) {
         if (goals.contains(start)) return List.of();
-        int minY = Math.min(start.getY(), toward.getY()) - 3, maxY = Math.max(start.getY(), toward.getY()) + 3;
+        int minY = Math.min(start.getY(), toward.getY()) - ROUTE_DY, maxY = Math.max(start.getY(), toward.getY()) + ROUTE_DY;
         Map<BlockPos, BlockPos> prev = new HashMap<>();
         Map<BlockPos, Integer> cost = new HashMap<>();
         PriorityQueue<long[]> queue = new PriorityQueue<>((a, b) -> Long.compare(a[0], b[0]));
@@ -579,6 +662,18 @@ final class DebrisTunnel {
                     prev.put(n, cur);
                     queue.add(new long[] {nc + guess(n, toward), n.asLong()});
                 }
+                // Springen, wenn es anders nicht geht - teuer, damit ein Weg zu Fuss immer vorgeht
+                BlockPos land = dropLanding(cur, d);
+                if (land == null || land.getY() < minY) continue;
+                int digs = dropDigs(cur, land);
+                if (digs < 0) continue;
+                int fall = cur.getY() - land.getY();
+                int nc = c + 6 + fall * 2 + digs * DIG_COST + (fall > SAFE_DROP ? 30 : 0);
+                Integer old = cost.get(land);
+                if (old != null && old <= nc) continue;
+                cost.put(land, nc);
+                prev.put(land, cur);
+                queue.add(new long[] {nc + guess(land, toward), land.asLong()});
             }
         }
         return null;
@@ -603,11 +698,16 @@ final class DebrisTunnel {
         BlockPos next = path.peekFirst();
         boolean ground = mc.player.isOnGround();
         int flat = Math.abs(next.getX() - feet.getX()) + Math.abs(next.getZ() - feet.getZ());
-        // Halb ueber der Stufe nach unten (steht noch auf der Kante): weiter hinein, nicht neu planen
-        boolean overStep = flat == 0 && next.getY() == feet.getY() - 1;
-        if (ground && !overStep && (flat != 1 || Math.abs(next.getY() - feet.getY()) > 1)) {
+        // Halb ueber der Stufe/Kante nach unten (steht noch drauf): weiter hinein, nicht neu planen
+        boolean overStep = flat == 0 && next.getY() < feet.getY();
+        if (ground && !overStep && (flat != 1 || next.getY() - feet.getY() > 1)) {
             path.clear(); // nicht mehr direkt daneben (abgerutscht, geschubst): neu planen
             releaseMovement();
+            return;
+        }
+        // Faellt gerade (Sprung): nur weiter Richtung Landeplatz, nichts abbauen
+        if (!ground && mc.player.fallDistance > 1.5) {
+            steer(next);
             return;
         }
         BlockPos dig = null;
@@ -701,10 +801,10 @@ final class DebrisTunnel {
         return false;
     }
 
-    /** Weg aufgeben - das Ziel (Debris oder Drop) nicht nochmal ansteuern. */
+    /** Weg aufgeben - das Ziel (Debris oder Drop) erst spaeter wieder ansteuern. */
     private void dropPath() {
-        if (pathFor != null) avoid.add(pathFor);
-        if (pathItem != null) ignoredItems.add(pathItem.getId());
+        if (pathFor != null) debrisLater.put(pathFor, System.currentTimeMillis() + RETRY_MS);
+        if (pathItem != null) itemLater.put(pathItem.getId(), System.currentTimeMillis() + RETRY_MS);
         path.clear();
         pathFor = null;
         pathItem = null;
