@@ -138,6 +138,17 @@ public final class KitRun {
 
     private record ShopItem(int category, int slot, double price) {}
 
+    /**
+     * Shop-Katalog vom letzten Durchsehen (pro Server, solange das Spiel laeuft): beim naechsten Einkauf direkt in
+     * die richtige Kategorie und auf die Ware, statt jedes Mal alle Kategorien durchzuklicken. {@code knownComplete}:
+     * alle Kategorien gelesen - was dann fehlt, gibt es im Shop nicht. Liegt eine Ware nicht mehr da, wo sie war,
+     * wird der Katalog vergessen und neu gelesen.
+     */
+    private static String knownServer;
+    private static boolean knownComplete;
+    private static final List<Integer> KNOWN_CATEGORIES = new ArrayList<>();
+    private static final Map<String, ShopItem> KNOWN_CATALOG = new HashMap<>();
+
     private final Random random = new Random();
     private final Consumer<String> say;
     private final Consumer<String> note;
@@ -291,7 +302,54 @@ public final class KitRun {
             startAh(mc);
             return;
         }
+        // Shop schon bekannt: direkt zur Ware
+        if (useKnownCatalog(mc)) {
+            note.accept("Shop-Katalog bekannt - direkt zur Ware.");
+            startShopBuys(mc);
+            return;
+        }
         command(mc, "shop", Phase.SHOP_OPEN);
+    }
+
+    private static String serverId(MinecraftClient mc) {
+        return mc.getCurrentServerEntry() != null ? mc.getCurrentServerEntry().address : "lokal";
+    }
+
+    /** Den gemerkten Katalog nehmen, wenn er fuer diesen Server gilt und alles Gesuchte drin steht (oder er vollstaendig ist). */
+    private boolean useKnownCatalog(MinecraftClient mc) {
+        if (KNOWN_CATALOG.isEmpty() || !serverId(mc).equals(knownServer)) return false;
+        categories.addAll(KNOWN_CATEGORIES);
+        catalog.putAll(KNOWN_CATALOG);
+        if (knownComplete || shopNeedsFound()) return true;
+        categories.clear();
+        catalog.clear();
+        return false;
+    }
+
+    /** Steht fuer jede Ware, die es im Shop geben koennte, schon etwas Passendes im Katalog? */
+    private boolean shopNeedsFound() {
+        for (Need n : needs) {
+            if (n.ahOnly || n.missing <= 0) continue;
+            boolean found = n.any != null ? catalog.keySet().stream().anyMatch(n.matches) : catalog.containsKey(n.shopKey);
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    private void rememberCatalog(MinecraftClient mc, boolean complete) {
+        knownServer = serverId(mc);
+        knownComplete = complete;
+        KNOWN_CATEGORIES.clear();
+        KNOWN_CATEGORIES.addAll(categories);
+        KNOWN_CATALOG.clear();
+        KNOWN_CATALOG.putAll(catalog);
+    }
+
+    private static void forgetCatalog() {
+        knownServer = null;
+        knownComplete = false;
+        KNOWN_CATEGORIES.clear();
+        KNOWN_CATALOG.clear();
     }
 
     public void abort(MinecraftClient mc, String why) {
@@ -400,6 +458,7 @@ public final class KitRun {
                 startAh(mc);
             }
             case SHOP_NAV_MAIN, SHOP_NAV_CATEGORY, SHOP_BUY -> {
+                forgetCatalog();
                 say.accept(need.name + ": Shop kam nicht weiter" + (plan.shopOnly() ? "." : " - versuche das Auktionshaus."));
                 nextShopNeed(mc);
             }
@@ -437,6 +496,7 @@ public final class KitRun {
         }
         if (categoryIndex >= categories.size()) {
             note.accept("Shop-Katalog: " + catalog.size() + " Items");
+            rememberCatalog(mc, true);
             startShopBuys(mc);
             return;
         }
@@ -452,6 +512,13 @@ public final class KitRun {
             }
         }
         categoryIndex++;
+        // Alles Gesuchte gefunden: nicht weiter durchklicken
+        if (categoryIndex < categories.size() && shopNeedsFound()) {
+            note.accept("Shop: alles Gesuchte gefunden - Rest nicht durchgeklickt.");
+            rememberCatalog(mc, false);
+            startShopBuys(mc);
+            return;
+        }
         Slot back = findButton(handled, "zurück");
         if (back == null) back = findButton(handled, "zurueck");
         if (back != null) {
@@ -511,6 +578,7 @@ public final class KitRun {
         if (!need.shopKey.equals(ItemRecognizer.key(slot.getStack()))) {
             record(handled);
             say.accept(need.name + ": im Shop an anderer Stelle" + orAh());
+            forgetCatalog();
             nextShopNeed(mc);
             return;
         }
