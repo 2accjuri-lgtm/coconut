@@ -312,8 +312,11 @@ public class Farmer extends Module {
     private static final int ORDER_TIMEOUT = 100;
     private static final int ORDER_PAGES = 3;
     private static final int MAX_DELIVERIES = 8;
-    /** Keine Sand-Order gefunden: so lange warten (2 min); nach einem Fehler so lange (30 s). */
-    private static final int NO_ORDER_WAIT = 2400;
+    /** Keine Order gefunden: nach 15 s nochmal (gewartet wird sicher am Spawn); nach einem Fehler so lange (30 s). */
+    private static final int NO_ORDER_WAIT = 300;
+    /** So wenig Leben: sofort zum Spawn (dort essen und heilen), erst ab so viel wieder weiter. */
+    private static final float LOW_HEALTH = 10;
+    private static final float HEALED = 18;
     private static final int ORDER_ERROR_WAIT = 600;
     private static final int SLOT_FILTER = 49;
     private static final int SLOT_NEXT = 50;
@@ -384,6 +387,12 @@ public class Farmer extends Module {
     private Vec3d spawnPos;
     /** Nach /spawn: so lange stehen, bis er wirklich da ist (Serverwechsel, Gegend geladen). */
     private int spawnSettle;
+    /** Inventar voll und keine Order: am Spawn warten (dort greift nichts an), nach dem Liefern per /rtp weiter. */
+    private boolean waitAtSpawn;
+    /** Wohin es nach dem Essen bzw. dem Einkauf zurueckgeht (am Spawn: weiter mit dem Spawn-Ablauf). */
+    private Phase eatReturn = Phase.FARM;
+    private Phase shopReturn = Phase.FARM;
+    private boolean healTold, noShovelSpawnTold;
     private int closeGuard;
 
     // Ein-/Ausschalten, Reconnect
@@ -466,7 +475,7 @@ public class Farmer extends Module {
     private int sandSeen;
     private int sandQuiet;
     private BuyOrder chosen;
-    /** Orders, die schon beliefert wurden (voll) - beim naechsten Durchgang ueberspringen. */
+    /** Orders, die bei dieser Lieferung schon voll wurden - fuer den Rest dieser Lieferung ueberspringen. */
     private final Set<String> skipOrders = new HashSet<>();
     private volatile String deliveredChat;
     private long earned;
@@ -517,6 +526,9 @@ public class Farmer extends Module {
         spotHarvest = 0;
         earned = 0;
         skipOrders.clear();
+        waitAtSpawn = false;
+        eatReturn = Phase.FARM;
+        shopReturn = Phase.FARM;
         noShovelTold = false;
         noFoodTold = false;
         shopCooldown = 0;
@@ -999,6 +1011,44 @@ public class Farmer extends Module {
         if (--spawnSettle > 0) return;
         spawnWorld = mc.world;
         spawnPos = mc.player.getEntityPos();
+        spawnSettle = 1; // angekommen - jeder weitere Tick prueft nur noch, was vor dem /rtp fehlt
+        // Am Spawn liefern bzw. auf eine Order warten (sicher) - danach per /rtp weiter
+        if (waitAtSpawn || inventoryFull() && countFarm() > 0) {
+            waitAtSpawn = true;
+            phase = Phase.FARM;
+            return;
+        }
+        // Vor dem /rtp alles kaufen, was fehlt (nach dem Tod: Schaufel, Steak, Totem) - nie ohne Schaufel los
+        if (buyInShop.get() && shopCooldown == 0 && shopNeeded()) {
+            shopReturn = Phase.SPAWN;
+            startShopping();
+            return;
+        }
+        if (bestShovel() < 0) {
+            if (!buyInShop.get()) {
+                stop("Keine " + kind().toolName() + " im Inventar.");
+                return;
+            }
+            if (!noShovelSpawnTold) {
+                noShovelSpawnTold = true;
+                info("Keine " + kind().toolName() + " - warte am Spawn, bis der Kauf klappt (nie ohne abbauen).");
+            }
+            return;
+        }
+        noShovelSpawnTold = false;
+        // Wenig Leben: hier heilen (satt essen, dann regeneriert es) - erst dann weiter
+        if (mc.player.getHealth() < HEALED) {
+            if (!healTold) {
+                healTold = true;
+                info("Heile am Spawn (%.0f Leben).", mc.player.getHealth());
+            }
+            if (mc.player.getHungerManager().getFoodLevel() < 20 && findFood() >= 0) {
+                eatReturn = Phase.SPAWN;
+                startEating();
+            }
+            return;
+        }
+        healTold = false;
         startRtp(null);
     }
 
@@ -1261,8 +1311,26 @@ public class Farmer extends Module {
             releaseKeys();
             return;
         }
+        // Am Spawn auf eine Order warten: liefern, sobald es eine gibt - dann per /rtp weiter
+        if (waitAtSpawn) {
+            releaseKeys();
+            mc.interactionManager.cancelBlockBreaking();
+            if (!inventoryFull() || countFarm() == 0) {
+                waitAtSpawn = false;
+                startRtp("Geliefert");
+                return;
+            }
+            if (orderCooldown == 0) startOrder();
+            else if (orderCooldown % 600 == 0) info("Inventar voll - warte am Spawn auf eine " + kind().unit() + "-Order (%d s).", orderCooldown / 20);
+            return;
+        }
         if (!rightWorld()) {
             startRtp(wrongWorld());
+            return;
+        }
+        // Wenig Leben (Mobs, Fall, Ersticken): nicht riskieren - zum Spawn, dort heilen
+        if (mc.player.getHealth() <= LOW_HEALTH) {
+            startSpawn(String.format(Locale.ROOT, "Nur noch %.0f Leben", mc.player.getHealth()));
             return;
         }
         // Drops zaehlen als Fortschritt
@@ -1278,7 +1346,9 @@ public class Farmer extends Module {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             if (orderCooldown > 0) {
-                if (orderCooldown % 600 == 0) info("Inventar voll - warte auf eine " + kind().unit() + "-Order (%d s).", orderCooldown / 20);
+                // Keine Order: nicht draussen herumstehen (Mobs, Nacht) - am Spawn warten
+                waitAtSpawn = true;
+                startSpawn("Inventar voll, gerade keine " + kind().unit() + "-Order - warte sicher am Spawn");
                 return;
             }
             startOrder();
@@ -2643,7 +2713,7 @@ public class Farmer extends Module {
 
     /** Hungrig und kein Essen mehr dabei? */
     private boolean shopFoodNeeded() {
-        return buyInShop.get() && mc.player.getHungerManager().getFoodLevel() <= EAT_AT && findFood() < 0;
+        return buyInShop.get() && findFood() < 0;
     }
 
     /** Schaufel mit Reparatur muss repariert werden, aber keine Flaschen dabei? */
@@ -2692,8 +2762,8 @@ public class Farmer extends Module {
         List<KitRun.AnyOf> any = new ArrayList<>();
         List<String> names = new ArrayList<>();
         if (food) {
-            any.add(new KitRun.AnyOf("Essen", Farmer::shopFood, Farmer::foodWorth, SHOP_AMOUNT, FOOD_MAX_PRICE));
-            names.add("Essen");
+            kit.add(new KitEntry(-1, "minecraft:cooked_beef", SHOP_AMOUNT, FOOD_MAX_PRICE));
+            names.add("Steak");
         }
         if (xp) {
             kit.add(new KitEntry(-1, "minecraft:experience_bottle", SHOP_AMOUNT, XP_MAX_PRICE));
@@ -2749,7 +2819,8 @@ public class Farmer extends Module {
         lastSandCount = countFarm();
         freshSand();
         noShovelTold = false;
-        phase = Phase.FARM;
+        phase = shopReturn;
+        shopReturn = Phase.FARM;
     }
 
     private void shopSay(String line) {
@@ -2822,7 +2893,8 @@ public class Farmer extends Module {
         boolean done = mc.player.getHungerManager().getFoodLevel() > foodBefore || --timer <= 0 || !goodFood(mc.player.getMainHandStack());
         if (done) {
             mc.options.useKey.setPressed(false);
-            phase = Phase.FARM;
+            phase = eatReturn;
+            eatReturn = Phase.FARM;
             return;
         }
         mc.options.useKey.setPressed(true);
@@ -2860,6 +2932,8 @@ public class Farmer extends Module {
             stop("Inventar voll, aber kein " + kind().unit() + " darin - mach Platz.");
             return;
         }
+        // Volle Orders nur fuer diese Lieferung ueberspringen - die grosse Order ist beim naechsten Mal wieder dran
+        skipOrders.clear();
         // Jede Sorte einzeln liefern (Holz: Eiche, Fichte, Schwarzeiche) - die groesste Menge zuerst
         orderQueue.clear();
         kind().items().stream().filter(it -> countItem(it) > 0).sorted(Comparator.comparingInt(it -> -countItem(it))).forEach(orderQueue::add);
