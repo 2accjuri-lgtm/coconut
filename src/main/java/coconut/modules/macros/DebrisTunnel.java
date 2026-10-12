@@ -1,0 +1,762 @@
+package coconut.modules.macros;
+
+import coconut.util.player.MacroScreens;
+import coconut.util.player.SmoothLook;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.FallingBlock;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.item.Items;
+import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.FluidTags;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+/**
+ * Farmer, Sorte Debris: graebt im Nether einen 1x2-Tunnel auf fester Hoehe und baut jedes Ancient Debris ab,
+ * das dabei sichtbar wird.
+ *
+ * <p>Anti-ESP: der Server schickt echte Bloecke nur bis einen Block hinter Luft (also bis 2 Schritte von Luft
+ * entfernt) und nur im Umkreis von 2 Chunks. Debris tiefer im Gestein kann gefaelscht sein und zaehlt nicht. Jeder
+ * Block, der im Tunnel wegkommt, deckt die Nachbarn auf - der Tunnel sieht so ein 5 breites, 6 hohes Band.
+ * Verschwindet ein Debris auf dem Weg dorthin (war doch falsch), wird der Weg verworfen.
+ *
+ * <p>Lava: nie einen Block abbauen, an dem Fluessigkeit liegt, nie neben Lava stehen, nichts unter den eigenen
+ * Fuessen. Kies ueber einem Block: nicht abbauen. Fehlt vorn der Boden (zersprengte Gegend, Hoehle), wird ein
+ * Block hingesetzt - nie ueber Leere gelaufen.
+ */
+final class DebrisTunnel {
+    /** Was der Tunnel vom Farmer braucht. */
+    interface Host {
+        /** Spitzhacke in die Hand - false = keine da (dann nicht abbauen). */
+        boolean selectTool();
+        /** Block zum Bruecken in der Schnellleiste, -1 = keiner. */
+        int buildSlot();
+        void info(String msg);
+    }
+
+    private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
+    /** So weit (Chunks) schickt der Server echte Bloecke; Debris weiter weg zaehlt nicht. */
+    private static final int TRUST_CHUNKS = 2;
+    /** Debris-Suche: so weit hoch/runter vom Standort, so oft (Ticks). */
+    private static final int SCAN_DY = 12;
+    private static final int SCAN_EVERY = 10;
+    /** Wegsuche: hoechstens so viele Felder je Ziel, so viele Ziele je Tick; ein Block, der weg muss, kostet so viel mehr. */
+    private static final int ROUTE_NODES = 4000;
+    private static final int ROUTES_PER_TICK = 3;
+    private static final int DIG_COST = 2;
+    /** Haerter als das (Obsidian, Bedrock) wird nicht gegraben - Debris selbst schon. */
+    private static final float MAX_HARDNESS = 10;
+    private static final int BLOCK_FAILS = 2;
+    /** So viele gemiedene Bloecke (Server setzt sie zurueck): Gebiet geschuetzt - /rtp. */
+    private static final int PROTECTED_LIMIT = 8;
+    /** So oft hintereinander zurueck in den alten Tunnel statt in neues Gestein: festgefahren - /rtp. */
+    private static final int MAX_TURNS = 12;
+    /** So viele Bloecke hintereinander ueber Leere bruecken, dann lieber abbiegen. */
+    private static final int MAX_BRIDGE = 8;
+    private static final int BRIDGE_TIMEOUT = 60;
+    private static final int WALK_STUCK = 40;
+    private static final float AIM_TOLERANCE = 4;
+    /** Tunnel: so viele Felder geradeaus auf einmal planen; im Laufen bis so viele Felder voraus graben. */
+    private static final int TUNNEL_AHEAD = 4;
+    private static final int DIG_AHEAD = 2;
+    /** Debris-Drops so weit weg noch einsammeln. */
+    private static final int ITEM_RANGE = 10;
+
+    private final MinecraftClient mc = MinecraftClient.getInstance();
+    private final SmoothLook head;
+    private final Host host;
+
+    private Direction lane;
+    /** Block, der gerade abgebaut wird; einmal auf einen Block davor umgeschwenkt. */
+    private BlockPos target;
+    private int targetTicks, blockedTicks;
+    private boolean retargeted;
+    /** Abbau im Laufen: W bleibt gedrueckt, solange das naechste Feld schon frei ist. */
+    private boolean walking;
+    /** Weg (Fusshoehe); wofuer: ein Debris oder ein Drop (beides null = Tunnelschritt). */
+    private final ArrayDeque<BlockPos> path = new ArrayDeque<>();
+    private BlockPos pathFor;
+    private ItemEntity pathItem;
+    /** Brueckenblock, der gerade gesetzt wird, und in welche Richtung; so viele hintereinander. */
+    private BlockPos bridge;
+    private Direction bridgeDir;
+    private int bridgeTicks, bridged;
+    private final Set<BlockPos> avoid = new HashSet<>();
+    private final Set<BlockPos> mined = new HashSet<>();
+    private final Set<BlockPos> walked = new HashSet<>();
+    private final Map<BlockPos, Integer> fails = new HashMap<>();
+    private final Set<Integer> ignoredItems = new HashSet<>();
+    private List<BlockPos> seen = List.of();
+    private int avoided, turns, scanAge = SCAN_EVERY, walkStuck;
+    private Vec3d lastPos;
+
+    DebrisTunnel(SmoothLook head, Host host) {
+        this.head = head;
+        this.host = host;
+    }
+
+    void reset() {
+        lane = null;
+        target = null;
+        path.clear();
+        pathFor = null;
+        pathItem = null;
+        bridge = null;
+        bridged = 0;
+        avoid.clear();
+        mined.clear();
+        walked.clear();
+        fails.clear();
+        ignoredItems.clear();
+        seen = List.of();
+        avoided = 0;
+        turns = 0;
+        scanAge = SCAN_EVERY;
+        walkStuck = 0;
+        lastPos = null;
+    }
+
+    /**
+     * Ein Tick im Nether.
+     * @param tunnelY Fusshoehe des Tunnels
+     * @param radius so weit wird nach Debris geschaut (hoechstens 2 Chunks)
+     * @return Grund fuer ein /rtp, sonst null
+     */
+    String tick(int tunnelY, int radius) {
+        BlockPos feet = mc.player.getBlockPos();
+        if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
+        if (target != null) {
+            mineTick(feet);
+            return null;
+        }
+        if (bridge != null) {
+            bridgeTick(feet);
+            return null;
+        }
+        // Unterwegs im Tunnel weiter nach Debris schauen - neues gefunden: Tunnelweg abbrechen, hin
+        if (!path.isEmpty() && pathFor == null && pathItem == null && ++scanAge >= SCAN_EVERY) {
+            scanAge = 0;
+            seen = scanDebris(feet, Math.min(radius, TRUST_CHUNKS * 16 + 8));
+            if (!seen.isEmpty() && mc.player.isOnGround()) path.clear();
+        }
+        if (!path.isEmpty()) {
+            if (pathFor != null && !isDebris(pathFor) || pathItem != null && !pathItem.isAlive()) {
+                path.clear(); // Debris war falsch (Anti-ESP) oder schon weg, Drop aufgehoben
+            } else {
+                followPath(feet);
+                return null;
+            }
+        }
+        releaseMovement();
+        if (!mc.player.isOnGround()) return null;
+        pathItem = null;
+        // Am Debris angekommen: abbauen
+        if (pathFor != null) {
+            BlockPos d = pathFor;
+            pathFor = null;
+            if (isDebris(d) && inReach(d)) {
+                startMining(d);
+                return null;
+            }
+        }
+        if (++scanAge >= SCAN_EVERY) {
+            scanAge = 0;
+            seen = scanDebris(feet, Math.min(radius, TRUST_CHUNKS * 16 + 8));
+        }
+        if (planToItem(feet)) return null;
+        if (planToDebris(feet)) return null;
+        return tunnelStep(feet, tunnelY);
+    }
+
+    // ------------------------------------------------------------------ Debris finden
+
+    private boolean isDebris(BlockPos b) {
+        return mc.world.getBlockState(b).isOf(Blocks.ANCIENT_DEBRIS);
+    }
+
+    /** Alles Debris im Umkreis, das echt sein muss (nah an Luft, hoechstens 2 Chunks weg) - das naechste zuerst. */
+    private List<BlockPos> scanDebris(BlockPos feet, int r) {
+        List<BlockPos> out = new ArrayList<>();
+        int pcx = feet.getX() >> 4, pcz = feet.getZ() >> 4;
+        int minY = Math.max(mc.world.getBottomY(), feet.getY() - SCAN_DY);
+        int maxY = Math.min(mc.world.getTopYInclusive(), feet.getY() + SCAN_DY);
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int x = feet.getX() - r; x <= feet.getX() + r; x++) {
+            if (Math.abs((x >> 4) - pcx) > TRUST_CHUNKS) continue;
+            for (int z = feet.getZ() - r; z <= feet.getZ() + r; z++) {
+                if (Math.abs((z >> 4) - pcz) > TRUST_CHUNKS) continue;
+                if (!mc.world.getChunkManager().isChunkLoaded(x >> 4, z >> 4)) continue;
+                for (int y = minY; y <= maxY; y++) {
+                    m.set(x, y, z);
+                    if (!mc.world.getBlockState(m).isOf(Blocks.ANCIENT_DEBRIS) || avoid.contains(m)) continue;
+                    BlockPos b = m.toImmutable();
+                    if (trusted(b)) out.add(b);
+                }
+            }
+        }
+        out.sort(Comparator.comparingDouble(b -> b.getSquaredDistance(feet)));
+        return out;
+    }
+
+    /** Echt? Hoechstens 2 Schritte (durch einen Block hindurch) von Luft oder Fluessigkeit entfernt. */
+    private boolean trusted(BlockPos b) {
+        for (Direction d1 : Direction.values()) {
+            BlockPos n1 = b.offset(d1);
+            if (seeThrough(n1)) return true;
+            for (Direction d2 : Direction.values()) {
+                if (d2 != d1.getOpposite() && seeThrough(n1.offset(d2))) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean seeThrough(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        return st.getCollisionShape(mc.world, p).isEmpty() || !st.getFluidState().isEmpty();
+    }
+
+    /** Hier stehend ist Debris {@code d} abzubauen: daneben auf Fuss- oder Kopfhoehe, schraeg darunter, oder darueber. */
+    private Set<BlockPos> stands(BlockPos d) {
+        Set<BlockPos> out = new LinkedHashSet<>();
+        for (Direction h : HORIZONTAL) {
+            out.add(d.offset(h));
+            out.add(d.offset(h).down());
+            out.add(d.offset(h).up());
+        }
+        out.add(d.down(2));
+        out.removeIf(avoid::contains);
+        return out;
+    }
+
+    private boolean planToDebris(BlockPos feet) {
+        int routes = 0;
+        for (BlockPos d : seen) {
+            if (avoid.contains(d) || !isDebris(d)) continue;
+            // Wuerde an Lava/Wasser aufmachen: liegen lassen
+            if (!digSafe(d, null)) {
+                avoid.add(d);
+                continue;
+            }
+            Set<BlockPos> goals = stands(d);
+            if (goals.contains(feet) && inReach(d)) {
+                startMining(d);
+                return true;
+            }
+            if (routes++ >= ROUTES_PER_TICK) return false; // Rest im naechsten Tick
+            List<BlockPos> r = route(feet, goals, d);
+            if (r == null) {
+                avoid.add(d); // nicht gefahrlos hinzukommen
+                continue;
+            }
+            if (r.isEmpty()) {
+                startMining(d);
+                return true;
+            }
+            host.info(String.format("Debris bei %d %d %d - grabe hin (%d Schritte).", d.getX(), d.getY(), d.getZ(), r.size()));
+            setPath(r);
+            pathFor = d;
+            return true;
+        }
+        return false;
+    }
+
+    /** Debris-Drops, die nicht von selbst aufgehoben wurden (liegen in einer Nische): hinlaufen. */
+    private boolean planToItem(BlockPos feet) {
+        Box grab = mc.player.getBoundingBox().expand(1, 0.5, 1);
+        List<ItemEntity> items = mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, 6, ITEM_RANGE),
+            e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && e.isOnGround() && !ignoredItems.contains(e.getId())
+                && !grab.intersects(e.getBoundingBox()));
+        if (items.isEmpty()) return false;
+        items.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(mc.player)));
+        for (ItemEntity e : items) {
+            BlockPos at = e.getBlockPos();
+            Set<BlockPos> goals = new LinkedHashSet<>();
+            goals.add(at);
+            for (Direction h : HORIZONTAL) {
+                BlockPos n = at.offset(h);
+                if (Math.hypot(n.getX() + 0.5 - e.getX(), n.getZ() + 0.5 - e.getZ()) <= 1.2) goals.add(n);
+            }
+            List<BlockPos> r = route(feet, goals, at);
+            if (r == null || r.isEmpty()) {
+                ignoredItems.add(e.getId());
+                continue;
+            }
+            setPath(r);
+            pathItem = e;
+            return true;
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ Tunnel
+
+    /**
+     * Ein Schritt Tunnel: geradeaus in neues Gestein (auf die Tunnelhoehe hin treppauf/treppab), sonst seitlich
+     * abbiegen. Fehlt der Boden, wird gebrueckt. Nur wenn es nirgends in Neues geht, zurueck in den alten Tunnel.
+     */
+    private String tunnelStep(BlockPos feet, int tunnelY) {
+        if (lane == null) lane = mc.player.getHorizontalFacing();
+        int dy = Integer.signum(tunnelY - feet.getY());
+        Direction[] order = {lane, lane.rotateYClockwise(), lane.rotateYCounterclockwise(), lane.getOpposite()};
+        int[] heights = dy == 0 ? new int[] {0} : new int[] {dy, 0};
+        for (int pass = 0; pass < 2; pass++) {
+            for (Direction d : order) {
+                for (int y : heights) {
+                    BlockPos to = feet.offset(d).up(y);
+                    if (pass == 0 && walked.contains(to)) continue;
+                    if (edge(feet, to, true) >= 0) {
+                        if (pass == 0) turns = 0;
+                        else if (++turns > MAX_TURNS) return "Der Tunnel kommt hier nicht weiter (Lava, Leere)";
+                        if (d != lane) lane = d;
+                        bridged = 0;
+                        setPath(straight(to, d, tunnelY));
+                        return null;
+                    }
+                    if (y == 0 && bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down())) {
+                        if (host.buildSlot() < 0) continue;
+                        lane = d;
+                        bridge = to.down();
+                        bridgeDir = d;
+                        bridgeTicks = 0;
+                        return null;
+                    }
+                }
+            }
+        }
+        return "Der Tunnel kommt hier nicht weiter (Lava, Leere)";
+    }
+
+    /** Ab {@code first} geradeaus in Richtung {@code d} weiter (auf die Tunnelhoehe zu) - bis {@link #TUNNEL_AHEAD} Felder. */
+    private List<BlockPos> straight(BlockPos first, Direction d, int tunnelY) {
+        List<BlockPos> cells = new ArrayList<>();
+        cells.add(first);
+        BlockPos prev = first;
+        while (cells.size() < TUNNEL_AHEAD) {
+            int dy = Integer.signum(tunnelY - prev.getY());
+            BlockPos n = prev.offset(d).up(dy);
+            if (walked.contains(n) || edge(prev, n, true) < 0) {
+                if (dy == 0) break;
+                n = prev.offset(d);
+                if (walked.contains(n) || edge(prev, n, true) < 0) break;
+            }
+            cells.add(n);
+            prev = n;
+        }
+        return cells;
+    }
+
+    /** Hier laesst sich ein Bodenblock setzen: frei, keine Fluessigkeit. */
+    private boolean bridgeable(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        return st.isReplaceable() && st.getFluidState().isEmpty() && !hurts(st);
+    }
+
+    /** Bodenblock an die Kante des eigenen Bodens setzen (geduckt, damit er nicht abrutscht). */
+    private void bridgeTick(BlockPos feet) {
+        if (!bridgeable(bridge)) {
+            // Steht - jetzt darauf
+            BlockPos to = bridge.up();
+            bridge = null;
+            bridged++;
+            mc.options.sneakKey.setPressed(false);
+            setPath(List.of(to));
+            return;
+        }
+        int slot = host.buildSlot();
+        BlockPos support = bridge.offset(bridgeDir.getOpposite());
+        if (slot < 0 || ++bridgeTicks > BRIDGE_TIMEOUT || !support.equals(feet.down()) || !floorSolid(feet)) {
+            avoid.add(bridge.up());
+            bridge = null;
+            mc.options.sneakKey.setPressed(false);
+            return;
+        }
+        mc.options.forwardKey.setPressed(false);
+        mc.options.sneakKey.setPressed(true);
+        if (mc.player.getInventory().getSelectedSlot() != slot) mc.player.getInventory().setSelectedSlot(slot);
+        Vec3d face = Vec3d.ofCenter(support).add(bridgeDir.getOffsetX() * 0.5, 0, bridgeDir.getOffsetZ() * 0.5);
+        head.lookAt(mc.player, face);
+        if (!head.aligned(mc.player, 6) || bridgeTicks % 4 != 0) return;
+        BlockHitResult hit = new BlockHitResult(face, bridgeDir, support, false);
+        if (mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
+    }
+
+    // ------------------------------------------------------------------ Wege
+
+    private void setPath(List<BlockPos> cells) {
+        path.clear();
+        path.addAll(cells);
+        pathFor = null;
+        pathItem = null;
+        lastPos = mc.player.getEntityPos();
+        walkStuck = 0;
+    }
+
+    /** Bloecke, die fuer den Schritt {@code from} -> {@code to} frei sein muessen - von oben nach unten. */
+    private static BlockPos[] clearance(BlockPos from, BlockPos to) {
+        int dy = to.getY() - from.getY();
+        if (dy > 0) return new BlockPos[] {from.up(2), to.up(), to};
+        if (dy < 0) return new BlockPos[] {to.up(2), to.up(), to};
+        return new BlockPos[] {to.up(), to};
+    }
+
+    /**
+     * Schritt auf das Nachbarfeld (bis 1 hoch/runter): -1 = geht nicht, sonst wie viele Bloecke dafuer weg muessen.
+     * {@code needFloor}: unter dem Ziel muss fester Boden sein (sonst wird gebrueckt).
+     */
+    private int edge(BlockPos from, BlockPos to, boolean needFloor) {
+        int digs = 0;
+        for (BlockPos c : clearance(from, to)) {
+            if (open(c)) {
+                if (hurts(mc.world.getBlockState(c))) return -1;
+                continue;
+            }
+            if (!digSafe(c, from)) return -1;
+            digs++;
+        }
+        if (needFloor && !floorSolid(to)) return -1;
+        // Neben dem neuen Platz keine Lava und kein Feuer
+        for (BlockPos c : new BlockPos[] {to, to.up()}) {
+            for (Direction d : HORIZONTAL) if (hurts(mc.world.getBlockState(c.offset(d)))) return -1;
+        }
+        return digs;
+    }
+
+    /** Fester Boden unter diesem Platz - kein Magma, keine Lava, kein Kies ueber Leere. */
+    private boolean floorSolid(BlockPos at) {
+        BlockPos f = at.down();
+        BlockState st = mc.world.getBlockState(f);
+        if (st.getCollisionShape(mc.world, f).isEmpty() || hurts(st)) return false;
+        return !(st.getBlock() instanceof FallingBlock) || !open(f.down());
+    }
+
+    /**
+     * Kuerzester Weg (A*, auch durch Gestein - jeder Block, der weg muss, kostet mehr) zu einem der Felder
+     * {@code goals}. Leer = schon da, null = keiner.
+     */
+    private List<BlockPos> route(BlockPos start, Set<BlockPos> goals, BlockPos toward) {
+        if (goals.contains(start)) return List.of();
+        int minY = Math.min(start.getY(), toward.getY()) - 3, maxY = Math.max(start.getY(), toward.getY()) + 3;
+        Map<BlockPos, BlockPos> prev = new HashMap<>();
+        Map<BlockPos, Integer> cost = new HashMap<>();
+        PriorityQueue<long[]> queue = new PriorityQueue<>((a, b) -> Long.compare(a[0], b[0]));
+        prev.put(start, start);
+        cost.put(start, 0);
+        queue.add(new long[] {guess(start, toward), start.asLong()});
+        while (!queue.isEmpty() && cost.size() < ROUTE_NODES) {
+            long[] top = queue.poll();
+            BlockPos cur = BlockPos.fromLong(top[1]);
+            int c = cost.get(cur);
+            if (top[0] > c + guess(cur, toward)) continue;
+            if (goals.contains(cur)) {
+                ArrayDeque<BlockPos> out = new ArrayDeque<>();
+                for (BlockPos p = cur; !p.equals(start); p = prev.get(p)) out.addFirst(p);
+                return new ArrayList<>(out);
+            }
+            for (Direction d : HORIZONTAL) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    BlockPos n = cur.offset(d).up(dy);
+                    if (n.getY() < minY || n.getY() > maxY) continue;
+                    int digs = edge(cur, n, true);
+                    if (digs < 0) continue;
+                    int nc = c + 1 + digs * DIG_COST + (dy != 0 ? 1 : 0);
+                    Integer old = cost.get(n);
+                    if (old != null && old <= nc) continue;
+                    cost.put(n, nc);
+                    prev.put(n, cur);
+                    queue.add(new long[] {nc + guess(n, toward), n.asLong()});
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Schaetzung fuer A*: die Ziele liegen hoechstens 3 Schritte um {@code toward}. */
+    private static int guess(BlockPos p, BlockPos toward) {
+        return Math.max(0, p.getManhattanDistance(toward) - 3);
+    }
+
+    /**
+     * Weg laufen und dabei graben: der erste Block, der auf den naechsten {@link #DIG_AHEAD} Feldern noch im Weg
+     * ist, wird abgebaut - ist das naechste Feld schon frei, bleibt W gedrueckt (graben im Laufen, wie ein Spieler
+     * mit Effizienz V). Jeder Block wird direkt vor dem Abbau neu geprueft: erst dann sind seine Nachbarn echt.
+     */
+    private void followPath(BlockPos feet) {
+        while (!path.isEmpty() && reached(path.peekFirst())) walked.add(path.removeFirst());
+        if (path.isEmpty()) {
+            releaseMovement();
+            return;
+        }
+        BlockPos next = path.peekFirst();
+        boolean ground = mc.player.isOnGround();
+        int flat = Math.abs(next.getX() - feet.getX()) + Math.abs(next.getZ() - feet.getZ());
+        // Halb ueber der Stufe nach unten (steht noch auf der Kante): weiter hinein, nicht neu planen
+        boolean overStep = flat == 0 && next.getY() == feet.getY() - 1;
+        if (ground && !overStep && (flat != 1 || Math.abs(next.getY() - feet.getY()) > 1)) {
+            path.clear(); // nicht mehr direkt daneben (abgerutscht, geschubst): neu planen
+            releaseMovement();
+            return;
+        }
+        BlockPos dig = null;
+        boolean nextClear = true;
+        BlockPos from = feet;
+        int k = 0;
+        for (BlockPos cell : new ArrayList<>(path)) {
+            if (k >= DIG_AHEAD) break;
+            boolean bad = false;
+            BlockPos cellDig = null;
+            for (BlockPos c : clearance(from, cell)) {
+                if (open(c)) {
+                    if (hurts(mc.world.getBlockState(c))) bad = true;
+                    continue;
+                }
+                if (!digSafe(c, from)) {
+                    avoid.add(c.toImmutable());
+                    bad = true;
+                    break;
+                }
+                if (k == 0) nextClear = false;
+                if (cellDig == null && inReach(c)) cellDig = c.toImmutable();
+            }
+            if (bad) {
+                if (k == 0) {
+                    dropPath();
+                    return;
+                }
+                // Weiter vorn Lava o. ae.: der Weg endet davor
+                while (path.size() > k) path.removeLast();
+                break;
+            }
+            if (dig == null) dig = cellDig;
+            from = cell;
+            k++;
+        }
+        if (ground && nextClear && !floorSolid(next)) {
+            dropPath();
+            return;
+        }
+        if (dig != null) {
+            startMining(dig);
+            walking = nextClear;
+            if (nextClear) steer(next);
+            else releaseMovement();
+            return;
+        }
+        if (!nextClear) {
+            dropPath();
+            return;
+        }
+        Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
+        double dx = goal.x - pos.x, dz = goal.z - pos.z;
+        if (Math.hypot(dx, dz) > 0.25) head.look((float) Math.toDegrees(Math.atan2(-dx, dz)), 20);
+        steer(next);
+        if (lastPos != null && pos.squaredDistanceTo(lastPos) < 0.0004) {
+            if (++walkStuck > WALK_STUCK) dropPath();
+        } else {
+            walkStuck = 0;
+        }
+        lastPos = pos;
+    }
+
+    /** Tasten zum Feld hin, relativ zum aktuellen Blick (der Kopf kann dabei woanders hinschauen); Sprint geradeaus. */
+    private void steer(BlockPos next) {
+        Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
+        double dx = goal.x - pos.x, dz = goal.z - pos.z;
+        double rad = Math.toRadians(mc.player.getYaw());
+        double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
+        double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
+        mc.options.forwardKey.setPressed(along > 0.1);
+        mc.options.backKey.setPressed(along < -0.1);
+        mc.options.rightKey.setPressed(side > 0.1);
+        mc.options.leftKey.setPressed(side < -0.1);
+        boolean up = next.getY() > mc.player.getBlockPos().getY();
+        mc.options.jumpKey.setPressed(mc.player.isOnGround() && (up && Math.hypot(dx, dz) < 1.3 || mc.player.horizontalCollision));
+        mc.options.sprintKey.setPressed(along > 0.5 && Math.abs(side) < 0.3 && !up && mc.player.getHungerManager().getFoodLevel() > 6);
+    }
+
+    /** Der Block liegt im Weg der naechsten Felder (wird ohnehin gleich abgebaut). */
+    private boolean plannedDig(BlockPos b) {
+        BlockPos from = mc.player.getBlockPos();
+        int k = 0;
+        for (BlockPos cell : path) {
+            if (k++ >= DIG_AHEAD) break;
+            for (BlockPos c : clearance(from, cell)) if (c.equals(b)) return true;
+            from = cell;
+        }
+        return false;
+    }
+
+    /** Weg aufgeben - das Ziel (Debris oder Drop) nicht nochmal ansteuern. */
+    private void dropPath() {
+        if (pathFor != null) avoid.add(pathFor);
+        if (pathItem != null) ignoredItems.add(pathItem.getId());
+        path.clear();
+        pathFor = null;
+        pathItem = null;
+        walkStuck = 0;
+        releaseMovement();
+    }
+
+    private boolean reached(BlockPos cell) {
+        Vec3d c = Vec3d.ofBottomCenter(cell), p = mc.player.getEntityPos();
+        return Math.hypot(c.x - p.x, c.z - p.z) < 0.3 && Math.abs(p.y - cell.getY()) < 0.6;
+    }
+
+    // ------------------------------------------------------------------ Abbauen
+
+    private void startMining(BlockPos b) {
+        // Schon einmal abgebaut und wieder da: der Server hat ihn zurueckgesetzt
+        if (mined.remove(b) && fails.merge(b.toImmutable(), 1, Integer::sum) >= BLOCK_FAILS) {
+            avoidBlock(b);
+            path.clear();
+            return;
+        }
+        target = b.toImmutable();
+        walking = false;
+        targetTicks = 0;
+        blockedTicks = 0;
+        retargeted = false;
+    }
+
+    private void mineTick(BlockPos feet) {
+        // Im Laufen: weiter Richtung naechstes Feld, solange es frei ist - sonst stehen
+        while (!path.isEmpty() && reached(path.peekFirst())) walked.add(path.removeFirst());
+        BlockPos next = path.peekFirst();
+        if (walking && next != null && cellClear(feet, next)) steer(next);
+        else releaseMovement();
+        if (open(target)) {
+            brokeTarget(feet);
+            return;
+        }
+        // Jetzt (neu aufgedeckt) Lava daneben: sofort aufhoeren
+        if (!digSafe(target, feet)) {
+            mc.interactionManager.cancelBlockBreaking();
+            avoid.add(target);
+            target = null;
+            dropPath();
+            return;
+        }
+        if (!host.selectTool()) return;
+        head.lookAt(mc.player, Vec3d.ofCenter(target));
+        BlockHitResult hit = MacroScreens.look(mc);
+        if (hit == null || !hit.getBlockPos().equals(target)) {
+            if (!head.aligned(mc.player, AIM_TOLERANCE)) return;
+            // Ein Block davor (Kante, Nische): den zuerst - einmal, und nur direkt am Ziel
+            BlockPos in = hit == null ? null : hit.getBlockPos().toImmutable();
+            // Schaut schon auf einen Block, der ohnehin weg muss: den zuerst (kein Warten aufs genaue Zielen)
+            if (in != null && !open(in) && plannedDig(in) && digSafe(in, feet)) {
+                target = in;
+                targetTicks = 0;
+                return;
+            }
+            if (in != null && !retargeted && in.getManhattanDistance(target) <= 2 && !open(in) && digSafe(in, feet)) {
+                retargeted = true;
+                target = in;
+                targetTicks = 0;
+                return;
+            }
+            if (++blockedTicks > 20) giveUp(target);
+            return;
+        }
+        BlockState st = mc.world.getBlockState(target);
+        float delta = st.calcBlockBreakingDelta(mc.player, mc.world, target);
+        int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 600;
+        if (++targetTicks > expected * 3 / 2 + 40) {
+            giveUp(target);
+            return;
+        }
+        Direction side = hit.getSide();
+        if (mc.interactionManager.updateBlockBreakingProgress(target, side)) {
+            mc.world.spawnBlockBreakingParticle(target, side);
+            mc.player.swingHand(Hand.MAIN_HAND);
+        }
+        if (open(target)) brokeTarget(mc.player.getBlockPos());
+    }
+
+    /** Block weg: merken und - wenn ein Weg laeuft - im selben Tick den naechsten anfangen (kein leerer Tick). */
+    private void brokeTarget(BlockPos feet) {
+        mined.add(target);
+        target = null;
+        walking = false;
+        if (!path.isEmpty()) {
+            followPath(feet);
+            if (target != null) head.lookAt(mc.player, Vec3d.ofCenter(target));
+        }
+    }
+
+    /** Fuer den Schritt {@code from} -> {@code to} ist nichts mehr im Weg. */
+    private boolean cellClear(BlockPos from, BlockPos to) {
+        if (Math.abs(to.getX() - from.getX()) + Math.abs(to.getZ() - from.getZ()) != 1) return false;
+        for (BlockPos c : clearance(from, to)) if (!open(c)) return false;
+        return true;
+    }
+
+    private void giveUp(BlockPos b) {
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        path.clear();
+        if (fails.merge(b, 1, Integer::sum) >= BLOCK_FAILS) avoidBlock(b);
+    }
+
+    private void avoidBlock(BlockPos b) {
+        if (avoid.add(b.toImmutable())) avoided++;
+    }
+
+    private boolean inReach(BlockPos b) {
+        return mc.player.getEyePos().distanceTo(Vec3d.ofCenter(b)) <= mc.player.getBlockInteractionRange() - 0.3;
+    }
+
+    /**
+     * Darf weg: nicht zu hart (Debris schon), kein Behaelter/Spawner, nichts unter den eigenen Fuessen, kein Kies
+     * darueber - und an keiner Seite Fluessigkeit (sonst laeuft Lava in den Tunnel).
+     */
+    private boolean digSafe(BlockPos b, BlockPos feet) {
+        if (avoid.contains(b)) return false;
+        BlockState st = mc.world.getBlockState(b);
+        float h = st.getHardness(mc.world, b);
+        if (h < 0 || h > MAX_HARDNESS && !st.isOf(Blocks.ANCIENT_DEBRIS) || st.hasBlockEntity()) return false;
+        if (!st.getFluidState().isEmpty()) return false;
+        if (feet != null && b.getX() == feet.getX() && b.getZ() == feet.getZ() && b.getY() < feet.getY()) return false;
+        if (mc.world.getBlockState(b.up()).getBlock() instanceof FallingBlock) return false;
+        for (Direction d : Direction.values()) {
+            if (!mc.world.getFluidState(b.offset(d)).isEmpty()) return false;
+        }
+        return true;
+    }
+
+    /** Begehbar: keine Kollision, keine Fluessigkeit. */
+    private boolean open(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        return st.getCollisionShape(mc.world, p).isEmpty() && st.getFluidState().isEmpty();
+    }
+
+    private static boolean hurts(BlockState s) {
+        return s.isIn(BlockTags.FIRE) || s.isIn(BlockTags.CAMPFIRES) || s.isOf(Blocks.MAGMA_BLOCK) || s.isOf(Blocks.WITHER_ROSE)
+            || s.isOf(Blocks.POINTED_DRIPSTONE) || s.getFluidState().isIn(FluidTags.LAVA);
+    }
+
+    private void releaseMovement() {
+        mc.options.forwardKey.setPressed(false);
+        mc.options.backKey.setPressed(false);
+        mc.options.leftKey.setPressed(false);
+        mc.options.rightKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
+        mc.options.sprintKey.setPressed(false);
+        if (bridge == null) mc.options.sneakKey.setPressed(false);
+    }
+}

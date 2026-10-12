@@ -99,17 +99,29 @@ import net.minecraft.world.Heightmap;
  * der Server zuruecksetzt (geschuetztes Gebiet), werden gemieden; kommen davon zu viele, geht es per
  * {@code /rtp} woanders hin. Der Server-Wechsel beim {@code /rtp} und ein Reconnect halten ihn nicht
  * auf - er bleibt an, bis du ihn ausschaltest.
+ *
+ * <p>Debris: per {@code /rtp} in den Nether, dort ein Tunnel auf {@code debris-y} ({@link DebrisTunnel}) - nur
+ * Debris, das der Anti-ESP echt zeigt, wird abgebaut; voll per {@code /order ancient debris}.
  */
 public class Farmer extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
-    /** Was gefarmt wird. Holz = Eiche, Fichte und Schwarzeiche zusammen. */
-    public enum Crop { Sand, Holz }
+    /** Was gefarmt wird. Holz = Eiche, Fichte und Schwarzeiche zusammen; Debris = Ancient Debris im Nether. */
+    public enum Crop { Sand, Holz, Debris }
 
     private final Setting<Crop> crop = sgGeneral.add(new EnumSetting.Builder<Crop>()
         .name("farm")
-        .description("Was gefarmt wird: Sand (mit Schaufel) oder Holz - Eiche, Fichte und Schwarzeiche zusammen (mit Axt).")
+        .description("Was gefarmt wird: Sand (Schaufel), Holz - Eiche, Fichte, Schwarzeiche (Axt) - oder Ancient Debris im Nether (Spitzhacke, Tunnel).")
         .defaultValue(Crop.Sand)
+        .build());
+
+    private final Setting<Integer> debrisY = sgGeneral.add(new IntSetting.Builder()
+        .name("debris-y")
+        .description("Debris: auf dieser Hoehe (Fuesse) wird der Tunnel gegraben - zu sehen ist Debris bis 2 Bloecke um den Tunnel.")
+        .defaultValue(18)
+        .range(8, 30)
+        .sliderRange(8, 30)
+        .visible(() -> crop.get() == Crop.Debris)
         .build());
 
     private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
@@ -126,6 +138,7 @@ public class Farmer extends Module {
         .defaultValue(30)
         .range(1, Integer.MAX_VALUE)
         .sliderRange(1, 1000)
+        .visible(() -> crop.get() != Crop.Debris)
         .build());
 
     private final Setting<Integer> spotMin = sgGeneral.add(new IntSetting.Builder()
@@ -134,6 +147,7 @@ public class Farmer extends Module {
         .defaultValue(64)
         .range(0, Integer.MAX_VALUE)
         .sliderRange(0, 640)
+        .visible(() -> crop.get() != Crop.Debris)
         .build());
 
     private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
@@ -166,18 +180,22 @@ public class Farmer extends Module {
      * Eine Farm-Sorte: welche Bloecke/Items, Werkzeug (Tag, Name, /ah-Suche, erlaubte Sorten im /ah), ab wie vielen
      * zusammenhaengenden Bloecken sich ein Fleck lohnt, wie tief unter der Oberflaeche gesucht wird, ob in Bahnen
      * abgetragen wird (Sand), ob nachrutschender Stapel nicht an Wasser darf (Sand), und Baeume (Holz): durch Laub
-     * sehen und es weghauen, Stamm auch direkt ueber sich abbauen.
+     * sehen und es weghauen, Stamm auch direkt ueber sich abbauen. {@code nether}: im Nether per Tunnel ({@link DebrisTunnel}).
      */
     private record Kind(String unit, Set<Block> blocks, Set<Item> items, TagKey<Item> tool, String toolName, String ahQuery,
-                        List<String> ahTools, int minCluster, int surfaceDepth, boolean lanes, boolean fluidSafe, boolean trees) {}
+                        List<String> ahTools, int minCluster, int surfaceDepth, boolean lanes, boolean fluidSafe, boolean trees,
+                        boolean nether) {}
 
     private static final Kind SAND = new Kind("Sand", Set.of(Blocks.SAND), Set.of(Items.SAND), ItemTags.SHOVELS, "Schaufel",
         "shovel effi 5 mending unbreaking 3", List.of("minecraft:diamond_shovel#", "minecraft:netherite_shovel#"),
-        16, 8, true, true, false);
+        16, 8, true, true, false, false);
     private static final Kind LOGS = new Kind("Holz", Set.of(Blocks.OAK_LOG, Blocks.SPRUCE_LOG, Blocks.DARK_OAK_LOG),
         Set.of(Items.OAK_LOG, Items.SPRUCE_LOG, Items.DARK_OAK_LOG), ItemTags.AXES, "Axt",
         "axe effi 5 mending unbreaking 3", List.of("minecraft:diamond_axe#", "minecraft:netherite_axe#"),
-        1, 24, false, false, true);
+        1, 24, false, false, true, false);
+    private static final Kind DEBRIS = new Kind("Debris", Set.of(Blocks.ANCIENT_DEBRIS), Set.of(Items.ANCIENT_DEBRIS), ItemTags.PICKAXES,
+        "Spitzhacke", "pickaxe effi 5 mending unbreaking 3", List.of("minecraft:diamond_pickaxe#", "minecraft:netherite_pickaxe#"),
+        1, 0, false, false, false, true);
 
     private static final int EAT_AT = 14;
     private static final int EAT_TIMEOUT = 80;
@@ -310,6 +328,23 @@ public class Farmer extends Module {
     private Phase phase = Phase.START;
     /** Schneller als beim Auto Miner: beim Sand kommt es auf jeden Tick an. */
     private final SmoothLook head = new SmoothLook(0.045, 900);
+    /** Debris: Tunnel im Nether - Abbau, Wege und Lava-Schutz unter Tage. */
+    private final DebrisTunnel debris = new DebrisTunnel(head, new DebrisTunnel.Host() {
+        @Override
+        public boolean selectTool() {
+            return selectShovel();
+        }
+
+        @Override
+        public int buildSlot() {
+            return pillarSlot();
+        }
+
+        @Override
+        public void info(String msg) {
+            Farmer.this.info("%s", msg);
+        }
+    });
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
     private volatile boolean hitByEntity;
     /** Muell wird gerade weggeworfen; so lange schon dafuer gezielt; wohin geworfen wird (hinter sich). */
@@ -437,8 +472,8 @@ public class Farmer extends Module {
     private long earned;
 
     public Farmer() {
-        super(Categories.Macros, "farmer", "Farmt Sand oder Holz (Eiche, Fichte, Schwarzeiche): /rtp in die normale Welt, mit Schaufel bzw. Axt abbauen, voll per /order liefern.",
-            "farm", "sand", "auto farm", "holz", "logs", "wood");
+        super(Categories.Macros, "farmer", "Farmt Sand, Holz (Eiche, Fichte, Schwarzeiche) oder Ancient Debris (Nether, Tunnel): /rtp, abbauen, voll per /order liefern.",
+            "farm", "sand", "auto farm", "holz", "logs", "wood", "debris", "netherite");
     }
 
     /** Von Hand aus- bzw. eingeschaltet - dann wird nach einem Server-Wechsel nichts fortgesetzt. */
@@ -508,6 +543,7 @@ public class Farmer extends Module {
     }
 
     private void resetFarm() {
+        debris.reset();
         tree = null;
         collectTree = false;
         lane = null;
@@ -578,6 +614,7 @@ public class Farmer extends Module {
         head.update(mc.player);
         if (crop.get() != lastCrop) {
             lastCrop = crop.get();
+            debris.reset();
             tree = null;
             collectTree = false;
             patchCache.clear();
@@ -665,7 +702,11 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ Sorte
 
     private Kind kind() {
-        return crop.get() == Crop.Holz ? LOGS : SAND;
+        return switch (crop.get()) {
+            case Holz -> LOGS;
+            case Debris -> DEBRIS;
+            default -> SAND;
+        };
     }
 
     private boolean farmBlock(BlockState st) {
@@ -1015,7 +1056,9 @@ public class Farmer extends Module {
             for (Slot s : h.slots) {
                 if (s.inventory instanceof PlayerInventory || s.getStack().isEmpty()) continue;
                 String name = ItemRecognizer.plain(s.getStack().getName()).toLowerCase(Locale.ROOT);
-                if (name.contains("normale welt") || name.contains("overworld") || name.contains("oberwelt")) {
+                boolean want = kind().nether() ? name.contains("nether")
+                    : name.contains("normale welt") || name.contains("overworld") || name.contains("oberwelt");
+                if (want) {
                     mc.interactionManager.clickSlot(h.syncId, s.id, 0, SlotActionType.PICKUP, mc.player);
                     stable = 0;
                     phase = Phase.RTP_WAIT;
@@ -1024,7 +1067,7 @@ public class Farmer extends Module {
                 }
             }
             mc.player.closeHandledScreen();
-            rtpFailed("Im /rtp-Menue gibt es keine normale Welt");
+            rtpFailed(kind().nether() ? "Im /rtp-Menue gibt es keinen Nether" : "Im /rtp-Menue gibt es keine normale Welt");
             return;
         }
         stable = 0;
@@ -1108,12 +1151,21 @@ public class Farmer extends Module {
 
     private void scanTick() {
         releaseKeys();
-        if (!overworld()) {
-            startRtp("Nicht in der normalen Welt");
+        if (!rightWorld()) {
+            startRtp(wrongWorld());
             return;
         }
         if (inventoryFull()) {
             phase = Phase.FARM; // liefert dort (oder wartet auf eine Order)
+            return;
+        }
+        // Debris: nichts zu zaehlen (versteckt) - gleich den Tunnel anfangen
+        if (kind().nether()) {
+            BlockPos p = mc.player.getBlockPos();
+            info("Im Nether bei %d %d %d - grabe auf Hoehe %d nach Debris.", p.getX(), p.getY(), p.getZ(), debrisY.get());
+            resetFarm();
+            lastSandCount = countFarm();
+            phase = Phase.FARM;
             return;
         }
         int n = countSand();
@@ -1140,6 +1192,16 @@ public class Farmer extends Module {
     private boolean overworld() {
         var dim = mc.world.getDimension();
         return dim.hasSkyLight() && !dim.hasCeiling();
+    }
+
+    /** In der Welt dieser Sorte: Debris im Nether (Decke, kein Himmelslicht), sonst die normale Welt. */
+    private boolean rightWorld() {
+        var dim = mc.world.getDimension();
+        return kind().nether() ? dim.hasCeiling() && !dim.hasSkyLight() : overworld();
+    }
+
+    private String wrongWorld() {
+        return kind().nether() ? "Nicht im Nether" : "Nicht in der normalen Welt";
     }
 
     /**
@@ -1196,8 +1258,8 @@ public class Farmer extends Module {
             releaseKeys();
             return;
         }
-        if (!overworld()) {
-            startRtp("Nicht in der normalen Welt");
+        if (!rightWorld()) {
+            startRtp(wrongWorld());
             return;
         }
         // Drops zaehlen als Fortschritt
@@ -1275,8 +1337,8 @@ public class Farmer extends Module {
             spotHarvest = harvested;
             return;
         }
-        // Alle 3 min: kam mindestens ein Stack Sand rein? Sonst lohnt die Stelle nicht - weiter
-        if (++spotTicks >= SPOT_TICKS) {
+        // Alle 3 min: kam mindestens ein Stack Sand rein? Sonst lohnt die Stelle nicht - weiter (Debris ist dafuer zu selten)
+        if (!kind().nether() && ++spotTicks >= SPOT_TICKS) {
             int got = harvested - spotHarvest;
             spotTicks = 0;
             spotHarvest = harvested;
@@ -1294,6 +1356,13 @@ public class Farmer extends Module {
             mc.options.jumpKey.setPressed(true);
         } else {
             inWater = 0;
+        }
+
+        // Debris: Tunnel im Nether - eigene Logik (Anti-ESP, Lava, gesprengte Gegend)
+        if (kind().nether()) {
+            String why = debris.tick(debrisY.get(), radius.get());
+            if (why != null) startRtp(why);
+            return;
         }
 
         // Unterwegs (ein Weg wird gelaufen) zaehlt nicht - Festhaengen dort erkennt der Weg selbst
@@ -2352,6 +2421,7 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ Schaufel, Essen, Inventar
 
     private boolean isTool(ItemStack s) {
+        if (kind() == DEBRIS) return s.isOf(Items.DIAMOND_PICKAXE) || s.isOf(Items.NETHERITE_PICKAXE); // nur die bauen Debris ab
         return !s.isEmpty() && s.isIn(kind().tool());
     }
 
