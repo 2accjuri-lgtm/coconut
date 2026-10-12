@@ -250,11 +250,12 @@ public class Farmer extends Module {
     /** Kommt beim Laufen so lange nicht vom Fleck: Ziel verwerfen. */
     private static final int WALK_STUCK = 40;
     /**
-     * So lange (echte Zeit, ms) ohne eingesammelten Sand: anderes Ziel nehmen (kein /rtp - das gibt es nur, wenn gar
-     * kein Sand erreichbar ist). Zaehlt immer, auch beim Laufen und Neuplanen - nur auf dem Weg zu weit entferntem
-     * Sand nicht, solange er dabei vorankommt.
+     * So lange (echte Zeit, ms) ohne eingesammelten Sand: anderes Ziel nehmen. Zaehlt immer, auch beim Laufen und
+     * Neuplanen - nur auf dem Weg zu weit entferntem Sand nicht, solange er dabei vorankommt.
      */
-    private static final long IDLE_MS = 10_000;
+    private static final long IDLE_MS = 5_000;
+    /** So lange ohne Sand/Holz (Zielwechsel zaehlen nicht als Neuanfang): /rtp. */
+    private static final long RTP_NO_SAND_MS = 30_000;
     /** Sand/Holz: an einer Stelle alle 3 min (Ticks beim Farmen) mindestens sand-per-3min - sonst weiter. */
     private static final int SPOT_TICKS = 3600;
     /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
@@ -427,6 +428,8 @@ public class Farmer extends Module {
     private int walkStuck;
     /** Wann zuletzt Fortschritt war (Sand bekommen, neu angefangen); Weg zu weit entferntem Sand und wo er dabei zuletzt war. */
     private long progressAt;
+    /** Wann zuletzt wirklich Sand/Holz kam (oder es frisch losging) - nach 30 s ohne: /rtp. */
+    private long sandAt;
     private boolean farWalk;
     private BlockPos farWalkFrom;
     /** Hochbauen: bis zu dieser Fusshoehe (MIN = nicht); nach dem Weg dorthin so hoch; Sprung-Basis; Ticks. */
@@ -1422,6 +1425,10 @@ public class Farmer extends Module {
             return;
         }
 
+        if (System.currentTimeMillis() - sandAt > RTP_NO_SAND_MS) {
+            startRtp("Seit 30 s kein " + kind().unit());
+            return;
+        }
         if (System.currentTimeMillis() - progressAt > IDLE_MS) {
             switchTarget();
             return;
@@ -1535,7 +1542,7 @@ public class Farmer extends Module {
     }
 
     /**
-     * Seit 10 s kein Sand ins Inventar: aktuelles Ziel und Weg aufgeben (und meiden), neue Bahn in eine
+     * Seit 5 s kein Sand ins Inventar: aktuelles Ziel und Weg aufgeben (und meiden), neue Bahn in eine
      * andere Richtung - die Suche nimmt dann den naechsten Sand.
      */
     private void switchTarget() {
@@ -1559,17 +1566,18 @@ public class Farmer extends Module {
         BlockPos feet = mc.player.getBlockPos();
         Direction other = bestLane(feet, old);
         if (other != null) lane = other;
-        info("Seit 10 s kein " + kind().unit() + " - nehme ein anderes Ziel.");
+        info("Seit 5 s kein " + kind().unit() + " - nehme ein anderes Ziel.");
     }
 
-    /** Fortschritt: die 10 s ohne Sand fangen von vorn an. */
+    /** Fortschritt: die 5 s ohne Sand fangen von vorn an. */
     private void progress() {
         progressAt = System.currentTimeMillis();
     }
 
-    /** Sand bekommen oder frisch angefangen: die 10 s bis zum Zielwechsel fangen von vorn an. */
+    /** Sand bekommen oder frisch angefangen: beide Uhren von vorn (5 s Zielwechsel, 30 s /rtp). */
     private void freshSand() {
         progress();
+        sandAt = progressAt;
     }
 
     private void releaseMovement() {
