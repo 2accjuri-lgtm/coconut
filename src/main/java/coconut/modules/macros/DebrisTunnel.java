@@ -85,6 +85,19 @@ final class DebrisTunnel {
     private static final float AIM_TOLERANCE = 4;
     /** Tunnel: so viele Felder geradeaus auf einmal planen; im Laufen bis so viele Felder voraus graben. */
     private static final int TUNNEL_AHEAD = 4;
+    /**
+     * Streifen: die naechsten {@link #LOOK_STEPS} Schritte in eine Richtung muessen zusammen mindestens so viele noch
+     * ungesehene Bloecke aufdecken (frisch geradeaus 72, nach dem Versetzen in Gegenrichtung 64, neben einem alten Gang
+     * mit 3 Abstand 56, mit 1 Abstand 24) - sonst wird um {@link #LANE_GAP} versetzt und in Gegenrichtung gegraben. Mit
+     * 5 Abstand liegen die Streifen (je 2 Bloecke Sicht zu jeder Seite) lueckenlos und ohne Ueberlappung nebeneinander.
+     */
+    private static final int LOOK_STEPS = 4;
+    private static final int MIN_LOOK_GAIN = 60;
+    /** Ein einzelnes Feld lohnt ab so viel Neuem (Ziel beim Suchen nach neuem Gestein, Ende eines Geradeaus-Stuecks). */
+    private static final int MIN_GAIN = 16;
+    private static final int LANE_GAP = 5;
+    /** Hier alles abgesucht: bis so weit nach neuem Gestein suchen und hingraben. */
+    private static final int FRONTIER_RANGE = 24;
     private static final int DIG_AHEAD = 2;
     /** Debris-Drops so weit weg noch einsammeln. */
     private static final int ITEM_RANGE = 24;
@@ -117,6 +130,13 @@ final class DebrisTunnel {
     private final Set<BlockPos> avoid = new HashSet<>();
     private final Set<BlockPos> mined = new HashSet<>();
     private final Set<BlockPos> walked = new HashSet<>();
+    /** Bloecke, die er schon gesehen hat (hoechstens 2 Schritte von einem Platz, an dem er stand). */
+    private final Set<Long> revealed = new HashSet<>();
+    /** Versetzen zum naechsten Streifen: Richtung, noch so viele Schritte, danach diese Richtung. */
+    private Direction shiftDir, afterShift;
+    /** Schon angesteuerte Stellen mit neuem Gestein - dort nicht nochmal hin (sonst Hin und Her zwischen Restflaechen). */
+    private final List<BlockPos> frontierTried = new ArrayList<>();
+    private int shiftLeft;
     private final Map<BlockPos, Integer> fails = new HashMap<>();
     /** Debris bzw. Drops, zu denen gerade kein Weg ging: erst ab diesem Zeitpunkt wieder versuchen. */
     private final Map<BlockPos, Long> debrisLater = new HashMap<>();
@@ -144,6 +164,9 @@ final class DebrisTunnel {
         avoid.clear();
         mined.clear();
         walked.clear();
+        revealed.clear();
+        frontierTried.clear();
+        shiftLeft = 0;
         fails.clear();
         debrisLater.clear();
         itemLater.clear();
@@ -170,6 +193,7 @@ final class DebrisTunnel {
         if (!feet.equals(stillAt)) {
             stillAt = feet;
             stillTicks = 0;
+            reveal(feet);
         } else if (++stillTicks > STILL_LIMIT) {
             unstick(feet);
             return null;
@@ -182,11 +206,12 @@ final class DebrisTunnel {
             bridgeTick(feet);
             return null;
         }
-        // Unterwegs im Tunnel weiter nach Debris schauen - neues gefunden: Tunnelweg abbrechen, hin
+        // Unterwegs im Tunnel weiter nach Debris schauen - nur wenn es wirklich einen Weg dorthin gibt, umschwenken
+        // (sonst bricht unerreichbares Debris, z. B. hinter Lava, den Tunnel immer wieder ab)
         if (!path.isEmpty() && pathFor == null && pathItem == null && ++scanAge >= SCAN_EVERY) {
             scanAge = 0;
             seen = scanDebris(feet, Math.min(radius, TRUST_CHUNKS * 16 + 8));
-            if (!seen.isEmpty() && mc.player.isOnGround()) path.clear();
+            if (!seen.isEmpty() && mc.player.isOnGround() && target == null && bridge == null && planToDebris(feet)) return null;
         }
         if (!path.isEmpty()) {
             if (pathFor != null && !isDebris(pathFor) || pathItem != null && !pathItem.isAlive()) {
@@ -371,14 +396,186 @@ final class DebrisTunnel {
 
     // ------------------------------------------------------------------ Tunnel
 
+    /** Von hier aus gesehen: alles hoechstens 2 Schritte um Fuss- und Kopfhoehe. */
+    private void reveal(BlockPos feet) {
+        for (BlockPos c : new BlockPos[] {feet, feet.up()}) {
+            for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) for (int dz = -2; dz <= 2; dz++) {
+                if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) <= 2) revealed.add(BlockPos.asLong(c.getX() + dx, c.getY() + dy, c.getZ() + dz));
+            }
+        }
+    }
+
+    /** So viele noch ungesehene feste Bloecke deckt ein Platz hier auf. */
+    private int gain(BlockPos feet) {
+        return gain(feet, new HashSet<>());
+    }
+
+    /** So viel Neues zeigen die naechsten {@link #LOOK_STEPS} Schritte geradeaus in Richtung {@code d}. */
+    private int lookGain(BlockPos feet, Direction d) {
+        Set<Long> seenNow = new HashSet<>();
+        int n = 0;
+        for (int k = 1; k <= LOOK_STEPS; k++) n += gain(feet.offset(d, k), seenNow);
+        return n;
+    }
+
+    /** Wie {@link #gain(BlockPos)}, ohne was in {@code seenNow} schon gezaehlt ist (das wird ergaenzt). */
+    private int gain(BlockPos feet, Set<Long> seenNow) {
+        int n = 0;
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (BlockPos c : new BlockPos[] {feet, feet.up()}) {
+            for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) for (int dz = -2; dz <= 2; dz++) {
+                if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) > 2) continue;
+                long k = BlockPos.asLong(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                if (revealed.contains(k) || !seenNow.add(k)) continue;
+                m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                if (useful(m)) n++;
+            }
+        }
+        return n;
+    }
+
+    /** Lohnt es, diesen Block zu sehen? Fest und abbaubar (Debris kann darin stecken) - nicht Luft, Lava, Obsidian, Bedrock. */
+    private boolean useful(BlockPos p) {
+        if (seeThrough(p)) return false;
+        BlockState st = mc.world.getBlockState(p);
+        float h = st.getHardness(mc.world, p);
+        return h >= 0 && h <= MAX_HARDNESS || st.isOf(Blocks.ANCIENT_DEBRIS);
+    }
+
     /**
-     * Ein Schritt Tunnel: geradeaus in neues Gestein (auf die Tunnelhoehe hin treppauf/treppab), sonst seitlich
-     * abbiegen. Fehlt der Boden, wird gebrueckt. Nur wenn es nirgends in Neues geht, zurueck in den alten Tunnel.
+     * Rundherum ist alles gesehen: das naechste Feld auf Tunnelhoehe suchen, das noch genug Neues zeigt (Ring um Ring
+     * nach aussen, bis {@link #FRONTIER_RANGE}), und dorthin graben - statt neben alten Gaengen herzulaufen.
+     */
+    private boolean goToFrontier(BlockPos feet, int tunnelY) {
+        for (int r = LANE_GAP; r <= FRONTIER_RANGE; r += 2) {
+            Set<BlockPos> goals = new LinkedHashSet<>();
+            BlockPos nearest = null;
+            double nearestD = Double.MAX_VALUE;
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                    BlockPos c = new BlockPos(feet.getX() + dx, tunnelY, feet.getZ() + dz);
+                    if (walked.contains(c) || triedNear(c) || gain(c) < MIN_GAIN || !laneStarts(c)) continue;
+                    goals.add(c);
+                    double d = c.getSquaredDistance(feet);
+                    if (d < nearestD) {
+                        nearestD = d;
+                        nearest = c;
+                    }
+                }
+            }
+            if (nearest == null) continue;
+            List<BlockPos> r2 = route(feet, goals, nearest);
+            if (r2 == null || r2.isEmpty()) continue;
+            frontierTried.add(r2.get(r2.size() - 1));
+            host.info(String.format("Hier ist alles abgesucht - grabe zu neuem Gestein (%d Schritte).", r2.size()));
+            setPath(r2);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean triedNear(BlockPos c) {
+        for (BlockPos t : frontierTried) if (t.getManhattanDistance(c) <= LANE_GAP) return true;
+        return false;
+    }
+
+    /** Von hier aus laesst sich ein neuer Streifen graben (eine Richtung zeigt genug Neues) - kein Rest zwischen Streifen. */
+    private boolean laneStarts(BlockPos c) {
+        for (Direction d : HORIZONTAL) if (lookGain(c, d) >= MIN_LOOK_GAIN) return true;
+        return false;
+    }
+
+    /** Geht ein Schritt in Richtung {@code d} (laufen/graben, oder bruecken)? */
+    private boolean canStep(BlockPos feet, Direction d) {
+        BlockPos to = feet.offset(d);
+        if (edge(feet, to, true) >= 0) return true;
+        return bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down()) && host.buildSlot() >= 0;
+    }
+
+    /** Einen Schritt in Richtung {@code d} anfangen (mehrere geradeaus, wenn {@code ahead}); false = geht nicht. */
+    private boolean step(BlockPos feet, Direction d, int tunnelY, boolean ahead) {
+        BlockPos to = feet.offset(d);
+        if (edge(feet, to, true) >= 0) {
+            bridged = 0;
+            setPath(ahead ? straight(to, d, tunnelY) : List.of(to));
+            return true;
+        }
+        if (!(bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down()) && host.buildSlot() >= 0)) return false;
+        // Erst das Feld freigraben - sonst versperrt die Wand Kante und Sicht auf die Setzflaeche
+        for (BlockPos c : clearance(feet, to)) {
+            if (!open(c)) {
+                startMining(c);
+                return true;
+            }
+        }
+        bridge = to.down();
+        bridgeDir = d;
+        bridgeTicks = 0;
+        return true;
+    }
+
+    /**
+     * Ein Schritt Tunnel. Auf Tunnelhoehe wie beim Streifenabbau: der Schritt, der am meisten Neues zeigt (geradeaus
+     * bevorzugt); bringt keiner genug, um {@link #LANE_GAP} zur Seite versetzen und in Gegenrichtung weiter - nie direkt
+     * neben einem alten Gang her. Fehlt der Boden, wird gebrueckt. Sonst (Treppe zur Hoehe, alles zu) wie bisher.
      */
     private String tunnelStep(BlockPos feet, int tunnelY) {
         if (lane == null) lane = mc.player.getHorizontalFacing();
         int dy = Integer.signum(tunnelY - feet.getY());
         Direction[] order = {lane, lane.rotateYClockwise(), lane.rotateYCounterclockwise(), lane.getOpposite()};
+        if (dy == 0) {
+            // Versetzen zum naechsten Streifen laeuft
+            if (shiftLeft > 0) {
+                if (step(feet, shiftDir, tunnelY, false)) {
+                    if (--shiftLeft == 0) lane = afterShift;
+                    return null;
+                }
+                shiftLeft = 0; // versperrt - normal weiter
+                lane = afterShift;
+                order = new Direction[] {lane, lane.rotateYClockwise(), lane.rotateYCounterclockwise(), lane.getOpposite()};
+            }
+            Direction best = null;
+            int bestGain = -1, bestRaw = 0;
+            for (Direction d : order) {
+                if (!canStep(feet, d)) continue;
+                int raw = lookGain(feet, d);
+                int g = raw + (d == lane ? 8 : 0); // geradeaus (bzw. nach dem Versetzen die Gegenrichtung) bevorzugt
+                if (g > bestGain) {
+                    bestGain = g;
+                    bestRaw = raw;
+                    best = d;
+                }
+            }
+            if (best != null && bestRaw >= MIN_LOOK_GAIN) {
+                turns = 0;
+                lane = best;
+                step(feet, best, tunnelY, true);
+                return null;
+            }
+            // Hier ist alles schon gesehen: zum naechsten Streifen versetzen (Seite mit mehr Ungesehenem)
+            Direction side = null;
+            int sideGain = 0;
+            for (Direction s2 : new Direction[] {lane.rotateYClockwise(), lane.rotateYCounterclockwise()}) {
+                if (!canStep(feet, s2)) continue;
+                // Lohnt der neue Streifen dort (in Gegenrichtung)?
+                int g = lookGain(feet.offset(s2, LANE_GAP).offset(lane), lane.getOpposite());
+                if (g > sideGain) {
+                    sideGain = g;
+                    side = s2;
+                }
+            }
+            if (side != null && sideGain >= MIN_LOOK_GAIN) {
+                shiftDir = side;
+                afterShift = lane.getOpposite();
+                shiftLeft = LANE_GAP;
+                step(feet, side, tunnelY, false);
+                shiftLeft--;
+                return null;
+            }
+            // Auch daneben schon gesehen: weiter weg neues Gestein suchen
+            if (goToFrontier(feet, tunnelY)) return null;
+        }
         int[] heights = dy == 0 ? new int[] {0} : new int[] {dy, 0};
         for (int pass = 0; pass < 2; pass++) {
             for (Direction d : order) {
@@ -402,19 +599,8 @@ final class DebrisTunnel {
                             return null;
                         }
                     }
-                    if (y == 0 && bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down())) {
-                        if (host.buildSlot() < 0) continue;
+                    if (y == 0 && step(feet, d, tunnelY, false)) {
                         lane = d;
-                        // Erst das Feld freigraben - sonst versperrt die Wand Kante und Sicht auf die Setzflaeche
-                        for (BlockPos c : clearance(feet, to)) {
-                            if (!open(c)) {
-                                startMining(c);
-                                return null;
-                            }
-                        }
-                        bridge = to.down();
-                        bridgeDir = d;
-                        bridgeTicks = 0;
                         return null;
                     }
                 }
@@ -446,6 +632,8 @@ final class DebrisTunnel {
                 n = prev.offset(d);
                 if (walked.contains(n) || edge(prev, n, true) < 0) break;
             }
+            // Auf Tunnelhoehe nur so weit, wie es Neues zu sehen gibt
+            if (n.getY() == tunnelY && gain(n) < MIN_GAIN) break;
             cells.add(n);
             prev = n;
         }
