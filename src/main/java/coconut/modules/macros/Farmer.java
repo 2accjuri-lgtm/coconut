@@ -970,6 +970,11 @@ public class Farmer extends Module {
         return null;
     }
 
+    /** Steht er am Spawn (dorthin geschickt, noch nicht weg)? */
+    private boolean atSpawn() {
+        return spawnWorld != null && mc.world == spawnWorld && spawnPos != null && mc.player.getEntityPos().distanceTo(spawnPos) < 150;
+    }
+
     /** /spawn schicken und stillhalten (Bewegung bricht den Teleport ab), dann per /rtp woanders weiter. */
     private void startSpawn(String why) {
         mc.interactionManager.cancelBlockBreaking();
@@ -1071,8 +1076,8 @@ public class Farmer extends Module {
         }
         rtpWorld = mc.world;
         rtpPos = mc.player.getEntityPos();
-        // Vor dem /rtp: allen Muell wegwerfen
-        if (!dropTrash && dropAim == 0 && trashSlots() > 0) dropTrash = true;
+        // Vor dem /rtp: allen Muell wegwerfen - nicht am Spawn (dort verbietet der Server das Droppen)
+        if (!dropTrash && dropAim == 0 && trashSlots() > 0 && !atSpawn()) dropTrash = true;
         if (dropTrashTick()) return;
         stable = 0;
         rtpSentAt = System.currentTimeMillis();
@@ -1343,7 +1348,7 @@ public class Farmer extends Module {
         }
         boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
         // 3 Plaetze Muell: wegwerfen (hinter sich und schraeg hoch - nicht dahin, wo er weiter abbaut)
-        if (standing && trashSlots() >= TRASH_SLOTS) {
+        if (standing && trashSlots() >= TRASH_SLOTS && !atSpawn()) {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             target = null;
@@ -2033,6 +2038,12 @@ public class Farmer extends Module {
      */
     private boolean dropTrashTick() {
         if (!dropTrash) return false;
+        // Am Spawn nichts droppen (der Server verbietet es) - der Muell fliegt spaeter draussen raus
+        if (atSpawn()) {
+            dropTrash = false;
+            dropAim = 0;
+            return false;
+        }
         // Schraeg nach oben werfen: die Sachen fliegen ein paar Bloecke weit und landen nicht vor seinen Fuessen,
         // wo er sie beim Warten auf den Teleport wieder aufsaugen wuerde (Sand-Drops sammelt er nur ein, wenn es Sand ist)
         if (dropAim == 0) dropYaw = (lane != null ? lane.getPositiveHorizontalDegrees() : mc.player.getYaw()) + 180;
