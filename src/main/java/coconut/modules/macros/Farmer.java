@@ -322,6 +322,9 @@ public class Farmer extends Module {
     /** Holz: der Baum, der gerade gefaellt wird (alle seine Stammbloecke); danach erst die Drops, dann der naechste. */
     private Set<BlockPos> tree;
     private boolean collectTree;
+    /** Holz: unterste Lage des Baums; schon im Stamm gestanden; untere Bloecke sind von nirgends zu erreichen. */
+    private int treeFloor;
+    private boolean treeEntered, treeNoBottomPath;
     private int collectTicks;
     /** Waechter: letzter Stand und wie lange er schon gleich ist; Zeitpunkte der letzten Resets. */
     private BlockPos watchPos;
@@ -713,6 +716,135 @@ public class Farmer extends Module {
             }
         }
         return seen;
+    }
+
+    private void setTree(BlockPos start) {
+        tree = treeOf(start);
+        treeFloor = tree.stream().mapToInt(BlockPos::getY).min().orElse(start.getY());
+        treeEntered = false;
+        treeNoBottomPath = false;
+    }
+
+    /** Holz: der naechste Baum im Umkreis (sein naechster Stamm), mit allem, was dazugehoert. */
+    private void pickTree() {
+        BlockPos feet = mc.player.getBlockPos();
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        for (BlockPos b : sandAround(feet, radius.get())) {
+            double d = b.getSquaredDistance(feet);
+            if (d < bestD) {
+                bestD = d;
+                best = b;
+            }
+        }
+        if (best != null) setTree(best);
+    }
+
+    /** Die unteren beiden Lagen des Baums, die noch stehen. */
+    private List<BlockPos> treeBottoms() {
+        List<BlockPos> out = new ArrayList<>();
+        for (BlockPos b : tree) if (b.getY() <= treeFloor + 1 && farmBlock(mc.world.getBlockState(b)) && !avoid.contains(b)) out.add(b);
+        return out;
+    }
+
+    /**
+     * Holz wie ein Spieler faellen: die unteren beiden Stamm-Bloecke direkt neben einem abbauen (Fuss, dann Kopf),
+     * in das Loch gehen und von dort weiter - bei dicken Staemmen (2x2, 4x4) von Loch zu Loch, bis unten alles weg
+     * ist. Danach im Stamm stehend nach oben (der Rest per Hochbauen unter dem Stamm).
+     * @return true, wenn etwas angefangen wurde
+     */
+    private boolean treeStep() {
+        BlockPos feet = mc.player.getBlockPos();
+        if (tree.contains(feet)) treeEntered = true;
+        List<BlockPos> bottoms = treeBottoms();
+        // 1. Untere Stamm-Bloecke direkt neben einem (was zu sehen ist - meist erst Kopfhoehe, dann Fusshoehe)
+        boolean besideBottom = false;
+        for (int h = 0; h <= 1; h++) {
+            for (Direction d : HORIZONTAL) {
+                BlockPos b = feet.offset(d).up(h);
+                if (!bottoms.contains(b)) continue;
+                besideBottom = true;
+                if (candidate(b, feet) && reachableNow(b)) {
+                    startMining(b);
+                    return true;
+                }
+            }
+        }
+        // Steht schon daneben, ist aber noch nicht gelandet (Schritt, Sprung): erst landen - nicht weglaufen
+        if (besideBottom && !mc.player.isOnGround()) return true;
+        if (!bottoms.isEmpty()) {
+            if (treeNoBottomPath) return false;
+            // 2. Zu einem Platz neben den naechsten unteren Bloecken - am liebsten in ein schon gegrabenes Loch im Stamm
+            Explore ex = explore(feet, radius.get() + 4);
+            BlockPos best = null;
+            int bestCost = Integer.MAX_VALUE;
+            for (BlockPos c : ex.prev().keySet()) {
+                if (c.getY() != treeFloor || c.equals(feet)) continue;
+                boolean next = false;
+                for (Direction d : HORIZONTAL) {
+                    if (bottoms.contains(c.offset(d)) || bottoms.contains(c.offset(d).up(1))) next = true;
+                }
+                if (!next) continue;
+                int cost = ex.cost().getOrDefault(c, Integer.MAX_VALUE / 2) - (tree.contains(c) ? 2 : 0);
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    best = c;
+                }
+            }
+            if (best == null) {
+                treeNoBottomPath = true; // unten nicht hinzukommen - normal weiter (von aussen, hochbauen)
+                return false;
+            }
+            walkTo(ex, best);
+            return true;
+        }
+        // 3. Unten ist alles weg: in den Stamm stellen - von dort geht es nach oben weiter (nur einmal versuchen)
+        if (!treeEntered) {
+            treeEntered = true;
+            Explore ex = explore(feet, radius.get() + 4);
+            BlockPos best = null;
+            int bestCost = Integer.MAX_VALUE;
+            for (BlockPos c : ex.prev().keySet()) {
+                if (!tree.contains(c) || c.getY() != treeFloor) continue;
+                int cost = ex.cost().getOrDefault(c, Integer.MAX_VALUE / 2);
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    best = c;
+                }
+            }
+            if (best != null && !best.equals(feet)) {
+                walkTo(ex, best);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Holz: nach dem Baum steht er oft oben auf seinem Turm (hochgebaut fuer die oberen Staemme). Von dort findet
+     * kein Weg hinunter - also den eigenen Turm Block fuer Block unter sich abbauen, bis er wieder unten ist.
+     * Nur eigene Turmbloecke (Erde, Bruchstein ...), nie Gelaende.
+     * @return true, solange er nach unten graebt
+     */
+    private boolean descendPillar() {
+        BlockPos feet = mc.player.getBlockPos();
+        if (feet.getY() <= treeFloor) return false;
+        BlockPos below = feet.down();
+        if (!PILLAR_BLOCKS.contains(mc.world.getBlockState(below).getBlock().asItem())) return false;
+        if (!mc.player.isOnGround()) return true; // faellt gerade eine Stufe
+        if (!selectShovel()) return false;
+        releaseMovement();
+        head.lookAt(mc.player, Vec3d.ofCenter(below));
+        if (mc.interactionManager.updateBlockBreakingProgress(below, Direction.UP)) mc.player.swingHand(Hand.MAIN_HAND);
+        progress();
+        return true;
+    }
+
+    private void walkTo(Explore ex, BlockPos cell) {
+        buildPath(ex.prev(), cell);
+        pathFor = null;
+        pathItem = null;
+        walkStuck = 0;
     }
 
     /** Steht vom aktuellen Baum noch ein Stamm, der nicht gemieden wird? */
@@ -1224,11 +1356,15 @@ public class Farmer extends Module {
                 collectTicks = TREE_COLLECT_WAIT;
             }
             if (collectTree) {
+                if (descendPillar()) return;
                 if (planToItem()) return;
                 if (--collectTicks > 0) return; // Drops fliegen noch
                 collectTree = false;
                 info("Baum fertig und eingesammelt - naechster.");
             }
+            // Naechster Baum: unten anfangen, ins Loch gehen, von dort weiter
+            if (tree == null) pickTree();
+            if (tree != null && treeStep()) return;
         }
         // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min) - beim Holz erst nach dem Baum
         if (!kind().trees() && looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
@@ -1333,7 +1469,7 @@ public class Farmer extends Module {
                 return;
             }
         }
-        if (kind().trees() && tree == null) tree = treeOf(b);
+        if (kind().trees() && tree == null) setTree(b);
         target = b.toImmutable();
         breakingTicks = 0;
         targetTicks = 0;
@@ -1613,7 +1749,7 @@ public class Farmer extends Module {
         BlockPos start = b.toImmutable();
         seen.add(start);
         queue.add(start);
-        boolean big = false;
+        boolean big = seen.size() >= kind().minCluster(); // Holz: schon ein einzelner Stamm zaehlt
         while (!queue.isEmpty()) {
             BlockPos c = queue.poll();
             for (Direction d : Direction.values()) {
