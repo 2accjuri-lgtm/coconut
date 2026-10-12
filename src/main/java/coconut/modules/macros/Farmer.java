@@ -16,6 +16,7 @@ import coconut.util.player.SlotUtils;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.setting.BoolSetting;
+import coconut.setting.EnumSetting;
 import coconut.setting.IntSetting;
 import coconut.setting.StringSetting;
 import coconut.setting.Setting;
@@ -61,6 +62,7 @@ import net.minecraft.network.packet.s2c.play.EntityDamageS2CPacket;
 import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.TagKey;
 import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.Slot;
@@ -100,6 +102,15 @@ import net.minecraft.world.Heightmap;
  */
 public class Farmer extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+
+    /** Was gefarmt wird. Holz = Eiche, Fichte und Schwarzeiche zusammen. */
+    public enum Crop { Sand, Holz }
+
+    private final Setting<Crop> crop = sgGeneral.add(new EnumSetting.Builder<Crop>()
+        .name("farm")
+        .description("Was gefarmt wird: Sand (mit Schaufel) oder Holz - Eiche, Fichte und Schwarzeiche zusammen (mit Axt).")
+        .defaultValue(Crop.Sand)
+        .build());
 
     private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
         .name("radius")
@@ -147,15 +158,26 @@ public class Farmer extends Module {
 
     private final Setting<String> shovelPrice = sgGeneral.add(new StringSetting.Builder()
         .name("shovel-price")
-        .description("Keine Schaufel mehr: im /ah die billigste mit Effizienz V, Reparatur und Haltbarkeit III kaufen - hoechstens fuer so viel (z. B. 500k, 1m).")
+        .description("Kein Werkzeug mehr (Schaufel bzw. Axt): im /ah das billigste mit Effizienz V, Reparatur und Haltbarkeit III kaufen - hoechstens fuer so viel (z. B. 500k, 1m).")
         .defaultValue("1m")
         .build());
 
-    /** Was gefarmt wird und unter welchem Suchwort es in /order steht. */
-    private static final Block FARM_BLOCK = Blocks.SAND;
-    private static final Item FARM_ITEM = Items.SAND;
-    private static final String ORDER_WORD = "sand";
-    private static final String ORDER_KEY = "minecraft:sand";
+    /**
+     * Eine Farm-Sorte: welche Bloecke/Items, Werkzeug (Tag, Name, /ah-Suche, erlaubte Sorten im /ah), ab wie vielen
+     * zusammenhaengenden Bloecken sich ein Fleck lohnt, wie tief unter der Oberflaeche gesucht wird, ob in Bahnen
+     * abgetragen wird (Sand), ob nachrutschender Stapel nicht an Wasser darf (Sand), und Baeume (Holz): durch Laub
+     * sehen und es weghauen, Stamm auch direkt ueber sich abbauen.
+     */
+    private record Kind(String unit, Set<Block> blocks, Set<Item> items, TagKey<Item> tool, String toolName, String ahQuery,
+                        List<String> ahTools, int minCluster, int surfaceDepth, boolean lanes, boolean fluidSafe, boolean trees) {}
+
+    private static final Kind SAND = new Kind("Sand", Set.of(Blocks.SAND), Set.of(Items.SAND), ItemTags.SHOVELS, "Schaufel",
+        "shovel effi 5 mending unbreaking 3", List.of("minecraft:diamond_shovel#", "minecraft:netherite_shovel#"),
+        16, 8, true, true, false);
+    private static final Kind LOGS = new Kind("Holz", Set.of(Blocks.OAK_LOG, Blocks.SPRUCE_LOG, Blocks.DARK_OAK_LOG),
+        Set.of(Items.OAK_LOG, Items.SPRUCE_LOG, Items.DARK_OAK_LOG), ItemTags.AXES, "Axt",
+        "axe effi 5 mending unbreaking 3", List.of("minecraft:diamond_axe#", "minecraft:netherite_axe#"),
+        1, 24, false, false, true);
 
     private static final int EAT_AT = 14;
     private static final int EAT_TIMEOUT = 80;
@@ -255,8 +277,6 @@ public class Farmer extends Module {
     private static final int SHOP_GAP = 100;
     /** Keine Schaufel: so oft (Ticks) neu im /ah suchen, bis eine da ist. */
     private static final int SHOVEL_RETRY = 600;
-    /** Genau so wird im Auktionshaus gesucht: /ah shovel effi 5 mending unbreaking 3. */
-    private static final String AH_SHOVEL_QUERY = "shovel effi 5 mending unbreaking 3";
     /** So viele freie Plaetze braucht ein Nachkauf - sonst erst den Sand liefern. */
     private static final int SHOP_ROOM = 3;
     /** So weit muss es gehen, damit es als Teleport zaehlt (ohne Weltwechsel). */
@@ -293,6 +313,10 @@ public class Farmer extends Module {
     /** Muell wird gerade weggeworfen; so lange schon dafuer gezielt; wohin geworfen wird (hinter sich). */
     private boolean dropTrash;
     private int dropAim;
+    /** Sorte beim letzten Tick (Wechsel: Merklisten leeren); /order: gerade gelieferte Sorte, die danach. */
+    private Crop lastCrop;
+    private Item orderItem = Items.SAND;
+    private final ArrayDeque<Item> orderQueue = new ArrayDeque<>();
     /** Waechter: letzter Stand und wie lange er schon gleich ist; Zeitpunkte der letzten Resets. */
     private BlockPos watchPos;
     private Phase watchPhase;
@@ -404,8 +428,8 @@ public class Farmer extends Module {
     private long earned;
 
     public Farmer() {
-        super(Categories.Macros, "farmer", "Farmt Sand: /rtp in die normale Welt, Sand mit der Schaufel abbauen, voll per /order sand liefern.",
-            "farm", "sand", "auto farm");
+        super(Categories.Macros, "farmer", "Farmt Sand oder Holz (Eiche, Fichte, Schwarzeiche): /rtp in die normale Welt, mit Schaufel bzw. Axt abbauen, voll per /order liefern.",
+            "farm", "sand", "auto farm", "holz", "logs", "wood");
     }
 
     /** Von Hand aus- bzw. eingeschaltet - dann wird nach einem Server-Wechsel nichts fortgesetzt. */
@@ -458,7 +482,7 @@ public class Farmer extends Module {
         repairSwapSlot = -1;
         swapStage = 0;
         phase = Phase.START;
-        info("Farme Sand - schaue zuerst hier, sonst /rtp.");
+        info("Farme " + kind().unit() + " - schaue zuerst hier, sonst /rtp.");
     }
 
     @Override
@@ -541,6 +565,13 @@ public class Farmer extends Module {
     private void onTick(TickEvent.Post event) {
         if (mc.player == null || mc.world == null || mc.interactionManager == null || mc.getNetworkHandler() == null) return;
         head.update(mc.player);
+        if (crop.get() != lastCrop) {
+            lastCrop = crop.get();
+            patchCache.clear();
+            avoid.clear();
+            fails.clear();
+            lane = null;
+        }
         if (orderCooldown > 0) orderCooldown--;
         if (rtpGap > 0) rtpGap--;
         if (++patchCacheAge >= PATCH_CACHE_TICKS) {
@@ -616,6 +647,43 @@ public class Farmer extends Module {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------ Sorte
+
+    private Kind kind() {
+        return crop.get() == Crop.Holz ? LOGS : SAND;
+    }
+
+    private boolean farmBlock(BlockState st) {
+        return kind().blocks().contains(st.getBlock());
+    }
+
+    private boolean farmItem(ItemStack s) {
+        return kind().items().contains(s.getItem());
+    }
+
+    private int countFarm() {
+        int n = 0;
+        for (Item it : kind().items()) n += countItem(it);
+        return n;
+    }
+
+    private boolean leaves(BlockPos c) {
+        return mc.world.getBlockState(c).isIn(BlockTags.LEAVES);
+    }
+
+    private static String itemPath(Item it) {
+        return Registries.ITEM.getId(it).getPath();
+    }
+
+    /** Suchwort und Schluessel der Sorte, die gerade geliefert wird (oak_log -> "oak log"). */
+    private String orderWord() {
+        return itemPath(orderItem).replace('_', ' ');
+    }
+
+    private String orderKey() {
+        return "minecraft:" + itemPath(orderItem);
     }
 
     // ------------------------------------------------------------------ Waechter
@@ -883,13 +951,13 @@ public class Farmer extends Module {
         }
         int n = countSand();
         if (n < minSand.get()) {
-            startRtp(n == 0 ? "Kein Sand in der Naehe" : "Nur " + n + " Sand in der Naehe");
+            startRtp(n == 0 ? "Kein " + kind().unit() + " in der Naehe" : "Nur " + n + " " + kind().unit() + " in der Naehe");
             return;
         }
         BlockPos p = mc.player.getBlockPos();
-        info("%d Sand bei %d %d %d - baue ab.", n, p.getX(), p.getY(), p.getZ());
+        info("%d " + kind().unit() + " bei %d %d %d - baue ab.", n, p.getX(), p.getY(), p.getZ());
         resetFarm();
-        lastSandCount = countItem(FARM_ITEM);
+        lastSandCount = countFarm();
         phase = Phase.FARM;
     }
 
@@ -919,7 +987,7 @@ public class Farmer extends Module {
         for (int x = feet.getX() - r; x <= feet.getX() + r; x++) {
             for (int z = feet.getZ() - r; z <= feet.getZ() + r; z++) {
                 int top = mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z);
-                for (int y = top - 1; y >= Math.max(bottom, top - 1 - SURFACE_DEPTH); y--) {
+                for (int y = top - 1; y >= Math.max(bottom, top - 1 - kind().surfaceDepth()); y--) {
                     m.set(x, y, z);
                     if (candidate(m, null)) found.add(m.toImmutable());
                 }
@@ -933,7 +1001,7 @@ public class Farmer extends Module {
     }
 
     /** Nur Sand aus zusammenhaengenden Flaechen ab {@link #MIN_CLUSTER} Bloecken - einzelne Bloecke und Flecken lohnen den Weg nicht. */
-    private static List<BlockPos> clusters(Set<BlockPos> found) {
+    private List<BlockPos> clusters(Set<BlockPos> found) {
         List<BlockPos> keep = new ArrayList<>();
         Set<BlockPos> seen = new HashSet<>();
         for (BlockPos start : found) {
@@ -949,7 +1017,7 @@ public class Farmer extends Module {
                     if (found.contains(nb) && seen.add(nb)) queue.add(nb);
                 }
             }
-            if (part.size() >= MIN_CLUSTER) keep.addAll(part);
+            if (part.size() >= kind().minCluster()) keep.addAll(part);
         }
         return keep;
     }
@@ -966,7 +1034,7 @@ public class Farmer extends Module {
             return;
         }
         // Drops zaehlen als Fortschritt
-        int sand = countItem(FARM_ITEM);
+        int sand = countFarm();
         if (sand > lastSandCount) {
             harvested += sand - lastSandCount;
             freshSand();
@@ -978,7 +1046,7 @@ public class Farmer extends Module {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             if (orderCooldown > 0) {
-                if (orderCooldown % 600 == 0) info("Inventar voll - warte auf eine Sand-Order (%d s).", orderCooldown / 20);
+                if (orderCooldown % 600 == 0) info("Inventar voll - warte auf eine " + kind().unit() + "-Order (%d s).", orderCooldown / 20);
                 return;
             }
             startOrder();
@@ -998,9 +1066,9 @@ public class Farmer extends Module {
         }
         // Essen, Flaschen oder Schaufel fehlen: im /shop nachkaufen - braucht Platz, sonst erst den Sand liefern
         if (standing && shopCooldown == 0 && shopNeeded()) {
-            if (freeSlots() < SHOP_ROOM && countItem(FARM_ITEM) > 0) {
+            if (freeSlots() < SHOP_ROOM && countFarm() > 0) {
                 if (orderCooldown == 0) {
-                    info("Zu wenig Platz fuer den Nachkauf - liefere erst den Sand.");
+                    info("Zu wenig Platz fuer den Nachkauf - liefere erst den " + kind().unit() + ".");
                     startOrder();
                     return;
                 }
@@ -1046,7 +1114,7 @@ public class Farmer extends Module {
             spotTicks = 0;
             spotHarvest = harvested;
             if (got < spotMin.get()) {
-                startRtp("In 3 min nur " + got + " Sand (unter " + spotMin.get() + ")");
+                startRtp("In 3 min nur " + got + " " + kind().unit() + " (unter " + spotMin.get() + ")");
                 return;
             }
         }
@@ -1063,7 +1131,7 @@ public class Farmer extends Module {
 
         // Unterwegs (ein Weg wird gelaufen) zaehlt nicht - Festhaengen dort erkennt der Weg selbst
         if (System.currentTimeMillis() - sandAt > RTP_NO_SAND_MS) {
-            startRtp("Seit 1 min kein Sand");
+            startRtp("Seit 1 min kein " + kind().unit());
             return;
         }
         if (System.currentTimeMillis() - progressAt > IDLE_MS) {
@@ -1116,8 +1184,8 @@ public class Farmer extends Module {
         // Viele Drops liegen herum: erst einsammeln (sonst liegen sie in den Gruben und verschwinden nach 5 min)
         if (looseItems(mc.player.getBlockPos()).size() >= COLLECT_AT && planToItem()) return;
         // Bahn: 3 breit in Blickrichtung abtragen, dann einen Schritt vor
-        if (lane == null) lane = bestLane(mc.player.getBlockPos(), null);
-        if (lane != null && laneTurns <= MAX_LANE_TURNS) {
+        if (lane == null && kind().lanes()) lane = bestLane(mc.player.getBlockPos(), null);
+        if (lane != null && kind().lanes() && laneTurns <= MAX_LANE_TURNS) {
             BlockPos next = stripTarget();
             if (next != null) {
                 laneTurns = 0;
@@ -1148,7 +1216,7 @@ public class Farmer extends Module {
         if (planClimb()) return;
         // Weiter weg (doppelter Umkreis) noch viel Sand: hinlaufen statt /rtp
         if (planFar()) return;
-        startRtp(harvested > 0 ? "Hier ist kein erreichbarer Sand mehr" : "Kein erreichbarer Sand");
+        startRtp(harvested > 0 ? "Hier ist kein erreichbarer " + kind().unit() + " mehr" : "Kein erreichbarer " + kind().unit());
     }
 
     /**
@@ -1176,7 +1244,7 @@ public class Farmer extends Module {
         BlockPos feet = mc.player.getBlockPos();
         Direction other = bestLane(feet, old);
         if (other != null) lane = other;
-        info("Seit 10 s kein Sand - nehme ein anderes Ziel.");
+        info("Seit 10 s kein " + kind().unit() + " - nehme ein anderes Ziel.");
     }
 
     /** Fortschritt: die 10 s ohne Sand fangen von vorn an. */
@@ -1236,7 +1304,7 @@ public class Farmer extends Module {
         // Schnee/Gras auf dem Ziel: erst die Decke weg (geht mit der Schaufel sofort)
         BlockHitResult aim = MacroScreens.look(mc);
         if (aim != null && aim.getType() == HitResult.Type.BLOCK && !aim.getBlockPos().equals(target)
-            && aim.getBlockPos().getManhattanDistance(target) == 1 && cover(aim.getBlockPos())) {
+            && (aim.getBlockPos().getManhattanDistance(target) == 1 && cover(aim.getBlockPos()) || kind().trees() && leaves(aim.getBlockPos()))) {
             if (mc.interactionManager.updateBlockBreakingProgress(aim.getBlockPos(), MacroScreens.look(mc).getSide())) mc.player.swingHand(Hand.MAIN_HAND);
             breakingTicks = 0;
             return;
@@ -1264,7 +1332,7 @@ public class Farmer extends Module {
             if (!(mc.world.getBlockState(target.up()).getBlock() instanceof FallingBlock)) mined.add(target);
             target = null;
             // Gleich weiter zum naechsten Block der Bahn - kein leerer Tick dazwischen
-            if (lane != null && path.isEmpty()) {
+            if (lane != null && kind().lanes() && path.isEmpty()) {
                 BlockPos next = stripTarget();
                 if (next != null) {
                     startMining(next);
@@ -1285,7 +1353,7 @@ public class Farmer extends Module {
     }
 
     private boolean stillMinable(BlockPos b) {
-        return mc.world.getBlockState(b).isOf(FARM_BLOCK) && !avoid.contains(b) && safeToMine(b, mc.player.getBlockPos());
+        return farmBlock(mc.world.getBlockState(b)) && !avoid.contains(b) && safeToMine(b, mc.player.getBlockPos());
     }
 
     /**
@@ -1466,7 +1534,7 @@ public class Farmer extends Module {
      * nichts in der eigenen Saeule (unter den Fuessen faellt man, darueber erstickt einen der Fallsand).
      */
     private boolean candidate(BlockPos b, BlockPos stand) {
-        if (!mc.world.getBlockState(b).isOf(FARM_BLOCK) || avoid.contains(b)) return false;
+        if (!farmBlock(mc.world.getBlockState(b)) || avoid.contains(b)) return false;
         // Nur Sand aus einer Flaeche ab MIN_CLUSTER Bloecken - einzelne Bloecke und kleine Flecken sind kein Ziel
         if (!bigPatch(b)) return false;
         return safeToMine(b, stand);
@@ -1489,10 +1557,10 @@ public class Farmer extends Module {
             BlockPos c = queue.poll();
             for (Direction d : Direction.values()) {
                 BlockPos nb = c.offset(d);
-                if (seen.contains(nb) || !mc.world.getBlockState(nb).isOf(FARM_BLOCK)) continue;
+                if (seen.contains(nb) || !farmBlock(mc.world.getBlockState(nb))) continue;
                 seen.add(nb);
                 queue.add(nb);
-                if (seen.size() >= MIN_CLUSTER) {
+                if (seen.size() >= kind().minCluster()) {
                     big = true;
                     break;
                 }
@@ -1504,10 +1572,11 @@ public class Farmer extends Module {
     }
 
     private boolean safeToMine(BlockPos b, BlockPos stand) {
-        if (stand != null && b.getX() == stand.getX() && b.getZ() == stand.getZ()) return false;
+        if (stand != null && b.getX() == stand.getX() && b.getZ() == stand.getZ() && (!kind().trees() || b.getY() < stand.getY())) return false;
         // Hoechstens einen Block unter den Fuessen: so bleibt jede Grube 1 tief - man kommt immer wieder heraus,
         // steht nie auf einer Saeule, und die Drops liegen erreichbar
         if (stand != null && b.getY() < stand.getY() - 1) return false;
+        if (kind().fluidSafe()) {
         // Der Stapel, der nachrutscht, darf nirgends an Wasser oder Lava liegen - sonst laeuft es in die Grube
         BlockPos c = b;
         for (int i = 0; i < 64; i++) {
@@ -1520,6 +1589,7 @@ public class Farmer extends Module {
             if (stand != null && up.getX() == stand.getX() && up.getZ() == stand.getZ()) return false;
             c = up;
         }
+        }
         // Mindestens eine Seite frei - sonst ist er eingeschlossen und nicht zu sehen
         for (Direction d : Direction.values()) {
             BlockPos n = b.offset(d);
@@ -1529,17 +1599,27 @@ public class Farmer extends Module {
     }
 
     private boolean visible(Vec3d eye, BlockPos b) {
-        BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, Vec3d.ofCenter(b), RaycastContext.ShapeType.OUTLINE,
-            RaycastContext.FluidHandling.NONE, mc.player));
-        if (hit.getType() != HitResult.Type.BLOCK) return false;
-        if (hit.getBlockPos().equals(b)) return true;
-        // Schnee (oder Gras, ein toter Busch) liegt direkt auf/an dem Sand: zaehlt als sichtbar - die Decke wird zuerst weggehauen
-        return hit.getBlockPos().getManhattanDistance(b) == 1 && cover(hit.getBlockPos());
+        Vec3d from = eye, to = Vec3d.ofCenter(b);
+        for (int k = 0; k < 6; k++) {
+            BlockHitResult hit = mc.world.raycast(new RaycastContext(from, to, RaycastContext.ShapeType.OUTLINE,
+                RaycastContext.FluidHandling.NONE, mc.player));
+            if (hit.getType() != HitResult.Type.BLOCK) return false;
+            if (hit.getBlockPos().equals(b)) return true;
+            // Schnee (oder Gras, ein toter Busch) liegt direkt auf/an dem Sand: zaehlt als sichtbar - die Decke wird zuerst weggehauen
+            if (hit.getBlockPos().getManhattanDistance(b) == 1 && cover(hit.getBlockPos())) return true;
+            // Holz: Laub davor wird beim Abbau weggehauen - dahinter weiterschauen
+            if (!kind().trees() || !leaves(hit.getBlockPos())) return false;
+            Vec3d step = to.subtract(hit.getPos()).normalize().multiply(0.1);
+            from = hit.getPos();
+            for (int n = 0; n < 20 && BlockPos.ofFloored(from).equals(hit.getBlockPos()); n++) from = from.add(step);
+        }
+        return false;
     }
 
     /** Duenne Decke auf dem Sand, die sofort weggeht: Schnee (nicht der volle Block), Gras, tote Bueschen. */
     private boolean cover(BlockPos c) {
         BlockState st = mc.world.getBlockState(c);
+        if (kind().trees() && st.isIn(BlockTags.LEAVES)) return true;
         return lowSnow(st) || st.isReplaceable() && st.getFluidState().isEmpty() && !(st.getBlock() instanceof FallingBlock);
     }
 
@@ -1596,7 +1676,7 @@ public class Farmer extends Module {
      */
     private boolean trash(PlayerInventory inv, int i) {
         ItemStack s = inv.getStack(i);
-        if (s.isEmpty() || s.isOf(FARM_ITEM) || isShovel(s) || goodFood(s)) return false;
+        if (s.isEmpty() || farmItem(s) || isTool(s) || goodFood(s)) return false;
         if (s.isOf(Items.EXPERIENCE_BOTTLE) || s.isOf(Items.TOTEM_OF_UNDYING)) return false;
         return !(PILLAR_BLOCKS.contains(s.getItem()) && i == pillarStack(inv));
     }
@@ -1669,27 +1749,32 @@ public class Farmer extends Module {
             BlockPos best = null;
             double bestD = Double.MAX_VALUE;
             for (BlockPos c : ex.prev().keySet()) {
-                if (c.getX() == b.getX() && c.getZ() == b.getZ()) continue; // nie unter den Sand selbst
+                if (c.getX() == b.getX() && c.getZ() == b.getZ() && !kind().trees()) continue; // nie unter den Sand selbst (Holz: genau da, wo der Stamm war)
                 double d = Math.hypot(c.getX() - b.getX(), c.getZ() - b.getZ());
                 if (d > 2.5 || d >= bestD || b.getY() - c.getY() > MAX_CLIMB + 1) continue;
-                if (!climbable(c, b.getY() - 1)) continue;
+                if (!climbable(c, climbTo(b))) continue;
                 bestD = d;
                 best = c;
             }
             if (best == null) continue;
-            info("Sand %d Bloecke hoeher - laufe hin und baue mich hoch.", b.getY() - feet.getY());
+            info(kind().unit() + " %d Bloecke hoeher - laufe hin und baue mich hoch.", b.getY() - feet.getY());
             if (best.equals(feet)) {
-                startClimb(b.getY() - 1);
+                startClimb(climbTo(b));
             } else {
                 buildPath(ex.prev(), best);
                 pathFor = null;
                 pathItem = null;
                 walkStuck = 0;
-                climbAfterPath = b.getY() - 1;
+                climbAfterPath = climbTo(b);
             }
             return true;
         }
         return false;
+    }
+
+    /** So hoch hinauf: Sand bis knapp darunter; Holz nur, bis der schwebende Stamm in Reichweite ist (unter ihm hoch). */
+    private int climbTo(BlockPos b) {
+        return kind().trees() ? b.getY() - 3 : b.getY() - 1;
     }
 
     /** Hier laesst sich bis {@code toY} hochbauen: darueber frei, kein Wasser, kein Fallsand ueber dem Kopf. */
@@ -1832,7 +1917,7 @@ public class Farmer extends Module {
 
     /** Darf auf dem Weg weg: Sand, der nirgends an Fluessigkeit grenzt. */
     private boolean diggable(BlockPos c) {
-        return mc.world.getBlockState(c).isOf(FARM_BLOCK) && !avoid.contains(c) && safeToMine(c, null);
+        return farmBlock(mc.world.getBlockState(c)) && !avoid.contains(c) && safeToMine(c, null);
     }
 
     /** Hier kann man stehen: Fuesse und Kopf frei und trocken, fester Boden, nichts Verletzendes daneben. */
@@ -1873,7 +1958,7 @@ public class Farmer extends Module {
         int r = radius.get();
         Box grab = mc.player.getBoundingBox().expand(1, 0.5, 1);
         return mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(r, 6, r),
-            e -> e.getStack().isOf(FARM_ITEM) && !ignoredItems.contains(e.getId()) && e.isOnGround() && !grab.intersects(e.getBoundingBox()));
+            e -> farmItem(e.getStack()) && !ignoredItems.contains(e.getId()) && e.isOnGround() && !grab.intersects(e.getBoundingBox()));
     }
 
     /**
@@ -1974,7 +2059,7 @@ public class Farmer extends Module {
             }
         }
         if (best == null) return false;
-        info("Hier ist der Sand weg - laufe zu %d Sand weiter weg (%d %d %d).", sand.size(), goalSand.getX(), goalSand.getY(), goalSand.getZ());
+        info("Hier ist der " + kind().unit() + " weg - laufe zu %d " + kind().unit() + " weiter weg (%d %d %d).", sand.size(), goalSand.getX(), goalSand.getY(), goalSand.getZ());
         farWalk = true;
         farWalkFrom = feet;
         progress();
@@ -2069,8 +2154,8 @@ public class Farmer extends Module {
 
     // ------------------------------------------------------------------ Schaufel, Essen, Inventar
 
-    private static boolean isShovel(ItemStack s) {
-        return !s.isEmpty() && s.isIn(ItemTags.SHOVELS);
+    private boolean isTool(ItemStack s) {
+        return !s.isEmpty() && s.isIn(kind().tool());
     }
 
     private static int usesLeft(ItemStack s) {
@@ -2088,7 +2173,7 @@ public class Farmer extends Module {
         double bestScore = -1;
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getStack(i);
-            if (!isShovel(s) || usesLeft(s) <= 2) continue; // nicht kaputt machen
+            if (!isTool(s) || usesLeft(s) <= 2) continue; // nicht kaputt machen
             double score = (durability(s) >= repairAt.get() / 100.0 ? 1_000_000 : 0) + Math.min(usesLeft(s), 999_999);
             if (score > bestScore || i == inv.getSelectedSlot() && score == bestScore) {
                 best = i;
@@ -2108,12 +2193,12 @@ public class Farmer extends Module {
                 // Ohne Schaufel wird nicht gefarmt - kaufen, bis eine da ist
                 if (!noShovelTold) {
                     noShovelTold = true;
-                    info("Keine brauchbare Schaufel - kein Farmen ohne, kaufe eine (Versuch alle %d s).", SHOVEL_RETRY / 20);
+                    info("Keine brauchbare " + kind().toolName() + " - kein Farmen ohne, kaufe eine (Versuch alle %d s).", SHOVEL_RETRY / 20);
                 }
                 freshSand();
                 return false;
             }
-            stop("Keine (heile) Schaufel im Inventar.");
+            stop("Keine (heile) " + kind().toolName() + " im Inventar.");
             return false;
         }
         noShovelTold = false;
@@ -2132,7 +2217,7 @@ public class Farmer extends Module {
     private boolean goodShovel() {
         for (int i = 0; i < 36; i++) {
             ItemStack s = mc.player.getInventory().getStack(i);
-            if (isShovel(s) && durability(s) >= repairAt.get() / 100.0) return true;
+            if (isTool(s) && durability(s) >= repairAt.get() / 100.0) return true;
         }
         return false;
     }
@@ -2144,7 +2229,7 @@ public class Farmer extends Module {
         double lowest = 2;
         for (int i = 0; i <= KitEntry.OFFHAND; i++) {
             ItemStack s = mc.player.getInventory().getStack(i);
-            if (!isShovel(s) || durability(s) >= repairAt.get() / 100.0 || !hasMending(s)) continue;
+            if (!isTool(s) || durability(s) >= repairAt.get() / 100.0 || !hasMending(s)) continue;
             if (durability(s) < lowest) {
                 lowest = durability(s);
                 best = i;
@@ -2204,7 +2289,7 @@ public class Farmer extends Module {
         target = null;
         path.clear();
         releaseKeys();
-        info("Repariere die Schaufel mit Erfahrungsflaschen (Schaufel in der Nebenhand).");
+        info("Repariere die " + kind().toolName() + " mit Erfahrungsflaschen (" + kind().toolName() + " in der Nebenhand).");
         phase = Phase.REPAIR;
         timer = REPAIR_TIMEOUT;
         repairSwapSlot = -1;
@@ -2234,10 +2319,10 @@ public class Farmer extends Module {
             swapStage--;
             return;
         }
-        boolean inOffhand = isShovel(mc.player.getOffHandStack());
+        boolean inOffhand = isTool(mc.player.getOffHandStack());
         ItemStack shovel = inOffhand ? mc.player.getOffHandStack() : mc.player.getMainHandStack();
         int xp = findXp();
-        if (!isShovel(shovel) || durability(shovel) >= 0.97 || --timer <= 0 || xp < 0) {
+        if (!isTool(shovel) || durability(shovel) >= 0.97 || --timer <= 0 || xp < 0) {
             if (xp < 0 && !xpEmptyTold) {
                 xpEmptyTold = true;
                 info("Keine Erfahrungsflaschen mehr.");
@@ -2364,16 +2449,16 @@ public class Farmer extends Module {
         shopWares.add("shovel");
         double max = Money.parse(shovelPrice.get());
         if (max <= 0) max = 1_000_000;
-        info("Keine Schaufel mehr - suche im /ah die billigste mit Effizienz V, Reparatur, Haltbarkeit III (bis %s).", Money.format(max));
+        info("Keine " + kind().toolName() + " mehr - suche im /ah die billigste mit Effizienz V, Reparatur, Haltbarkeit III (bis %s).", Money.format(max));
         phase = Phase.SHOP;
         shopRun.start(mc, new KitRun.Plan(List.of(), List.of(), true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), false,
-            List.of(new KitRun.AhWant("Schaufel (Effi V, Reparatur, Haltbarkeit III)", Farmer::goodAhShovel, List.of(AH_SHOVEL_QUERY), 1, max))));
+            List.of(new KitRun.AhWant(kind().toolName() + " (Effi V, Reparatur, Haltbarkeit III)", this::goodAhTool, List.of(kind().ahQuery()), 1, max))));
         if (!shopRun.running()) finishShopping();
     }
 
     /** Diamant- oder Netherite-Schaufel mit mindestens Effizienz V, Reparatur und Haltbarkeit III. */
-    private static boolean goodAhShovel(String key) {
-        if (!key.startsWith("minecraft:diamond_shovel#") && !key.startsWith("minecraft:netherite_shovel#")) return false;
+    private boolean goodAhTool(String key) {
+        if (kind().ahTools().stream().noneMatch(key::startsWith)) return false;
         return key.contains("minecraft:efficiency=5") && key.contains("minecraft:mending=1") && key.contains("minecraft:unbreaking=3");
     }
 
@@ -2389,9 +2474,9 @@ public class Farmer extends Module {
         if (shopWares.contains("shovel") && due("shovel", shopShovelNeeded())) failed.add("shovel");
         if (shopWares.contains("totem") && due("totem", shopTotemNeeded())) failed.add("totem");
         for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : SHOP_RETRY);
-        if (failed.contains("shovel")) info("Keine passende Schaufel gekauft - neuer Versuch in %d s.", SHOVEL_RETRY / 20);
+        if (failed.contains("shovel")) info("Keine passende " + kind().toolName() + " gekauft - neuer Versuch in %d s.", SHOVEL_RETRY / 20);
         else if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
-        lastSandCount = countItem(FARM_ITEM);
+        lastSandCount = countFarm();
         freshSand();
         noShovelTold = false;
         phase = Phase.FARM;
@@ -2489,7 +2574,7 @@ public class Farmer extends Module {
         PlayerInventory inv = mc.player.getInventory();
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getStack(i);
-            if (s.isEmpty() || s.isOf(FARM_ITEM) && s.getCount() < s.getMaxCount()) return false;
+            if (s.isEmpty() || farmItem(s) && s.getCount() < s.getMaxCount()) return false;
         }
         return true;
     }
@@ -2501,11 +2586,15 @@ public class Farmer extends Module {
         releaseKeys();
         target = null;
         path.clear();
-        if (countItem(FARM_ITEM) == 0) {
-            stop("Inventar voll, aber kein Sand darin - mach Platz.");
+        if (countFarm() == 0) {
+            stop("Inventar voll, aber kein " + kind().unit() + " darin - mach Platz.");
             return;
         }
-        info("Inventar voll - liefere %d Sand per /order %s.", countItem(FARM_ITEM), ORDER_WORD);
+        // Jede Sorte einzeln liefern (Holz: Eiche, Fichte, Schwarzeiche) - die groesste Menge zuerst
+        orderQueue.clear();
+        kind().items().stream().filter(it -> countItem(it) > 0).sorted(Comparator.comparingInt(it -> -countItem(it))).forEach(orderQueue::add);
+        orderItem = orderQueue.poll();
+        info("Inventar voll - liefere %d " + kind().unit() + " per /order %s.", countFarm(), orderWord());
         phase = Phase.ORDER;
         deliveries = 0;
         beginOrderCommand();
@@ -2533,7 +2622,7 @@ public class Farmer extends Module {
                 }
                 if (--orderWait > 0) return;
                 lastSync = -1;
-                mc.getNetworkHandler().sendChatCommand("order " + ORDER_WORD);
+                mc.getNetworkHandler().sendChatCommand("order " + orderWord());
                 orderStep = OrderStep.LIST;
                 orderWait = ORDER_TIMEOUT;
             }
@@ -2558,7 +2647,7 @@ public class Farmer extends Module {
                     if (s.isEmpty()) continue;
                     sig.append(i).append(ItemRecognizer.plain(s.getName())).append(';');
                     BuyOrder o = GuiParser.parseOrder(ItemRecognizer.snapshot(i, s), System.currentTimeMillis());
-                    if (o == null || !o.itemKey().equals(ORDER_KEY) || o.remaining() <= 0 || skipOrders.contains(orderId(o))) continue;
+                    if (o == null || !o.itemKey().equals(orderKey()) || o.remaining() <= 0 || skipOrders.contains(orderId(o))) continue;
                     if (best == null || o.unitPrice() > best.unitPrice()) {
                         best = o;
                         bestSlot = i;
@@ -2580,7 +2669,7 @@ public class Farmer extends Module {
                     click(h, SLOT_NEXT);
                     return;
                 }
-                finishOrder(deliveries > 0 ? "Keine weitere Sand-Order" : "Keine offene Sand-Order", NO_ORDER_WAIT);
+                finishOrder(deliveries > 0 ? "Keine weitere " + kind().unit() + "-Order" : "Keine offene " + kind().unit() + "-Order", NO_ORDER_WAIT);
             }
             case DELIVER_MENU -> {
                 ScreenHandler h = freshMenu(9);
@@ -2603,7 +2692,7 @@ public class Farmer extends Module {
                     finishOrder("Lieferung nicht bestaetigbar (kein \"Du lieferst\")", ORDER_ERROR_WAIT);
                     return;
                 }
-                sandBefore = countItem(FARM_ITEM);
+                sandBefore = countItem(orderItem);
                 sandSeen = sandBefore;
                 sandQuiet = 0;
                 deliveredChat = null;
@@ -2613,7 +2702,7 @@ public class Farmer extends Module {
             }
             case RESULT -> {
                 String chat = deliveredChat;
-                int now = countItem(FARM_ITEM);
+                int now = countItem(orderItem);
                 // Erst wenn der Sand aus dem Inventar ist (die Meldung kann vorher kommen) und es sich nicht mehr aendert
                 if (now >= sandBefore) {
                     if (--orderWait <= 0) finishOrder("Keine Lieferung angekommen", ORDER_ERROR_WAIT);
@@ -2640,7 +2729,7 @@ public class Farmer extends Module {
                         if (n > 0) count = n;
                     }
                 }
-                info("%d Sand an %s geliefert (%s/Stk%s).", count, chosen.owner(), Money.format(chosen.unitPrice()), pay);
+                info("%d " + kind().unit() + " an %s geliefert (%s/Stk%s).", count, chosen.owner(), Money.format(chosen.unitPrice()), pay);
                 // Blieb Sand uebrig, ist die Order jetzt voll - beim naechsten Mal ueberspringen. Sonst nahm sie alles und hat noch Platz.
                 if (now > 0) skipOrders.add(orderId(chosen));
                 if (now > 0 && deliveries < MAX_DELIVERIES) {
@@ -2691,6 +2780,14 @@ public class Farmer extends Module {
     }
 
     private void finishOrder(String problem, int cooldown) {
+        // Noch eine Sorte uebrig (Holz): gleich hinterher liefern
+        if (phase == Phase.ORDER && !orderQueue.isEmpty()) {
+            if (problem != null) info("%s (%s).", problem, orderWord());
+            orderItem = orderQueue.poll();
+            deliveries = 0;
+            beginOrderCommand();
+            return;
+        }
         if (mc.currentScreen != null) {
             if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
             else mc.setScreen(null);
@@ -2698,7 +2795,7 @@ public class Farmer extends Module {
         if (problem != null) info("%s - neuer Versuch in %d s.", problem, cooldown / 20);
         if (deliveries > 0 && earned > 0) info("Bisher %s verdient.", Money.format(earned));
         orderCooldown = cooldown;
-        lastSandCount = countItem(FARM_ITEM);
+        lastSandCount = countFarm();
         freshSand();
         closeGuard = CLOSE_GUARD;
         phase = Phase.FARM;
@@ -2726,7 +2823,7 @@ public class Farmer extends Module {
             case DROP -> "drop";
             case SHOP -> "shop";
             case REPAIR -> "repariert";
-            default -> harvested + " Sand";
+            default -> harvested + " " + kind().unit();
         };
     }
 }
