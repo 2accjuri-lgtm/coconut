@@ -15,8 +15,8 @@ public final class SmoothLook {
     private static final double TAU = 0.08;
     private static final double MAX_SPEED = 480;
 
-    private final double tau;
-    private final double maxSpeed;
+    private double tau;
+    private double maxSpeed;
     private Float yaw;
     private Float pitch;
     private long last;
@@ -27,6 +27,12 @@ public final class SmoothLook {
 
     /** Eigenes Tempo: Zeitkonstante (s) und Hoechstgeschwindigkeit (Grad/s). */
     public SmoothLook(double tau, double maxSpeed) {
+        this.tau = tau;
+        this.maxSpeed = maxSpeed;
+    }
+
+    /** Tempo aendern: Zeitkonstante (s) und Hoechstgeschwindigkeit (Grad/s). */
+    public void tempo(double tau, double maxSpeed) {
         this.tau = tau;
         this.maxSpeed = maxSpeed;
     }

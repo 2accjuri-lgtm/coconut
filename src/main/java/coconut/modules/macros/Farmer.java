@@ -611,6 +611,9 @@ public class Farmer extends Module {
     @EventHandler
     private void onTick(TickEvent.Post event) {
         if (mc.player == null || mc.world == null || mc.interactionManager == null || mc.getNetworkHandler() == null) return;
+        // Im Nether (Treppe, Tunnel) ruhiger drehen - beim Sand kommt es auf jeden Tick an
+        if (kind().nether()) head.tempo(0.07, 540);
+        else head.tempo(0.045, 900);
         head.update(mc.player);
         if (crop.get() != lastCrop) {
             lastCrop = crop.get();

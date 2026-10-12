@@ -87,6 +87,12 @@ final class DebrisTunnel {
     private BlockPos target;
     private int targetTicks, blockedTicks;
     private boolean retargeted;
+    /**
+     * So viele Ticks hintereinander liegt das Fadenkreuz schon auf dem Ziel. Abgebaut wird erst ab dem zweiten: dann
+     * hat der Server den Blick schon (er kommt mit dem Bewegungspaket des Ticks) - sonst sieht der Anti-Cheat einen
+     * Abbau mit dem alten Blick und setzt den Block zurueck.
+     */
+    private int aimTicks;
     /** Abbau im Laufen: W bleibt gedrueckt, solange das naechste Feld schon frei ist. */
     private boolean walking;
     /** Weg (Fusshoehe); wofuer: ein Debris oder ein Drop (beides null = Tunnelschritt). */
@@ -563,7 +569,9 @@ final class DebrisTunnel {
         }
         Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
-        if (Math.hypot(dx, dz) > 0.25) head.look((float) Math.toDegrees(Math.atan2(-dx, dz)), 20);
+        // Treppe runter: schon beim Laufen nach unten schauen (dort wird gleich gegraben) - kein Hoch-Runter-Schwenken
+        float pitch = next.getY() < feet.getY() ? 50 : next.getY() > feet.getY() ? 5 : 20;
+        if (Math.hypot(dx, dz) > 0.25) head.look((float) Math.toDegrees(Math.atan2(-dx, dz)), pitch);
         steer(next);
         if (lastPos != null && pos.squaredDistanceTo(lastPos) < 0.0004) {
             if (++walkStuck > WALK_STUCK) dropPath();
@@ -630,6 +638,7 @@ final class DebrisTunnel {
         walking = false;
         targetTicks = 0;
         blockedTicks = 0;
+        aimTicks = 0;
         retargeted = false;
     }
 
@@ -655,24 +664,28 @@ final class DebrisTunnel {
         head.lookAt(mc.player, Vec3d.ofCenter(target));
         BlockHitResult hit = MacroScreens.look(mc);
         if (hit == null || !hit.getBlockPos().equals(target)) {
+            aimTicks = 0;
             if (!head.aligned(mc.player, AIM_TOLERANCE)) return;
-            // Ein Block davor (Kante, Nische): den zuerst - einmal, und nur direkt am Ziel
             BlockPos in = hit == null ? null : hit.getBlockPos().toImmutable();
             // Schaut schon auf einen Block, der ohnehin weg muss: den zuerst (kein Warten aufs genaue Zielen)
             if (in != null && !open(in) && plannedDig(in) && digSafe(in, feet)) {
                 target = in;
                 targetTicks = 0;
+                aimTicks = 1; // liegt schon im Fadenkreuz
                 return;
             }
-            if (in != null && !retargeted && in.getManhattanDistance(target) <= 2 && !open(in) && digSafe(in, feet)) {
+            // Ein Block davor (Kante, Nische): den zuerst - nur beim Debris; beim Graben des Weges nur, was im Weg liegt
+            if (in != null && !retargeted && !plannedDig(target) && in.getManhattanDistance(target) <= 2 && !open(in) && digSafe(in, feet)) {
                 retargeted = true;
                 target = in;
                 targetTicks = 0;
+                aimTicks = 1;
                 return;
             }
             if (++blockedTicks > 20) giveUp(target);
             return;
         }
+        if (++aimTicks < 2) return; // erst muss der Server den Blick haben
         BlockState st = mc.world.getBlockState(target);
         float delta = st.calcBlockBreakingDelta(mc.player, mc.world, target);
         int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 600;
