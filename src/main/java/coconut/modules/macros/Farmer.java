@@ -141,6 +141,15 @@ public class Farmer extends Module {
         .visible(() -> crop.get() != Crop.Debris)
         .build());
 
+    private final Setting<Integer> spotMin = sgGeneral.add(new IntSetting.Builder()
+        .name("sand-per-3min")
+        .description("Sand/Holz: so viel muss an einer Stelle alle 3 Minuten reinkommen - sonst /rtp zur naechsten. 0 = aus.")
+        .defaultValue(64)
+        .range(0, Integer.MAX_VALUE)
+        .sliderRange(0, 640)
+        .visible(() -> crop.get() != Crop.Debris)
+        .build());
+
     private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
         .name("repair-at")
         .description("Schaufel mit Reparatur-Verzauberung reparieren (Erfahrungsflaschen), wenn nur noch so viel Prozent Haltbarkeit uebrig sind.")
@@ -246,6 +255,8 @@ public class Farmer extends Module {
      * Sand nicht, solange er dabei vorankommt.
      */
     private static final long IDLE_MS = 10_000;
+    /** Sand/Holz: an einer Stelle alle 3 min (Ticks beim Farmen) mindestens sand-per-3min - sonst weiter. */
+    private static final int SPOT_TICKS = 3600;
     /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
     private static final int MAX_CLIMB = 8;
     private static final int CLIMB_TIMEOUT = 400;
@@ -425,6 +436,8 @@ public class Farmer extends Module {
     private int climbTicks;
     private int inWater;
     private int harvested;
+    /** Ticks an dieser Stelle (nur beim Farmen gezaehlt) und Ernte zu Beginn des Zeitfensters. */
+    private int spotTicks, spotHarvest;
     private int lastSandCount;
     private boolean noShovelTold, noFoodTold, xpEmptyTold;
     private int foodBefore;
@@ -501,6 +514,8 @@ public class Farmer extends Module {
         watchTicks = 0;
         orderCooldown = 0;
         harvested = 0;
+        spotTicks = 0;
+        spotHarvest = 0;
         earned = 0;
         skipOrders.clear();
         waitAtSpawn = false;
@@ -1030,6 +1045,8 @@ public class Farmer extends Module {
         path.clear();
         if (why != null) info("%s - /rtp.", why);
         phase = Phase.RTP;
+        spotTicks = 0;
+        spotHarvest = harvested;
         timer = 0;
     }
 
@@ -1373,7 +1390,19 @@ public class Farmer extends Module {
             target = null;
             path.clear();
             selectShovel(); // meldet einmal
+            spotTicks = 0; // ohne Werkzeug zaehlt die Uhr nicht
+            spotHarvest = harvested;
             return;
+        }
+        // Sand/Holz: alle 3 min mindestens sand-per-3min - sonst lohnt die Stelle nicht, weiter (Debris ist dafuer zu selten)
+        if (!kind().nether() && ++spotTicks >= SPOT_TICKS) {
+            int got = harvested - spotHarvest;
+            spotTicks = 0;
+            spotHarvest = harvested;
+            if (got < spotMin.get()) {
+                startRtp("In 3 min nur " + got + " " + kind().unit() + " (unter " + spotMin.get() + ")");
+                return;
+            }
         }
         // Ins Wasser gefallen: hochschwimmen, raus - und haengt er zu lange drin, woanders hin
         if (mc.player.isTouchingWater()) {
