@@ -58,7 +58,6 @@ import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
-import net.minecraft.text.Text;
 import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.network.packet.s2c.play.EntityDamageS2CPacket;
@@ -245,7 +244,7 @@ public class Farmer extends Module {
     private static final int STUCK_TICKS = 1800;
     /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
     private static final int CLOSE_GUARD = 60;
-    /** Drei Totems: nach einem Ausloesen liegen sofort die naechsten bereit. */
+    /** Drei Totems im Inventar (dazu eins in der Nebenhand): nach einem Ausloesen liegen sofort die naechsten bereit. */
     private static final int TOTEM_STOCK = 3;
     private static final double TOTEM_MAX_PRICE = 1000;
     private static final int MAX_STEP_DOWN = 3;
@@ -268,6 +267,8 @@ public class Farmer extends Module {
     /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
     private static final int MAX_CLIMB = 8;
     private static final int CLIMB_TIMEOUT = 400;
+    /** Wegsuche: ein Block Hochbauen kostet so viel wie so viele Schritte. */
+    private static final int CLIMB_COST = 5;
     /** Damit wird hochgebaut (vor Sand, der beim Farmen ohnehin reichlich da ist). */
     private static final Set<Item> PILLAR_BLOCKS = Set.of(Items.COBBLESTONE, Items.DIRT, Items.STONE, Items.COBBLED_DEEPSLATE,
         Items.NETHERRACK, Items.SANDSTONE, Items.RED_SANDSTONE, Items.ANDESITE, Items.DIORITE, Items.GRANITE, Items.DEEPSLATE, Items.TUFF);
@@ -326,8 +327,6 @@ public class Farmer extends Module {
      */
     private static final float LOW_HEALTH = 8;
     private static final long MOB_HIT_MS = 10_000;
-    /** So wenig Leben, gerade getroffen und kein Totem in der Nebenhand: sofort ausloggen statt sterben. */
-    private static final float CRITICAL_HEALTH = 6;
     private static final float HEALED = 18;
     private static final int ORDER_ERROR_WAIT = 600;
     private static final int SLOT_FILTER = 49;
@@ -708,14 +707,6 @@ public class Farmer extends Module {
             phase = Phase.SPAWN;
             timer = SPAWN_WAIT;
             spawnSettle = SETTLE_TICKS; // schon am Spawn - nur ankommen lassen
-            return;
-        }
-        // Nie sterben: kaum Leben, gerade getroffen und kein Totem in der Nebenhand -> sofort raus (Auto-Reconnect holt ihn zurueck)
-        if (mc.player.getHealth() <= CRITICAL_HEALTH && mc.player.hurtTime > 0
-            && !mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) && mc.getNetworkHandler() != null) {
-            releaseKeys();
-            warning(String.format(Locale.ROOT, "Nur noch %.0f Leben und kein Totem - logge aus, um nicht zu sterben.", mc.player.getHealth()));
-            mc.getNetworkHandler().getConnection().disconnect(Text.literal("Farmer: fast tot ohne Totem - ausgeloggt."));
             return;
         }
         // Auto Totem immer an (beim Reparieren laesst es die Nebenhand von selbst in Ruhe - holdsOffhand)
@@ -1532,8 +1523,8 @@ public class Farmer extends Module {
         int sand = countFarm();
         if (sand > lastSandCount) {
             harvested += sand - lastSandCount;
+            sandAt = System.currentTimeMillis(); // nur die 30-s-/rtp-Uhr - der Zielwechsel zaehlt den Abbau
             desertWalk = false; // angekommen: es gibt Sand
-            freshSand();
             avoidedHere = 0;
         }
         lastSandCount = sand;
@@ -1857,6 +1848,7 @@ public class Farmer extends Module {
             mc.player.swingHand(Hand.MAIN_HAND);
         }
         if (mc.world.getBlockState(target).isAir()) {
+            progress(); // Zielwechsel richtet sich nach dem Abbau, nicht nach dem Aufsammeln
             if (!(mc.world.getBlockState(target.up()).getBlock() instanceof FallingBlock)) mined.add(target);
             target = null;
             // Gleich weiter zum naechsten Block der Bahn - kein leerer Tick dazwischen
@@ -2029,14 +2021,14 @@ public class Farmer extends Module {
         return true;
     }
 
-    /** Sand in der Bahn voraus: {@link #LANE_AHEAD} Felder weit, 3 breit, vom Boden bis 4 ueber den Fuessen. */
+    /** Sand in der Bahn voraus: {@link #LANE_AHEAD} Felder weit, 3 breit, vom Boden bis 3 ueber den Fuessen (so hoch reicht er). */
     private int laneSand(BlockPos s, Direction d) {
         Direction side = d.rotateYClockwise();
         int n = 0;
         for (int a = 1; a <= LANE_AHEAD; a++) {
             for (int w = -1; w <= 1; w++) {
                 BlockPos col = s.offset(d, a).offset(side, w);
-                for (int h = -1; h <= 4; h++) {
+                for (int h = -1; h <= 3; h++) { // hoeher kommt er vom Boden nicht ran - das waere eine Bahn ohne Ernte
                     if (candidate(col.up(h), null)) n++;
                 }
             }
@@ -2384,6 +2376,24 @@ public class Farmer extends Module {
 
     // ------------------------------------------------------------------ Wege
 
+    /**
+     * Hier laesst sich ein Block hoeher bauen: Fuesse, Kopf und darueber frei, kein Fallsand darueber. (Fester Boden ist
+     * garantiert: Felder kommen entweder vom Laufen - mit Boden - oder vom Hochbauen - auf dem gesetzten Block.)
+     */
+    private boolean pillarStep(BlockPos feet) {
+        if (!free(feet) || !free(feet.up()) || !free(feet.up(2))) return false;
+        return !(mc.world.getBlockState(feet.up(3)).getBlock() instanceof FallingBlock);
+    }
+
+    /** Bloecke zum Hochbauen dabei (normale Bloecke oder Sand). */
+    private boolean hasPillarBlocks() {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            if (PILLAR_BLOCKS.contains(st.getItem()) || st.isOf(Items.SAND) || st.isOf(Items.RED_SAND)) return true;
+        }
+        return false;
+    }
+
     /** Ergebnis der Wegsuche: Vorgaenger und Kosten je Feld (Fusshoehe). */
     private record Explore(Map<BlockPos, BlockPos> prev, Map<BlockPos, Integer> cost) {}
 
@@ -2403,11 +2413,23 @@ public class Farmer extends Module {
         prev.put(start, start);
         cost.put(start, 0);
         queue.add(new long[] {0, start.asLong()});
+        boolean canPillar = hasPillarBlocks();
         while (!queue.isEmpty() && cost.size() < MAX_NODES) {
             long[] top = queue.poll();
             BlockPos cur = BlockPos.fromLong(top[1]);
             int c = cost.get(cur);
             if (top[0] > c) continue;
+            // Hochbauen: Block unter sich setzen, eins hoeher - teuer, nur wenn es zu Fuss nicht geht
+            if (canPillar && cur.getY() < start.getY() + MAX_CLIMB && pillarStep(cur)) {
+                BlockPos n = cur.up();
+                int nc = c + CLIMB_COST;
+                Integer old = cost.get(n);
+                if (old == null || old > nc) {
+                    cost.put(n, nc);
+                    prev.put(n, cur);
+                    queue.add(new long[] {nc, n.asLong()});
+                }
+            }
             for (Direction d : HORIZONTAL) {
                 for (int dy = 1; dy >= -MAX_STEP_DOWN; dy--) {
                     BlockPos n = cur.offset(d).up(dy);
@@ -2622,13 +2644,33 @@ public class Farmer extends Module {
     }
 
     private void followPath() {
-        // Erreichte Felder abhaken
-        while (!path.isEmpty() && reached(path.peekFirst())) path.removeFirst();
+        // Erreichte Felder abhaken (auch hochgebaute: dieselbe Saeule, nicht hoeher als jetzt)
+        BlockPos at = mc.player.getBlockPos();
+        while (!path.isEmpty() && (reached(path.peekFirst()) || mc.player.isOnGround() && path.peekFirst().getX() == at.getX()
+            && path.peekFirst().getZ() == at.getZ() && path.peekFirst().getY() <= at.getY())) path.removeFirst();
         if (path.isEmpty()) {
             releaseMovement();
             return;
         }
         BlockPos next = path.peekFirst();
+        // Hochbau-Feld (in der Luft ueber einer Saeule): erst genau in diese Saeule stellen, dann so hoch hochbauen
+        boolean pillarCell = next.getY() > at.getY() && (next.getY() - at.getY() >= 2 || free(next.down()));
+        if (pillarCell) {
+            BlockPos column = new BlockPos(next.getX(), at.getY(), next.getZ());
+            if (!at.equals(column) || !reached(column)) {
+                path.addFirst(column); // dorthin laufen (gleiche Hoehe), dann geht es hier weiter
+                next = column;
+            } else if (mc.player.isOnGround()) {
+                int topY = next.getY();
+                for (BlockPos c : path) {
+                    if (c.getX() != at.getX() || c.getZ() != at.getZ()) break;
+                    topY = c.getY();
+                }
+                releaseMovement();
+                startClimb(topY);
+                return;
+            }
+        }
         if (farWalk && !mc.player.getBlockPos().equals(farWalkFrom)) {
             farWalkFrom = mc.player.getBlockPos();
             progress();
@@ -2938,10 +2980,10 @@ public class Farmer extends Module {
         return buyInShop.get() && totems() < TOTEM_STOCK;
     }
 
-    /** Totems im Inventar und in der Nebenhand. */
+    /** Totems im Inventar (ohne das in der Nebenhand - das kommt dazu). */
     private int totems() {
         int n = 0;
-        for (int i = 0; i <= KitEntry.OFFHAND; i++) {
+        for (int i = 0; i < 36; i++) {
             ItemStack st = mc.player.getInventory().getStack(i);
             if (st.isOf(Items.TOTEM_OF_UNDYING)) n += st.getCount();
         }
