@@ -147,8 +147,9 @@ public final class GuiParser {
             Matcher m;
             if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = Money.parse(m.group(1));
             else if ((m = DELIVERED.matcher(line)).find()) {
-                delivered = Money.parse(m.group(1));
-                target = Money.parse(m.group(2));
+                // Stueckzahlen: Punkte sind dort Tausendertrenner ("12.345/1.000.000 Geliefert")
+                delivered = Money.parseCount(m.group(1));
+                target = Money.parseCount(m.group(2));
             } else if ((m = TO_COLLECT.matcher(line)).find()) collect = Money.parse(m.group(1));
         }
         if (unitPrice <= 0 || delivered < 0 || target <= 0) return null;
@@ -177,8 +178,9 @@ public final class GuiParser {
             Matcher m;
             if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = Money.parse(m.group(1));
             else if ((m = DELIVERED.matcher(line)).find()) {
-                delivered = Money.parse(m.group(1));
-                target = Money.parse(m.group(2));
+                // Stueckzahlen: Punkte sind dort Tausendertrenner ("12.345/1.000.000 Geliefert")
+                delivered = Money.parseCount(m.group(1));
+                target = Money.parseCount(m.group(2));
             }
         }
 

@@ -39,6 +39,20 @@ class GuiParserTest {
     }
 
     @Test
+    void readsBigOrderWithDotSeparators() {
+        // Grosse Sand-Order: Punkte als Tausendertrenner - frueher unlesbar bzw. 100.000 als 100 gelesen
+        BuyOrder o = GuiParser.parseOrder(Fixtures.orderSlot(0, "minecraft:sand", "Big", "$2", "123.456", "1.000.000"), T0);
+        assertNotNull(o);
+        assertEquals(123_456, o.delivered());
+        assertEquals(1_000_000, o.target());
+
+        BuyOrder p = GuiParser.parseOrder(Fixtures.orderSlot(0, "minecraft:sand", "Big", "$2", "45.231", "100.000"), T0);
+        assertNotNull(p);
+        assertEquals(54_769, p.remaining());
+        assertEquals(1_000_000, Money.parse("$1.000.000"), 1e-9);
+    }
+
+    @Test
     void readsSortAndStackFilter() {
         ParsedPage page = GuiParser.parse(List.of(Fixtures.filterSlot("Niedrigster Preis", "Nur ganze Stacks"),
             Fixtures.listingSlot(0, "minecraft:bamboo", 64, "$4,444", "A", "1h")), T0);

@@ -28,13 +28,35 @@ public final class Money {
         }
         if (multiplier != 1.0) s = s.substring(0, s.length() - 1);
 
-        // Kommas sind Tausendertrenner - der Punkt ist das Komma
+        // Kommas sind Tausendertrenner - der Punkt ist das Komma. Ausser es sind mehrere Punkte (1.000.000):
+        // dann sind auch die Punkte Tausendertrenner (HugoSMP schreibt beides)
         s = s.replace(",", "");
+        if (s.matches("\\d{1,3}(\\.\\d{3}){2,}")) s = s.replace(".", "");
         if (s.isEmpty() || !s.matches("\\d+(\\.\\d+)?")) return -1;
 
         try {
             double value = Double.parseDouble(s) * multiplier;
             return Double.isFinite(value) ? value : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Eine Stueckzahl (immer ganz): Punkte und Kommas sind hier nur Tausendertrenner ({@code 20,000}, {@code 1.000.000},
+     * {@code 100.000}); k/m/b als Abkuerzung. -1, wenn unlesbar.
+     */
+    public static double parseCount(String raw) {
+        if (raw == null) return -1;
+        String s = raw.trim().replace("$", "").replace(" ", "").replace("_", "");
+        if (s.isEmpty()) return -1;
+        char last = Character.toLowerCase(s.charAt(s.length() - 1));
+        // Mit Abkuerzung (1.5k) bleibt der Punkt ein Komma
+        if (last == 'k' || last == 'm' || last == 'b') return parse(s);
+        s = s.replace(",", "").replace(".", "");
+        if (!s.matches("\\d+")) return -1;
+        try {
+            return Double.parseDouble(s);
         } catch (NumberFormatException e) {
             return -1;
         }

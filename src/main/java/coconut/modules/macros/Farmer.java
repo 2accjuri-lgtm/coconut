@@ -15,6 +15,8 @@ import coconut.market.mc.KitRun;
 import coconut.util.player.SlotUtils;
 import coconut.module.Categories;
 import coconut.module.Module;
+import coconut.module.Modules;
+import coconut.modules.combat.AutoTotem;
 import coconut.setting.BoolSetting;
 import coconut.setting.EnumSetting;
 import coconut.setting.IntSetting;
@@ -56,6 +58,7 @@ import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.text.Text;
 import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.network.packet.s2c.play.EntityDamageS2CPacket;
@@ -242,7 +245,8 @@ public class Farmer extends Module {
     private static final int STUCK_TICKS = 1800;
     /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
     private static final int CLOSE_GUARD = 60;
-    private static final int TOTEM_STOCK = 1;
+    /** Drei Totems: nach einem Ausloesen liegen sofort die naechsten bereit. */
+    private static final int TOTEM_STOCK = 3;
     private static final double TOTEM_MAX_PRICE = 1000;
     private static final int MAX_STEP_DOWN = 3;
     /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
@@ -253,9 +257,12 @@ public class Farmer extends Module {
      * So lange (echte Zeit, ms) ohne eingesammelten Sand: anderes Ziel nehmen. Zaehlt immer, auch beim Laufen und
      * Neuplanen - nur auf dem Weg zu weit entferntem Sand nicht, solange er dabei vorankommt.
      */
-    private static final long IDLE_MS = 5_000;
+    private static final long IDLE_MS = 10_000;
     /** So lange ohne Sand/Holz (Zielwechsel zaehlen nicht als Neuanfang): /rtp. */
     private static final long RTP_NO_SAND_MS = 30_000;
+    /** Wueste: so viele der 256 Saeulen eines Chunks muessen Sand an der Oberflaeche haben. */
+    private static final int DESERT_COLUMNS = 128;
+    private static final int VIEW_WAIT = 200;
     /** Sand/Holz: an einer Stelle alle 3 min (Ticks beim Farmen) mindestens sand-per-3min - sonst weiter. */
     private static final int SPOT_TICKS = 3600;
     /** Hochbauen: hoechstens so viele Bloecke, so lange (Ticks). */
@@ -309,10 +316,14 @@ public class Farmer extends Module {
     private static final int ORDER_TIMEOUT = 100;
     private static final int ORDER_PAGES = 3;
     private static final int MAX_DELIVERIES = 8;
-    /** Keine Order gefunden: nach 15 s nochmal (gewartet wird sicher am Spawn); nach einem Fehler so lange (30 s). */
-    private static final int NO_ORDER_WAIT = 300;
+    /** Keine Order gefunden (nach mehreren Versuchen): nach 5 s nochmal; nach einem Fehler so lange (30 s). */
+    private static final int NO_ORDER_WAIT = 100;
+    /** So oft wird die Order-Liste neu geoeffnet, bevor "keine Order" gilt (der Inhalt kommt manchmal spaet). */
+    private static final int ORDER_LIST_TRIES = 3;
     /** So wenig Leben: sofort zum Spawn (dort essen und heilen), erst ab so viel wieder weiter. */
-    private static final float LOW_HEALTH = 10;
+    private static final float LOW_HEALTH = 14;
+    /** So wenig Leben, gerade getroffen und kein Totem in der Nebenhand: sofort ausloggen statt sterben. */
+    private static final float CRITICAL_HEALTH = 6;
     private static final float HEALED = 18;
     private static final int ORDER_ERROR_WAIT = 600;
     private static final int SLOT_FILTER = 49;
@@ -389,6 +400,8 @@ public class Farmer extends Module {
     private Phase eatReturn = Phase.FARM;
     private Phase shopReturn = Phase.FARM;
     private boolean healTold, noShovelSpawnTold;
+    /** Auto Totem hat der Farmer eingeschaltet (beim Ausschalten wieder aus). */
+    private boolean autoTotemByUs;
     private int closeGuard;
 
     // Ein-/Ausschalten, Reconnect
@@ -439,6 +452,13 @@ public class Farmer extends Module {
     private int climbTicks;
     private int inWater;
     private int harvested;
+    /** Wueste in Sichtweite, zu der er gerade laeuft (null = keine); er ist auf dem Weg dorthin; Wuesten ohne Weg. */
+    private BlockPos desertGoal;
+    private boolean desertWalk;
+    private long desertCheckAt;
+    /** Ticks gewartet, bis die Sichtweite geladen ist (vor der Wuestensuche nach dem Ankommen). */
+    private int viewWait;
+    private final List<BlockPos> desertFailed = new ArrayList<>();
     /** Ticks an dieser Stelle (nur beim Farmen gezaehlt) und Ernte zu Beginn des Zeitfensters. */
     private int spotTicks, spotHarvest;
     private int lastSandCount;
@@ -467,6 +487,8 @@ public class Farmer extends Module {
     private int page;
     private String lastPageSig;
     private int deliveries;
+    /** So oft wurde die Order-Liste bei dieser Lieferung schon ohne Treffer geoeffnet. */
+    private int listTries;
     private int sandBefore;
     private int sandSeen;
     private int sandQuiet;
@@ -538,6 +560,12 @@ public class Farmer extends Module {
 
     @Override
     public void onDeactivate() {
+        // Auto Totem wieder aus, wenn der Farmer es eingeschaltet hat - nur beim echten Ausschalten
+        if (manualOff && autoTotemByUs) {
+            AutoTotem at = Modules.get(AutoTotem.class);
+            if (at != null && at.isActive()) at.toggle();
+            autoTotemByUs = false;
+        }
         shopRun.abort(mc, "Farmer aus");
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
@@ -551,6 +579,8 @@ public class Farmer extends Module {
 
     private void resetFarm() {
         debris.reset();
+        desertGoal = null;
+        desertWalk = false;
         tree = null;
         collectTree = false;
         lane = null;
@@ -674,6 +704,38 @@ public class Farmer extends Module {
             phase = Phase.SPAWN;
             timer = SPAWN_WAIT;
             spawnSettle = SETTLE_TICKS; // schon am Spawn - nur ankommen lassen
+            return;
+        }
+        // Nie sterben: kaum Leben, gerade getroffen und kein Totem in der Nebenhand -> sofort raus (Auto-Reconnect holt ihn zurueck)
+        if (mc.player.getHealth() <= CRITICAL_HEALTH && mc.player.hurtTime > 0
+            && !mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) && mc.getNetworkHandler() != null) {
+            releaseKeys();
+            warning(String.format(Locale.ROOT, "Nur noch %.0f Leben und kein Totem - logge aus, um nicht zu sterben.", mc.player.getHealth()));
+            mc.getNetworkHandler().getConnection().disconnect(Text.literal("Farmer: fast tot ohne Totem - ausgeloggt."));
+            return;
+        }
+        // Auto Totem immer an (beim Reparieren laesst es die Nebenhand von selbst in Ruhe - holdsOffhand)
+        AutoTotem autoTotem = Modules.get(AutoTotem.class);
+        if (autoTotem != null && !autoTotem.isActive()) {
+            autoTotem.toggle();
+            autoTotemByUs = true;
+            info("Auto Totem eingeschaltet.");
+        }
+        // In Lava oder brennend: nicht riskieren - zum Spawn
+        if ((mc.player.isInLava() || mc.player.isOnFire() && mc.player.getHealth() <= HEALED) && phase != Phase.SPAWN
+            && phase != Phase.RTP_WAIT && phase != Phase.RTP_MENU && !atSpawn()) {
+            startSpawn(mc.player.isInLava() ? "In Lava" : "Brennt");
+            return;
+        }
+        // Immer ein Totem in der Nebenhand - in jeder Phase, nur beim Reparieren nicht
+        if (phase != Phase.REPAIR && MacroScreens.passive(mc.currentScreen) && equipTotem()) {
+            releaseKeys();
+            return;
+        }
+        // Wenig Leben draussen (nicht nur beim Farmen): zum Spawn, dort heilen
+        if (mc.player.getHealth() <= LOW_HEALTH && (phase == Phase.SCAN || phase == Phase.EAT || phase == Phase.REPAIR
+            || phase == Phase.DROP || phase == Phase.SETTLE)) {
+            startSpawn(String.format(Locale.ROOT, "Nur noch %.0f Leben", mc.player.getHealth()));
             return;
         }
         // Waechter: haengt er irgendwo fest (keine Bewegung, keine neue Phase, nichts im Inventar), alles zuruecksetzen
@@ -1225,6 +1287,18 @@ public class Farmer extends Module {
         }
         int n = countSand();
         if (n < minSand.get()) {
+            // Eine Wueste in Sichtweite: hinlaufen statt /rtp - erst die Sichtweite laden lassen (bis 10 s)
+            if (kind() == SAND) {
+                if (loadedShare() < 0.9 && ++viewWait < VIEW_WAIT) return;
+                viewWait = 0;
+                resetFarm();
+                desertCheckAt = 0;
+                if (planDesert()) {
+                    lastSandCount = countFarm();
+                    phase = Phase.FARM;
+                    return;
+                }
+            }
             startRtp(n == 0 ? "Kein " + kind().unit() + " in der Naehe" : "Nur " + n + " " + kind().unit() + " in der Naehe");
             return;
         }
@@ -1233,6 +1307,128 @@ public class Farmer extends Module {
         resetFarm();
         lastSandCount = countFarm();
         phase = Phase.FARM;
+    }
+
+    /**
+     * Sand: eine Wueste in Sichtweite (geladene Chunks) anlaufen. Wueste = ein Chunk, dessen Oberflaeche zu mindestens
+     * {@link #DESERT_COLUMNS} von 256 Saeulen Sand ist - die naechste ausserhalb des abgesuchten Umkreises. Gelaufen wird
+     * in Etappen ueber die normale Wegsuche (jeweils so nah heran wie moeglich); geht es nicht weiter, gilt diese Wueste
+     * als unerreichbar und die naechste wird genommen.
+     * @return true, wenn ein Weg dorthin laeuft
+     */
+    private boolean planDesert() {
+        if (kind() != SAND) return false;
+        BlockPos feet = mc.player.getBlockPos();
+        if (desertGoal == null) {
+            long now = System.currentTimeMillis();
+            if (now < desertCheckAt) return false;
+            desertCheckAt = now + 5_000;
+            desertGoal = findDesert(feet);
+            if (desertGoal == null) return false;
+            info("Wueste in Sichtweite bei %d %d (%d Bloecke) - laufe hin.", desertGoal.getX(), desertGoal.getZ(), (int) flatDistance(feet, desertGoal));
+            spotTicks = 0;
+            spotHarvest = harvested;
+        }
+        // Angekommen (der Rest ist normales Farmen)
+        if (flatDistance(feet, desertGoal) <= Math.max(8, radius.get() / 2)) {
+            desertGoal = null;
+            desertWalk = false;
+            return false;
+        }
+        Explore ex = explore(feet, radius.get() + 4);
+        BlockPos best = null;
+        double bestD = flatDistance(feet, desertGoal) - 3; // muss spuerbar naeher heranfuehren
+        for (BlockPos c : ex.prev().keySet()) {
+            double d = flatDistance(c, desertGoal);
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        if (best == null) {
+            info("Zur Wueste bei %d %d komme ich nicht - naechste.", desertGoal.getX(), desertGoal.getZ());
+            desertFailed.add(desertGoal);
+            desertGoal = null;
+            desertWalk = false;
+            desertCheckAt = 0;
+            return false;
+        }
+        desertWalk = true;
+        farWalk = true;
+        farWalkFrom = feet;
+        freshSand();
+        buildPath(ex.prev(), best);
+        pathFor = null;
+        pathItem = null;
+        walkStuck = 0;
+        lane = null;
+        return true;
+    }
+
+    /** Die naechste Wueste in den geladenen Chunks ausserhalb des Umkreises (Mitte, Oberflaeche); null = keine. */
+    private BlockPos findDesert(BlockPos feet) {
+        int vd = viewChunks();
+        int pcx = feet.getX() >> 4, pcz = feet.getZ() >> 4;
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        for (int cx = pcx - vd; cx <= pcx + vd; cx++) {
+            for (int cz = pcz - vd; cz <= pcz + vd; cz++) {
+                if (!mc.world.getChunkManager().isChunkLoaded(cx, cz)) continue;
+                int x = (cx << 4) + 8, z = (cz << 4) + 8;
+                BlockPos center = new BlockPos(x, mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z), z);
+                double d = flatDistance(feet, center);
+                if (d <= radius.get() || d >= bestD) continue;
+                boolean failed = false;
+                for (BlockPos f : desertFailed) if (flatDistance(f, center) < 24) failed = true;
+                if (failed || sandColumns(cx, cz) < DESERT_COLUMNS) continue;
+                bestD = d;
+                best = center;
+            }
+        }
+        return best;
+    }
+
+    /** So viele Saeulen dieses Chunks haben Sand an der Oberflaeche (auch unter Kaktus, totem Busch, Schnee). */
+    private int sandColumns(int cx, int cz) {
+        int n = 0;
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int dx = 0; dx < 16; dx++) {
+            for (int dz = 0; dz < 16; dz++) {
+                int x = (cx << 4) + dx, z = (cz << 4) + dz;
+                int top = mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z) - 1;
+                for (int y = top; y >= top - 2; y--) {
+                    m.set(x, y, z);
+                    BlockState st = mc.world.getBlockState(m);
+                    if (st.isOf(Blocks.SAND)) {
+                        n++;
+                        break;
+                    }
+                    if (!st.getCollisionShape(mc.world, m).isEmpty() && !st.isOf(Blocks.CACTUS)) break;
+                }
+            }
+        }
+        return n;
+    }
+
+    /** Sichtweite in Chunks (Einstellung, vom Server gedeckelt). */
+    private int viewChunks() {
+        return Math.max(2, mc.options.getClampedViewDistance());
+    }
+
+    /** Anteil der Chunks in Sichtweite, die schon geladen sind. */
+    private double loadedShare() {
+        int vd = viewChunks(), pcx = mc.player.getBlockX() >> 4, pcz = mc.player.getBlockZ() >> 4, n = 0, all = 0;
+        for (int cx = pcx - vd; cx <= pcx + vd; cx++) {
+            for (int cz = pcz - vd; cz <= pcz + vd; cz++) {
+                all++;
+                if (mc.world.getChunkManager().isChunkLoaded(cx, cz)) n++;
+            }
+        }
+        return all == 0 ? 1 : n / (double) all;
+    }
+
+    private static double flatDistance(BlockPos a, BlockPos b) {
+        return Math.hypot(a.getX() - b.getX(), a.getZ() - b.getZ());
     }
 
     private int countSand() {
@@ -1339,6 +1535,7 @@ public class Farmer extends Module {
         int sand = countFarm();
         if (sand > lastSandCount) {
             harvested += sand - lastSandCount;
+            desertWalk = false; // angekommen: es gibt Sand
             freshSand();
             avoidedHere = 0;
         }
@@ -1348,9 +1545,8 @@ public class Farmer extends Module {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             if (orderCooldown > 0) {
-                // Keine Order: nicht draussen herumstehen (Mobs, Nacht) - am Spawn warten
-                waitAtSpawn = true;
-                startSpawn("Inventar voll, gerade keine " + kind().unit() + "-Order - warte sicher am Spawn");
+                // Kurz warten und hier nochmal versuchen (nicht zum Spawn) - es gibt immer eine Order
+                if (orderCooldown % 100 == 0) info("Inventar voll - suche die " + kind().unit() + "-Order gleich nochmal (%d s).", orderCooldown / 20);
                 return;
             }
             startOrder();
@@ -1396,11 +1592,6 @@ public class Farmer extends Module {
             }
         }
 
-        // Gekauftes Totem in die leere Nebenhand
-        if (standing && equipTotem()) {
-            releaseKeys();
-            return;
-        }
         // Keine Schaufel: nicht farmen (auch kein /rtp) - stehen bleiben, bis der Kauf im /ah klappt
         if (buyInShop.get() && bestShovel() < 0 && !mc.player.isTouchingWater()) {
             mc.interactionManager.cancelBlockBreaking();
@@ -1544,6 +1735,8 @@ public class Farmer extends Module {
         if (planClimb()) return;
         // Weiter weg (doppelter Umkreis) noch viel Sand: hinlaufen statt /rtp
         if (planFar()) return;
+        // Wueste in Sichtweite: hinlaufen statt /rtp
+        if (planDesert()) return;
         // Holz: der Rest dieses Baums ist nicht zu erreichen - liegen lassen, einsammeln, naechster Baum
         if (kind().trees() && tree != null) {
             for (BlockPos b : tree) if (farmBlock(mc.world.getBlockState(b))) avoid.add(b);
@@ -1557,7 +1750,7 @@ public class Farmer extends Module {
     }
 
     /**
-     * Seit 5 s kein Sand ins Inventar: aktuelles Ziel und Weg aufgeben (und meiden), neue Bahn in eine
+     * Seit 10 s kein Sand ins Inventar: aktuelles Ziel und Weg aufgeben (und meiden), neue Bahn in eine
      * andere Richtung - die Suche nimmt dann den naechsten Sand.
      */
     private void switchTarget() {
@@ -1581,15 +1774,15 @@ public class Farmer extends Module {
         BlockPos feet = mc.player.getBlockPos();
         Direction other = bestLane(feet, old);
         if (other != null) lane = other;
-        info("Seit 5 s kein " + kind().unit() + " - nehme ein anderes Ziel.");
+        info("Seit 10 s kein " + kind().unit() + " - nehme ein anderes Ziel.");
     }
 
-    /** Fortschritt: die 5 s ohne Sand fangen von vorn an. */
+    /** Fortschritt: die 10 s ohne Sand fangen von vorn an. */
     private void progress() {
         progressAt = System.currentTimeMillis();
     }
 
-    /** Sand bekommen oder frisch angefangen: beide Uhren von vorn (5 s Zielwechsel, 30 s /rtp). */
+    /** Sand bekommen oder frisch angefangen: beide Uhren von vorn (10 s Zielwechsel, 30 s /rtp). */
     private void freshSand() {
         progress();
         sandAt = progressAt;
@@ -2442,6 +2635,7 @@ public class Farmer extends Module {
         if (farWalk && !mc.player.getBlockPos().equals(farWalkFrom)) {
             farWalkFrom = mc.player.getBlockPos();
             progress();
+            if (desertWalk) sandAt = progressAt; // auf dem Weg zur Wueste: kein /rtp, solange er vorankommt
         }
         // Sand auf dem Weg (die Wegsuche graebt sich durch): erst weg damit, Fuesse zuerst - der Rest rutscht nach
         for (BlockPos c : new BlockPos[] {next, next.up()}) {
@@ -2608,7 +2802,8 @@ public class Farmer extends Module {
             totemWait--;
             return true;
         }
-        if (!mc.player.getOffHandStack().isEmpty()) return false;
+        // Totem schon drin, oder gerade beim Reparieren (dann gehoert die Schaufel in die Nebenhand)
+        if (mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) || phase == Phase.REPAIR) return false;
         int t = -1;
         for (int i = 0; i < 36 && t < 0; i++) if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) t = i;
         if (t < 0) return false;
@@ -2743,9 +2938,17 @@ public class Farmer extends Module {
 
     /** Kein Totem im Inventar und nicht in der Nebenhand? */
     private boolean shopTotemNeeded() {
-        if (!buyInShop.get()) return false;
-        for (int i = 0; i <= KitEntry.OFFHAND; i++) if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) return false;
-        return true;
+        return buyInShop.get() && totems() < TOTEM_STOCK;
+    }
+
+    /** Totems im Inventar und in der Nebenhand. */
+    private int totems() {
+        int n = 0;
+        for (int i = 0; i <= KitEntry.OFFHAND; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            if (st.isOf(Items.TOTEM_OF_UNDYING)) n += st.getCount();
+        }
+        return n;
     }
 
     private void startShopping() {
@@ -2781,7 +2984,7 @@ public class Farmer extends Module {
             names.add("Schaufel");
         }
         if (totem) {
-            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", TOTEM_STOCK, TOTEM_MAX_PRICE));
+            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", Math.max(1, TOTEM_STOCK - totems()), TOTEM_MAX_PRICE));
             names.add("Totem");
         }
         info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
@@ -2945,6 +3148,7 @@ public class Farmer extends Module {
         orderQueue.clear();
         kind().items().stream().filter(it -> countItem(it) > 0).sorted(Comparator.comparingInt(it -> -countItem(it))).forEach(orderQueue::add);
         orderItem = orderQueue.poll();
+        listTries = 0;
         info("Inventar voll - liefere %d " + kind().unit() + " per /order %s.", countFarm(), orderWord());
         phase = Phase.ORDER;
         deliveries = 0;
@@ -3004,6 +3208,20 @@ public class Farmer extends Module {
                         bestSlot = i;
                     }
                 }
+                // Nichts lesbar, aber eine fremde Order mit der Ware liegt da (unbekanntes Format): die nehmen
+                if (best == null) {
+                    for (int i = 0; i < 45; i++) {
+                        ItemStack s = h.getSlot(i).getStack();
+                        if (s.isEmpty() || !orderKey().equals(Registries.ITEM.getId(s.getItem()).toString())) continue;
+                        String name = ItemRecognizer.plain(s.getName()).toLowerCase(Locale.ROOT);
+                        if (!name.startsWith("order von")) continue;
+                        best = new BuyOrder(orderKey(), name, name.substring(9).trim(), 0, 0, 1, System.currentTimeMillis());
+                        bestSlot = i;
+                        info("Order nur am Namen erkannt (Tooltip unlesbar) - liefere trotzdem.");
+                        dumpOrderMenu(h, "fallback");
+                        break;
+                    }
+                }
                 if (best != null) {
                     chosen = best;
                     click(h, bestSlot);
@@ -3020,6 +3238,12 @@ public class Farmer extends Module {
                     click(h, SLOT_NEXT);
                     return;
                 }
+                // Nichts gefunden: Liste neu oeffnen (Inhalt kam evtl. spaet) - erst nach mehreren Versuchen aufgeben
+                if (deliveries == 0 && ++listTries < ORDER_LIST_TRIES) {
+                    beginOrderCommand();
+                    return;
+                }
+                if (deliveries == 0) dumpOrderMenu(h, "keine-order");
                 finishOrder(deliveries > 0 ? "Keine weitere " + kind().unit() + "-Order" : "Keine offene " + kind().unit() + "-Order", NO_ORDER_WAIT);
             }
             case DELIVER_MENU -> {
@@ -3089,6 +3313,28 @@ public class Farmer extends Module {
                 }
                 finishOrder(null, 0);
             }
+        }
+    }
+
+    /**
+     * Mitschnitt der Order-Liste (Namen + Tooltips aller Plaetze) nach coconut/market/gui - damit sich ein unbekanntes
+     * Format spaeter nachvollziehen laesst.
+     */
+    private void dumpOrderMenu(ScreenHandler h, String why) {
+        try {
+            StringBuilder sb = new StringBuilder("/order ").append(orderWord()).append(" - ").append(why).append('\n');
+            for (int i = 0; i < Math.min(54, h.slots.size()); i++) {
+                ItemStack st = h.getSlot(i).getStack();
+                if (st.isEmpty()) continue;
+                var snap = ItemRecognizer.snapshot(i, st);
+                sb.append(i).append(": ").append(snap.itemKey()).append(" x").append(st.getCount()).append(" | ").append(snap.name()).append('\n');
+                for (String l : snap.lore()) sb.append("    ").append(l).append('\n');
+            }
+            java.nio.file.Path dir = Coconut.FOLDER.resolve("market").resolve("gui");
+            java.nio.file.Files.createDirectories(dir);
+            java.nio.file.Files.writeString(dir.resolve("order-" + why + "-" + System.currentTimeMillis() + ".txt"), sb.toString());
+        } catch (Exception ignored) {
+            // nur Hilfe zur Fehlersuche
         }
     }
 
