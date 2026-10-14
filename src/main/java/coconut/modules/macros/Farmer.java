@@ -169,7 +169,7 @@ public class Farmer extends Module {
 
     private final Setting<Boolean> flee = sgGeneral.add(new BoolSetting.Builder()
         .name("flee")
-        .description("Ein anderer Spieler in der Naehe oder von einem Mob getroffen: /spawn, dann per /rtp woanders weiter.")
+        .description("Ein anderer Spieler in der Naehe: /spawn, dann per /rtp woanders weiter.")
         .defaultValue(true)
         .build());
 
@@ -320,8 +320,12 @@ public class Farmer extends Module {
     private static final int NO_ORDER_WAIT = 100;
     /** So oft wird die Order-Liste neu geoeffnet, bevor "keine Order" gilt (der Inhalt kommt manchmal spaet). */
     private static final int ORDER_LIST_TRIES = 3;
-    /** So wenig Leben: sofort zum Spawn (dort essen und heilen), erst ab so viel wieder weiter. */
-    private static final float LOW_HEALTH = 14;
+    /**
+     * Unter so viel Leben und gerade von einem Mob/Spieler getroffen (innerhalb {@link #MOB_HIT_MS}): zum Spawn, dort
+     * heilen bis {@link #HEALED}. Anderer Schaden (Sand, Ersticken, Fall) zaehlt nicht - da rettet notfalls das Totem.
+     */
+    private static final float LOW_HEALTH = 8;
+    private static final long MOB_HIT_MS = 10_000;
     /** So wenig Leben, gerade getroffen und kein Totem in der Nebenhand: sofort ausloggen statt sterben. */
     private static final float CRITICAL_HEALTH = 6;
     private static final float HEALED = 18;
@@ -357,7 +361,7 @@ public class Farmer extends Module {
         }
     });
     /** Von einem Lebewesen getroffen (Paket-Thread setzt, Tick liest); Server-Menue nach dem Liefern noch schliessen. */
-    private volatile boolean hitByEntity;
+    private volatile long entityHitAt;
     /** Muell wird gerade weggeworfen; so lange schon dafuer gezielt; wohin geworfen wird (hinter sich). */
     private boolean dropTrash;
     private int dropAim;
@@ -626,7 +630,7 @@ public class Farmer extends Module {
         // Schaden mit Verursacher (Mob, Pfeil, Spieler) - Fall, Kaktus, Hunger haben keinen
         if (event.packet instanceof EntityDamageS2CPacket dmg && mc.player != null && dmg.entityId() == mc.player.getId()
             && (dmg.sourceCauseId() >= 0 || dmg.sourceDirectId() >= 0)) {
-            hitByEntity = true;
+            entityHitAt = System.currentTimeMillis();
             return;
         }
         if (!(event.packet instanceof GameMessageS2CPacket msg)) return;
@@ -721,19 +725,13 @@ public class Farmer extends Module {
             autoTotemByUs = true;
             info("Auto Totem eingeschaltet.");
         }
-        // In Lava oder brennend: nicht riskieren - zum Spawn
-        if ((mc.player.isInLava() || mc.player.isOnFire() && mc.player.getHealth() <= HEALED) && phase != Phase.SPAWN
-            && phase != Phase.RTP_WAIT && phase != Phase.RTP_MENU && !atSpawn()) {
-            startSpawn(mc.player.isInLava() ? "In Lava" : "Brennt");
-            return;
-        }
         // Immer ein Totem in der Nebenhand - in jeder Phase, nur beim Reparieren nicht
         if (phase != Phase.REPAIR && MacroScreens.passive(mc.currentScreen) && equipTotem()) {
             releaseKeys();
             return;
         }
-        // Wenig Leben draussen (nicht nur beim Farmen): zum Spawn, dort heilen
-        if (mc.player.getHealth() <= LOW_HEALTH && (phase == Phase.SCAN || phase == Phase.EAT || phase == Phase.REPAIR
+        // Wenig Leben durch einen Mob draussen (nicht nur beim Farmen): zum Spawn, dort heilen
+        if (mobDanger() && (phase == Phase.SCAN || phase == Phase.EAT || phase == Phase.REPAIR
             || phase == Phase.DROP || phase == Phase.SETTLE)) {
             startSpawn(String.format(Locale.ROOT, "Nur noch %.0f Leben", mc.player.getHealth()));
             return;
@@ -742,15 +740,13 @@ public class Farmer extends Module {
         if (watchdog()) return;
         // Im Block steckend (Sand drauf gerutscht): erst freigraben - alles andere wartet
         if (phase != Phase.START && digFree()) return;
-        // Spieler in der Naehe oder von einem Mob getroffen: weg hier
+        // Spieler in der Naehe: weg hier
         if (flee.get() && (phase == Phase.FARM || phase == Phase.SCAN || phase == Phase.EAT)) {
             String threat = threat();
             if (threat != null) {
                 startSpawn(threat);
                 return;
             }
-        } else {
-            hitByEntity = false;
         }
 
         switch (phase) {
@@ -1024,12 +1020,13 @@ public class Farmer extends Module {
 
     // ------------------------------------------------------------------ Weg vor Spielern und Mobs
 
-    /** Grund zum Fliehen: ein anderer echter Spieler (steht in der Tab-Liste) in der Naehe, oder Treffer durch ein Wesen. */
+    /** Unter {@link #LOW_HEALTH} Leben und gerade von einem Mob/Spieler getroffen? */
+    private boolean mobDanger() {
+        return mc.player.getHealth() < LOW_HEALTH && System.currentTimeMillis() - entityHitAt < MOB_HIT_MS && !atSpawn();
+    }
+
+    /** Grund zum Fliehen: ein anderer echter Spieler (steht in der Tab-Liste) in der Naehe. */
     private String threat() {
-        if (hitByEntity) {
-            hitByEntity = false;
-            return "Von einem Mob/Spieler getroffen";
-        }
         // Am Spawn (nach der Flucht dorthin) sind immer Spieler - erst wieder zaehlen, wenn er weg ist
         if (spawnWorld != null) {
             if (mc.world == spawnWorld && mc.player.getEntityPos().distanceTo(spawnPos) < 150) return null;
@@ -1526,8 +1523,8 @@ public class Farmer extends Module {
             startRtp(wrongWorld());
             return;
         }
-        // Wenig Leben (Mobs, Fall, Ersticken): nicht riskieren - zum Spawn, dort heilen
-        if (mc.player.getHealth() <= LOW_HEALTH) {
+        // Wenig Leben durch einen Mob: nicht riskieren - zum Spawn, dort heilen
+        if (mobDanger()) {
             startSpawn(String.format(Locale.ROOT, "Nur noch %.0f Leben", mc.player.getHealth()));
             return;
         }
