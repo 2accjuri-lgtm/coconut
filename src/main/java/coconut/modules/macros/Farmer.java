@@ -458,6 +458,8 @@ public class Farmer extends Module {
     /** Wueste in Sichtweite, zu der er gerade laeuft (null = keine); er ist auf dem Weg dorthin; Wuesten ohne Weg. */
     private BlockPos desertGoal;
     private boolean desertWalk;
+    /** Naechster Abstand zur Wueste auf diesem Weg - nur wer naeher kommt, haelt die Uhren an. */
+    private double desertBest;
     private long desertCheckAt;
     /** Ticks gewartet, bis die Sichtweite geladen ist (vor der Wuestensuche nach dem Ankommen). */
     private int viewWait;
@@ -1341,10 +1343,17 @@ public class Farmer extends Module {
             desertCheckAt = 0;
             return false;
         }
+        // Neuer Weg dorthin (oder nach Sand unterwegs weiter): ab hier messen. Weitere Etappen setzen die Uhren
+        // nicht zurueck - das tut nur desertProgress(), wenn er wirklich naeher kommt.
+        if (!desertWalk) {
+            desertBest = flatDistance(feet, desertGoal);
+            freshSand();
+            spotTicks = 0;
+            spotHarvest = harvested;
+        }
         desertWalk = true;
         farWalk = true;
         farWalkFrom = feet;
-        freshSand();
         buildPath(ex.prev(), best);
         pathFor = null;
         pathItem = null;
@@ -1528,6 +1537,7 @@ public class Farmer extends Module {
             avoidedHere = 0;
         }
         lastSandCount = sand;
+        desertProgress();
 
         if (inventoryFull()) {
             mc.interactionManager.cancelBlockBreaking();
@@ -1542,7 +1552,7 @@ public class Farmer extends Module {
         }
         boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
         // 3 Plaetze Muell: wegwerfen (hinter sich und schraeg hoch - nicht dahin, wo er weiter abbaut)
-        if (standing && trashSlots() >= TRASH_SLOTS && !atSpawn()) {
+        if (standing && (trashSlots() >= TRASH_SLOTS || extraTotems()) && !atSpawn()) {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             target = null;
@@ -1763,6 +1773,22 @@ public class Farmer extends Module {
         Direction other = bestLane(feet, old);
         if (other != null) lane = other;
         info("Seit 10 s kein " + kind().unit() + " - nehme ein anderes Ziel.");
+    }
+
+    /**
+     * Auf dem Weg zur Wueste: jeder Block naeher heran zaehlt wie Sand - die 30-s-/rtp-Uhr, der 10-s-Zielwechsel und
+     * das 3-min-Fenster fangen von vorn an. Haengt er fest oder laeuft im Kreis, kommt er nicht naeher und die Uhren
+     * laufen normal ab.
+     */
+    private void desertProgress() {
+        if (!desertWalk || desertGoal == null) return;
+        double d = flatDistance(mc.player.getBlockPos(), desertGoal);
+        if (d < desertBest - 1) {
+            desertBest = d;
+            freshSand();
+            spotTicks = 0;
+            spotHarvest = harvested;
+        }
     }
 
     /** Fortschritt: die 10 s ohne Sand fangen von vorn an. */
@@ -2199,8 +2225,22 @@ public class Farmer extends Module {
     private boolean trash(PlayerInventory inv, int i) {
         ItemStack s = inv.getStack(i);
         if (s.isEmpty() || farmItem(s) || isTool(s) || goodFood(s)) return false;
-        if (s.isOf(Items.EXPERIENCE_BOTTLE) || s.isOf(Items.TOTEM_OF_UNDYING)) return false;
+        // Totems: nur TOTEM_STOCK im Inventar behalten (dazu das in der Nebenhand) - mehr nimmt dem Sand den Platz
+        if (s.isOf(Items.TOTEM_OF_UNDYING)) return !keptTotem(inv, i);
+        if (s.isOf(Items.EXPERIENCE_BOTTLE)) return false;
         return !(PILLAR_BLOCKS.contains(s.getItem()) && i == pillarStack(inv));
+    }
+
+    /** Gehoert das Totem auf Platz {@code i} zu den ersten {@link #TOTEM_STOCK} im Inventar (Schnellleiste zuerst)? */
+    private static boolean keptTotem(PlayerInventory inv, int i) {
+        int before = 0;
+        for (int j = 0; j < i; j++) if (inv.getStack(j).isOf(Items.TOTEM_OF_UNDYING)) before += inv.getStack(j).getCount();
+        return before < TOTEM_STOCK;
+    }
+
+    /** Mehr Totems im Inventar als erlaubt? */
+    private boolean extraTotems() {
+        return totems() > TOTEM_STOCK;
     }
 
     /** Der groesste Stapel Bloecke zum Hochbauen - der bleibt. -1 = keiner. */
@@ -2671,10 +2711,10 @@ public class Farmer extends Module {
                 return;
             }
         }
-        if (farWalk && !mc.player.getBlockPos().equals(farWalkFrom)) {
+        // Zur Wueste zaehlt nur echtes Naeherkommen (desertProgress) - sonst hielte Im-Kreis-Laufen die Uhren an
+        if (farWalk && !desertWalk && !mc.player.getBlockPos().equals(farWalkFrom)) {
             farWalkFrom = mc.player.getBlockPos();
             progress();
-            if (desertWalk) sandAt = progressAt; // auf dem Weg zur Wueste: kein /rtp, solange er vorankommt
         }
         // Sand auf dem Weg (die Wegsuche graebt sich durch): erst weg damit, Fuesse zuerst - der Rest rutscht nach
         for (BlockPos c : new BlockPos[] {next, next.up()}) {
