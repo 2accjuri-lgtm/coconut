@@ -129,7 +129,7 @@ public class Farmer extends Module {
     private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
         .name("radius")
         .description("So weit (Bloecke) sucht er Sand und laeuft fuer den Abbau - auch auf Duenen und Haengen ueber oder unter ihm.")
-        .defaultValue(24)
+        .defaultValue(64)
         .range(8, 64)
         .sliderRange(8, 64)
         .build());
@@ -137,7 +137,7 @@ public class Farmer extends Module {
     private final Setting<Integer> minSand = sgGeneral.add(new IntSetting.Builder()
         .name("min-sand")
         .description("Weniger sicherer Sand im Umkreis: gar nicht erst anfangen, gleich das naechste /rtp.")
-        .defaultValue(30)
+        .defaultValue(1000)
         .range(1, Integer.MAX_VALUE)
         .sliderRange(1, 1000)
         .visible(() -> crop.get() != Crop.Debris)
