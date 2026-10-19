@@ -105,10 +105,13 @@ final class DebrisTunnel {
     private static final long ITEM_RETRY_MS = 5_000;
     /** Block ging nach einem Versuch nicht kaputt: so lange Pause (0,7 s), dann nochmal - danach andere Richtung. */
     private static final int RETRY_PAUSE = 14;
-    /** Gute Gegend: so viele Bloecke zu jeder Seite des Tunnels muessen fest sein (kein Hohlraum, keine alten Gaenge). */
-    private static final int SIDE_CLEAR = 3;
-    /** ... und so viel davon Netherrack, Basalt oder Blackstone (grosse, zusammenhaengende Gesteinsflaeche). */
-    private static final double GOOD_SHARE = 0.6;
+    /**
+     * Gute Gegend (wird bevorzugt, ist aber keine Pflicht - der HugoSMP-Nether ist ueberall zersprengt): so viele
+     * Bloecke zu jeder Seite des Tunnels fest (kein Hohlraum, kein alter Gang) ...
+     */
+    private static final int SIDE_CLEAR = 1;
+    /** ... und so viel davon Netherrack, Basalt oder Blackstone. */
+    private static final double GOOD_SHARE = 0.5;
     private static final Set<net.minecraft.block.Block> GOOD_ROCK = Set.of(Blocks.NETHERRACK, Blocks.BASALT, Blocks.SMOOTH_BASALT,
         Blocks.BLACKSTONE, Blocks.GILDED_BLACKSTONE, Blocks.NETHER_QUARTZ_ORE, Blocks.NETHER_GOLD_ORE, Blocks.ANCIENT_DEBRIS);
 
@@ -493,7 +496,7 @@ final class DebrisTunnel {
      * Rundherum ist alles gesehen: das naechste Feld auf Tunnelhoehe suchen, das noch genug Neues zeigt (Ring um Ring
      * nach aussen, bis {@link #FRONTIER_RANGE}), und dorthin graben - statt neben alten Gaengen herzulaufen.
      */
-    private boolean goToFrontier(BlockPos feet, int tunnelY) {
+    private boolean goToFrontier(BlockPos feet, int tunnelY, boolean strict) {
         for (int r = LANE_GAP; r <= FRONTIER_RANGE; r += 2) {
             Set<BlockPos> goals = new LinkedHashSet<>();
             BlockPos nearest = null;
@@ -502,7 +505,7 @@ final class DebrisTunnel {
                 for (int dz = -r; dz <= r; dz++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
                     BlockPos c = new BlockPos(feet.getX() + dx, tunnelY, feet.getZ() + dz);
-                    if (walked.contains(c) || triedNear(c) || gain(c) < MIN_GAIN || !laneStarts(c)) continue;
+                    if (walked.contains(c) || triedNear(c) || gain(c) < MIN_GAIN || !laneStarts(c, strict)) continue;
                     goals.add(c);
                     double d = c.getSquaredDistance(feet);
                     if (d < nearestD) {
@@ -528,8 +531,8 @@ final class DebrisTunnel {
     }
 
     /** Von hier aus laesst sich ein neuer Streifen graben (eine Richtung zeigt genug Neues) - kein Rest zwischen Streifen. */
-    private boolean laneStarts(BlockPos c) {
-        for (Direction d : HORIZONTAL) if (lookGain(c, d) >= MIN_LOOK_GAIN && goodArea(c, d)) return true;
+    private boolean laneStarts(BlockPos c, boolean strict) {
+        for (Direction d : HORIZONTAL) if (lookGain(c, d) >= MIN_LOOK_GAIN && (!strict || goodArea(c, d))) return true;
         return false;
     }
 
@@ -662,14 +665,20 @@ final class DebrisTunnel {
             }
             Direction best = null;
             int bestGain = -1, bestRaw = 0;
-            for (Direction d : order) {
-                if (!canStep(feet, d) || !goodArea(feet, d)) continue;
-                int raw = lookGain(feet, d);
-                int g = raw + (d == lane ? 8 : 0); // geradeaus (bzw. nach dem Versetzen die Gegenrichtung) bevorzugt
-                if (g > bestGain) {
-                    bestGain = g;
-                    bestRaw = raw;
-                    best = d;
+            // Erst nur Richtungen in guter Gegend; gibt es keine, jede (nicht gleich /rtp)
+            for (int strict = 1; strict >= 0 && (best == null || bestRaw < MIN_LOOK_GAIN); strict--) {
+                best = null;
+                bestGain = -1;
+                bestRaw = 0;
+                for (Direction d : order) {
+                    if (!canStep(feet, d) || strict == 1 && !goodArea(feet, d)) continue;
+                    int raw = lookGain(feet, d);
+                    int g = raw + (d == lane ? 8 : 0); // geradeaus (bzw. nach dem Versetzen die Gegenrichtung) bevorzugt
+                    if (g > bestGain) {
+                        bestGain = g;
+                        bestRaw = raw;
+                        best = d;
+                    }
                 }
             }
             if (best != null && bestRaw >= MIN_LOOK_GAIN) {
@@ -682,7 +691,7 @@ final class DebrisTunnel {
             Direction side = null;
             int sideGain = 0;
             for (Direction s2 : new Direction[] {lane.rotateYClockwise(), lane.rotateYCounterclockwise()}) {
-                if (!canStep(feet, s2) || !goodArea(feet.offset(s2, LANE_GAP).offset(lane), lane.getOpposite())) continue;
+                if (!canStep(feet, s2)) continue;
                 // Lohnt der neue Streifen dort (in Gegenrichtung)?
                 int g = lookGain(feet.offset(s2, LANE_GAP).offset(lane), lane.getOpposite());
                 if (g > sideGain) {
@@ -698,10 +707,8 @@ final class DebrisTunnel {
                 shiftLeft--;
                 return null;
             }
-            // Auch daneben schon gesehen: weiter weg neues Gestein suchen
-            if (goToFrontier(feet, tunnelY)) return null;
-            // Nirgends grosses, festes Gestein mit Abstand zu Hohlraeumen und alten Gaengen: woanders hin
-            return "Keine gute Gegend zum Abbauen (Netherrack/Basalt/Blackstone mit 3 Abstand zu Luft)";
+            // Auch daneben schon gesehen: weiter weg neues Gestein suchen (erst gute Gegend, dann jede)
+            if (goToFrontier(feet, tunnelY, true) || goToFrontier(feet, tunnelY, false)) return null;
         }
         int[] heights = dy == 0 ? new int[] {0} : new int[] {dy, 0};
         for (int pass = 0; pass < 2; pass++) {

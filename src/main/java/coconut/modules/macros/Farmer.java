@@ -3141,8 +3141,10 @@ public class Farmer extends Module {
         }
         if (totem) {
             // Totems stapeln nicht: hoechstens so viele, wie Platz ist (einer bleibt frei)
-            int want = Math.max(1, Math.min(totemStock() - totems(), freeSlots() - 1));
-            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", want, TOTEM_MAX_PRICE));
+            // Der Einkauf will die Gesamtmenge (er zaehlt, was schon da ist - auch die Nebenhand): vorhanden + was fehlt
+            int have = totems() + (mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) ? 1 : 0);
+            int buy = Math.max(1, Math.min(totemStock() - totems(), freeSlots() - 1));
+            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", have + buy, TOTEM_MAX_PRICE));
             names.add("Totem");
         }
         info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
