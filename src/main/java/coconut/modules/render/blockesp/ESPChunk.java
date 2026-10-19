@@ -83,7 +83,15 @@ public class ESPChunk {
 
     public void render(Render3DEvent event) {
         if (this.blocks != null) {
+            // Debris-Farmer laeuft: nur bis 20 Bloecke - weiter weg zeigt der Anti-ESP ohnehin falsche Bloecke
+            int limit = coconut.modules.macros.Farmer.espLimit();
+            double max = limit > 0 ? (double) limit * limit : Double.MAX_VALUE;
+            net.minecraft.util.math.Vec3d p = Coconut.mc.player.getEntityPos();
             for (ESPBlock block : this.blocks.values()) {
+                if (limit > 0) {
+                    double dx = block.x + 0.5 - p.x, dy = block.y + 0.5 - p.y, dz = block.z + 0.5 - p.z;
+                    if (dx * dx + dy * dy + dz * dz > max) continue;
+                }
                 block.render(event);
             }
         }

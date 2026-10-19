@@ -246,6 +246,19 @@ public class Farmer extends Module {
     private static final int CLOSE_GUARD = 60;
     /** Drei Totems im Inventar (dazu eins in der Nebenhand): nach einem Ausloesen liegen sofort die naechsten bereit. */
     private static final int TOTEM_STOCK = 3;
+    /** Debris: mindestens so viele Totems im Inventar (Nether - Lava, Piglins, Stuerze); fehlen welche, nachkaufen. */
+    private static final int DEBRIS_TOTEMS = 15;
+    /** Debris: ab so vielen Stueck an die hoechste Order liefern. */
+    private static final int DEBRIS_DELIVER = 10;
+    /** Debris: Block ESP nur bis so weit (Bloecke). */
+    private static final int DEBRIS_ESP = 20;
+    /** So viele Totems in so kurzer Zeit: weg hier (/rtp), bevor das letzte faellt. */
+    private static final int POP_LIMIT = 3;
+    private static final long POP_WINDOW_MS = 20_000;
+    /** Debris: spaetestens nach so langer Zeit ohne /rtp woanders hin (30 min). */
+    private static final long DEBRIS_RTP_MS = 30 * 60_000L;
+    /** Debris-Drops liegen noch: so lange (Ticks) wird ein /rtp aufgeschoben, um sie aufzuheben. */
+    private static final int PICKUP_DELAY = 400;
     private static final double TOTEM_MAX_PRICE = 1000;
     private static final int MAX_STEP_DOWN = 3;
     /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
@@ -405,6 +418,10 @@ public class Farmer extends Module {
     private boolean healTold, noShovelSpawnTold;
     /** Auto Totem hat der Farmer eingeschaltet (beim Ausschalten wieder aus). */
     private boolean autoTotemByUs;
+    /** Eigene Totem-Pops (Zeitpunkte, Paket-Thread schreibt); wann zuletzt per /rtp angekommen; Aufschub fuers Einsammeln. */
+    private final java.util.concurrent.ConcurrentLinkedDeque<Long> pops = new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private long lastRtpAt;
+    private int pickupDelay;
     private int closeGuard;
 
     // Ein-/Ausschalten, Reconnect
@@ -548,6 +565,9 @@ public class Farmer extends Module {
         spotHarvest = 0;
         earned = 0;
         skipOrders.clear();
+        pops.clear();
+        lastRtpAt = System.currentTimeMillis();
+        pickupDelay = 0;
         waitAtSpawn = false;
         eatReturn = Phase.FARM;
         shopReturn = Phase.FARM;
@@ -634,6 +654,12 @@ public class Farmer extends Module {
             entityHitAt = System.currentTimeMillis();
             return;
         }
+        // Eigener Totem-Pop (Status 35)
+        if (event.packet instanceof net.minecraft.network.packet.s2c.play.EntityStatusS2CPacket st && st.getStatus() == 35
+            && mc.player != null && mc.world != null && st.getEntity(mc.world) == mc.player) {
+            pops.add(System.currentTimeMillis());
+            return;
+        }
         if (!(event.packet instanceof GameMessageS2CPacket msg)) return;
         String text = msg.content().getString();
         // Antwort des Servers (Aktionsleiste oder [HugoSMP]-Meldung) - z. B. warum /rtp nicht teleportiert
@@ -718,6 +744,20 @@ public class Farmer extends Module {
             autoTotemByUs = true;
             info("Auto Totem eingeschaltet.");
         }
+        // Auto Totem auf "always" - Totem dauerhaft in der Nebenhand, nicht erst bei wenig Leben
+        if (autoTotem != null) {
+            @SuppressWarnings("unchecked")
+            Setting<Boolean> always = (Setting<Boolean>) autoTotem.settings.get("always");
+            if (always != null && !always.get()) always.set(true);
+        }
+        // 3 Totems in 20 s: hier stirbt er gleich - weg (nicht am Spawn, nicht schon unterwegs)
+        long nowMs = System.currentTimeMillis();
+        while (!pops.isEmpty() && nowMs - pops.peekFirst() > POP_WINDOW_MS) pops.pollFirst();
+        if (pops.size() >= POP_LIMIT && phase != Phase.RTP && phase != Phase.RTP_MENU && phase != Phase.RTP_WAIT && !atSpawn()) {
+            pops.clear();
+            startRtp(POP_LIMIT + " Totems in 20 s");
+            return;
+        }
         // Immer ein Totem in der Nebenhand - in jeder Phase, nur beim Reparieren nicht
         if (phase != Phase.REPAIR && MacroScreens.passive(mc.currentScreen) && equipTotem()) {
             releaseKeys();
@@ -737,7 +777,8 @@ public class Farmer extends Module {
         if (flee.get() && (phase == Phase.FARM || phase == Phase.SCAN || phase == Phase.EAT)) {
             String threat = threat();
             if (threat != null) {
-                startSpawn(threat);
+                if (kind().nether()) startRtp(threat); // Debris: Spieler gesehen = sofort woanders hin
+                else startSpawn(threat);
                 return;
             }
         }
@@ -1250,6 +1291,7 @@ public class Farmer extends Module {
         if (!mc.player.isOnGround() && !mc.player.isTouchingWater()) return;
         if (--timer > 0) return;
         rtpFails = 0;
+        lastRtpAt = System.currentTimeMillis();
         resetFarm();
         phase = Phase.SCAN;
     }
@@ -1624,8 +1666,32 @@ public class Farmer extends Module {
 
         // Debris: Tunnel im Nether - eigene Logik (Anti-ESP, Lava, gesprengte Gegend)
         if (kind().nether()) {
+            // Ab 10 Debris an die hoechste Order liefern
+            if (countFarm() >= DEBRIS_DELIVER && orderCooldown == 0 && standing) {
+                mc.interactionManager.cancelBlockBreaking();
+                releaseKeys();
+                info("%d Debris dabei - liefere an die hoechste Order.", countFarm());
+                startOrder();
+                return;
+            }
+            // 30 min ohne /rtp: woanders weiter
+            if (System.currentTimeMillis() - lastRtpAt > DEBRIS_RTP_MS) {
+                startRtp("30 min ohne /rtp");
+                return;
+            }
             String why = debris.tick(debrisY.get(), radius.get());
-            if (why != null) startRtp(why);
+            if (why != null) {
+                // Erst liegende Debris-Drops aufheben, dann woanders hin
+                if (debris.looseDebris() && ++pickupDelay < PICKUP_DELAY) {
+                    if (pickupDelay == 1) info("%s - hebe erst das Debris auf.", why);
+                    debris.collectOnly();
+                    return;
+                }
+                pickupDelay = 0;
+                startRtp(why);
+            } else {
+                pickupDelay = 0;
+            }
             return;
         }
 
@@ -2225,22 +2291,22 @@ public class Farmer extends Module {
     private boolean trash(PlayerInventory inv, int i) {
         ItemStack s = inv.getStack(i);
         if (s.isEmpty() || farmItem(s) || isTool(s) || goodFood(s)) return false;
-        // Totems: nur TOTEM_STOCK im Inventar behalten (dazu das in der Nebenhand) - mehr nimmt dem Sand den Platz
-        if (s.isOf(Items.TOTEM_OF_UNDYING)) return !keptTotem(inv, i);
+        // Totems: nur so viele im Inventar behalten (dazu das in der Nebenhand) - mehr nimmt dem Sand den Platz
+        if (s.isOf(Items.TOTEM_OF_UNDYING)) return !keptTotem(inv, i, totemStock());
         if (s.isOf(Items.EXPERIENCE_BOTTLE)) return false;
         return !(PILLAR_BLOCKS.contains(s.getItem()) && i == pillarStack(inv));
     }
 
     /** Gehoert das Totem auf Platz {@code i} zu den ersten {@link #TOTEM_STOCK} im Inventar (Schnellleiste zuerst)? */
-    private static boolean keptTotem(PlayerInventory inv, int i) {
+    private static boolean keptTotem(PlayerInventory inv, int i, int stock) {
         int before = 0;
         for (int j = 0; j < i; j++) if (inv.getStack(j).isOf(Items.TOTEM_OF_UNDYING)) before += inv.getStack(j).getCount();
-        return before < TOTEM_STOCK;
+        return before < stock;
     }
 
     /** Mehr Totems im Inventar als erlaubt? */
     private boolean extraTotems() {
-        return totems() > TOTEM_STOCK;
+        return totems() > totemStock();
     }
 
     /** Der groesste Stapel Bloecke zum Hochbauen - der bleibt. -1 = keiner. */
@@ -3017,7 +3083,18 @@ public class Farmer extends Module {
 
     /** Kein Totem im Inventar und nicht in der Nebenhand? */
     private boolean shopTotemNeeded() {
-        return buyInShop.get() && totems() < TOTEM_STOCK;
+        return buyInShop.get() && totems() < totemStock();
+    }
+
+    /** So viele Totems gehoeren ins Inventar: beim Debris mindestens 15, sonst 3. */
+    private int totemStock() {
+        return kind().nether() ? DEBRIS_TOTEMS : TOTEM_STOCK;
+    }
+
+    /** Fuer Block ESP: Debris-Farmer an - dann nur bis so weit zeichnen (0 = keine Grenze). */
+    public static int espLimit() {
+        Farmer f = Modules.get(Farmer.class);
+        return f != null && f.isActive() && f.crop.get() == Crop.Debris ? DEBRIS_ESP : 0;
     }
 
     /** Totems im Inventar (ohne das in der Nebenhand - das kommt dazu). */
@@ -3063,7 +3140,9 @@ public class Farmer extends Module {
             names.add("Schaufel");
         }
         if (totem) {
-            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", Math.max(1, TOTEM_STOCK - totems()), TOTEM_MAX_PRICE));
+            // Totems stapeln nicht: hoechstens so viele, wie Platz ist (einer bleibt frei)
+            int want = Math.max(1, Math.min(totemStock() - totems(), freeSlots() - 1));
+            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", want, TOTEM_MAX_PRICE));
             names.add("Totem");
         }
         info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
