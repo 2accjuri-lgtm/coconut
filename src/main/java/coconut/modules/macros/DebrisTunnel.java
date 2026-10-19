@@ -71,7 +71,8 @@ final class DebrisTunnel {
     private static final int DIG_COST = 2;
     /** Haerter als das (Obsidian, Bedrock) wird nicht gegraben - Debris selbst schon. */
     private static final float MAX_HARDNESS = 10;
-    private static final int BLOCK_FAILS = 2;
+    /** Jeden Block hoechstens so oft versuchen (dazwischen 0,7 s Pause) - danach endgueltig meiden, auch Debris. */
+    private static final int BLOCK_FAILS = 5;
     /** So viele gemiedene Bloecke (Server setzt sie zurueck): Gebiet geschuetzt - /rtp. */
     private static final int PROTECTED_LIMIT = 8;
     /** So oft hintereinander zurueck in den alten Tunnel statt in neues Gestein: festgefahren - /rtp. */
@@ -427,8 +428,8 @@ final class DebrisTunnel {
         BlockPos next = path.peekFirst();
         if (next != null) walked.add(next);
         if (target != null) {
-            // Debris nie aufgeben - nur spaeter nochmal; anderen Block meiden
-            if (isDebris(target)) debrisLater.put(target, System.currentTimeMillis() + RETRY_MS);
+            // Debris spaeter nochmal - aber hoechstens BLOCK_FAILS Versuche insgesamt; anderen Block meiden
+            if (isDebris(target) && fails.merge(target, 1, Integer::sum) < BLOCK_FAILS) debrisLater.put(target, System.currentTimeMillis() + RETRY_MS);
             else avoid.add(target);
         }
         target = null;
@@ -1292,12 +1293,14 @@ final class DebrisTunnel {
         int n = fails.merge(b, 1, Integer::sum);
         if (n < BLOCK_FAILS) {
             pause = RETRY_PAUSE;
-            host.info(String.format("Block bei %d %d %d nicht abgebaut - 0,7 s Pause, dann nochmal.", b.getX(), b.getY(), b.getZ()));
+            host.info(String.format("Block bei %d %d %d nicht abgebaut (Versuch %d/%d) - 0,7 s Pause, dann nochmal.",
+                b.getX(), b.getY(), b.getZ(), n, BLOCK_FAILS));
             return;
         }
         path.clear();
+        host.info(String.format("Block bei %d %d %d %d-mal nicht abgebaut - lasse ihn.", b.getX(), b.getY(), b.getZ(), BLOCK_FAILS));
         if (isDebris(b)) {
-            debrisLater.put(b, System.currentTimeMillis() + RETRY_MS);
+            avoid.add(b.toImmutable()); // auch Debris nicht ewig versuchen
             return;
         }
         avoidBlock(b);
