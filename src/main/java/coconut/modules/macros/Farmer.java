@@ -2861,8 +2861,17 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ Schaufel, Essen, Inventar
 
     private boolean isTool(ItemStack s) {
-        if (kind() == DEBRIS) return s.isOf(Items.DIAMOND_PICKAXE) || s.isOf(Items.NETHERITE_PICKAXE); // nur die bauen Debris ab
+        // Debris: nur Diamant/Netherite mit Effizienz V - langsamere Spitzhacken zaehlen nicht (dann wird eine gekauft)
+        if (kind() == DEBRIS) return (s.isOf(Items.DIAMOND_PICKAXE) || s.isOf(Items.NETHERITE_PICKAXE)) && efficiency(s) >= 5;
         return !s.isEmpty() && s.isIn(kind().tool());
+    }
+
+    /** Stufe der Effizienz-Verzauberung (0 = keine). */
+    private static int efficiency(ItemStack s) {
+        for (var e : s.getEnchantments().getEnchantmentEntries()) {
+            if (e.getKey().matchesKey(Enchantments.EFFICIENCY)) return e.getIntValue();
+        }
+        return 0;
     }
 
     private static int usesLeft(ItemStack s) {
@@ -2881,7 +2890,8 @@ public class Farmer extends Module {
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getStack(i);
             if (!isTool(s) || usesLeft(s) <= 2) continue; // nicht kaputt machen
-            double score = (durability(s) >= repairAt.get() / 100.0 ? 1_000_000 : 0) + Math.min(usesLeft(s), 999_999);
+            double score = (durability(s) >= repairAt.get() / 100.0 ? 2_000_000 : 0) + (s.isOf(Items.NETHERITE_PICKAXE) ? 1_000_000 : 0)
+                + Math.min(usesLeft(s), 999_999); // Netherite baut schneller ab
             if (score > bestScore || i == inv.getSelectedSlot() && score == bestScore) {
                 best = i;
                 bestScore = score;
