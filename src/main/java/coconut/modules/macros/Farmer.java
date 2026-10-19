@@ -1180,7 +1180,7 @@ public class Farmer extends Module {
         rtpWorld = mc.world;
         rtpPos = mc.player.getEntityPos();
         // Vor dem /rtp: allen Muell wegwerfen - nicht am Spawn (dort verbietet der Server das Droppen)
-        if (!dropTrash && dropAim == 0 && trashSlots() > 0 && !atSpawn()) dropTrash = true;
+        if (!dropTrash && dropAim == 0 && trashSlots() > 0 && !atSpawn() && (!kind().nether() || needRoom())) dropTrash = true;
         if (dropTrashTick()) return;
         stable = 0;
         rtpSentAt = System.currentTimeMillis();
@@ -1581,6 +1581,15 @@ public class Farmer extends Module {
         lastSandCount = sand;
         desertProgress();
 
+        // Debris: Inventar voll mit Muell - erst wegwerfen (Platz fuers Debris), nicht gleich liefern
+        if (kind().nether() && inventoryFull() && trashSlots() > 0 && mc.player.isOnGround() && !atSpawn()) {
+            mc.interactionManager.cancelBlockBreaking();
+            releaseKeys();
+            info("Kein Platz mehr fuer Debris - werfe %d Plaetze Muell weg.", trashSlots());
+            dropTrash = true;
+            phase = Phase.DROP;
+            return;
+        }
         if (inventoryFull()) {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
@@ -1594,7 +1603,9 @@ public class Farmer extends Module {
         }
         boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
         // 3 Plaetze Muell: wegwerfen (hinter sich und schraeg hoch - nicht dahin, wo er weiter abbaut)
-        if (standing && (trashSlots() >= TRASH_SLOTS || extraTotems()) && !atSpawn()) {
+        // Debris: nur wegwerfen, wenn Platz gebraucht wird (Debris, Totem-Nachkauf) - sonst bleibt alles drin
+        boolean wantDrop = kind().nether() ? trashSlots() > 0 && needRoom() : trashSlots() >= TRASH_SLOTS || extraTotems();
+        if (standing && wantDrop && !atSpawn()) {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             target = null;
@@ -2320,6 +2331,16 @@ public class Farmer extends Module {
             }
         }
         return best;
+    }
+
+    /**
+     * Debris: wird gerade Platz gebraucht? Kein Platz mehr fuer Debris (voll), oder es fehlen Totems und fuer den
+     * Nachkauf ist zu wenig frei (Totems stapeln nicht - jedes braucht einen Platz).
+     */
+    private boolean needRoom() {
+        if (inventoryFull()) return true;
+        int missing = totemStock() - totems();
+        return buyInShop.get() && missing > 0 && freeSlots() < missing + 1;
     }
 
     private int trashSlots() {
