@@ -69,6 +69,8 @@ final class DebrisTunnel {
     private static final int SAFE_DROP = 3;
     private static final int TOTEM_DROP = 40;
     private static final int DIG_COST = 2;
+    /** Ein langsamer Block (siehe slowDig) zaehlt beim Wegeplanen wie so viele normale. */
+    private static final int SLOW_DIG = 4;
     /** Haerter als das (Obsidian, Bedrock) wird nicht gegraben - Debris selbst schon. */
     private static final float MAX_HARDNESS = 10;
     /** Jeden Block hoechstens so oft versuchen (dazwischen 0,7 s Pause) - danach endgueltig meiden, auch Debris. */
@@ -84,6 +86,8 @@ final class DebrisTunnel {
     /** So lange (Ticks) nicht vom Fleck und nichts abgebaut/gesetzt: festgefahren - andere Richtung (kein /rtp). */
     private static final int STILL_LIMIT = 120;
     private static final float AIM_TOLERANCE = 4;
+    /** Zielpunkte auf einer Blockseite (Versatz von der Mitte) - nicht ganz an der Kante. */
+    private static final double[] AIM_GRID = {-0.25, 0, 0.25};
     /** Tunnel: so viele Felder geradeaus auf einmal planen; im Laufen bis so viele Felder voraus graben. */
     private static final int TUNNEL_AHEAD = 4;
     /**
@@ -166,6 +170,10 @@ final class DebrisTunnel {
     /** Pause nach einem Fehlversuch; senkrechter Schacht: dieser Block unter den Fuessen darf weg. */
     private int pause;
     private BlockPos shaftDig;
+    /** Zielpunkt fuer den Block, der gerade abgebaut wird. */
+    private BlockPos aimFor;
+    private Vec3d aimAt;
+    private int aimAge;
 
     DebrisTunnel(SmoothLook head, Host host) {
         this.head = head;
@@ -958,7 +966,7 @@ final class DebrisTunnel {
                 continue;
             }
             if (!digSafe(c, from)) return -1;
-            digs++;
+            digs += slowDig(c) ? SLOW_DIG : 1;
         }
         if (needFloor && !floorSolid(to)) return -1;
         // Neben dem neuen Platz keine Lava und kein Feuer
@@ -966,6 +974,16 @@ final class DebrisTunnel {
             for (Direction d : HORIZONTAL) if (hurts(mc.world.getBlockState(c.offset(d)))) return -1;
         }
         return digs;
+    }
+
+    /**
+     * Dauert mit der Spitzhacke lange (Seelensand, Kies - Schaufelbloecke - oder harte Erze mit Abklingzeit danach):
+     * der Weg geht lieber drumherum.
+     */
+    private boolean slowDig(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        float h = st.getHardness(mc.world, p);
+        return h >= 3 || h > 0.1f && !st.isIn(BlockTags.PICKAXE_MINEABLE);
     }
 
     /** So tief darf er springen: ohne Schaden immer, tiefer nur mit Totem in der Nebenhand (der faengt den Sturz ab). */
@@ -1256,12 +1274,15 @@ final class DebrisTunnel {
             dropPath();
             return;
         }
-        if (!host.selectTool()) return;
-        head.lookAt(mc.player, Vec3d.ofCenter(target));
+        if (!betterHotbarTool(target) && !host.selectTool()) return;
+        head.lookAt(mc.player, aimPoint(target));
         BlockHitResult hit = MacroScreens.look(mc);
         if (hit == null || !hit.getBlockPos().equals(target)) {
             aimTicks = 0;
-            if (!head.aligned(mc.player, AIM_TOLERANCE)) return;
+            if (!head.aligned(mc.player, AIM_TOLERANCE)) {
+                if (++blockedTicks > 60) giveUp(target); // kommt nie hin
+                return;
+            }
             BlockPos in = hit == null ? null : hit.getBlockPos().toImmutable();
             // Schaut schon auf einen Block, der ohnehin weg muss: den zuerst (kein Warten aufs genaue Zielen)
             if (in != null && !open(in) && plannedDig(in) && digSafe(in, feet)) {
@@ -1288,7 +1309,11 @@ final class DebrisTunnel {
             }
             return;
         }
-        if (++aimTicks < 2) return; // erst muss der Server den Blick haben
+        // Erst muss der Server den Blick haben - hat er ihn schon (letztes Bewegungspaket trifft den Block), sofort los
+        BlockHitResult sent = serverLook();
+        boolean serverHas = sent != null && sent.getBlockPos().equals(target);
+        if (++aimTicks < 2 && !serverHas) return;
+        if (serverHas) hit = sent;
         BlockState st = mc.world.getBlockState(target);
         float delta = st.calcBlockBreakingDelta(mc.player, mc.world, target);
         int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 600;
@@ -1304,6 +1329,92 @@ final class DebrisTunnel {
         if (open(target)) brokeTarget(mc.player.getBlockPos());
     }
 
+    /**
+     * Seelensand, Kies & Co. gehen mit der Spitzhacke sehr langsam: liegt eine Schaufel (o. ae.) in der Schnellleiste,
+     * die den Block deutlich schneller abbaut, die nehmen. true = genommen.
+     */
+    private boolean betterHotbarTool(BlockPos b) {
+        BlockState st = mc.world.getBlockState(b);
+        if (st.isIn(BlockTags.PICKAXE_MINEABLE) || st.getHardness(mc.world, b) <= 0.1f) return false;
+        var inv = mc.player.getInventory();
+        int best = -1;
+        float bestSpeed = 1.5f; // Spitzhacke/Hand: 1 - erst deutlich schneller lohnt der Wechsel
+        for (int i = 0; i < 9; i++) {
+            var stack = inv.getStack(i);
+            if (stack.isEmpty() || stack.isDamageable() && stack.getMaxDamage() - stack.getDamage() <= 2) continue;
+            float speed = stack.getMiningSpeedMultiplier(st);
+            if (speed > bestSpeed) {
+                bestSpeed = speed;
+                best = i;
+            }
+        }
+        if (best < 0) return false;
+        if (inv.getSelectedSlot() != best) inv.setSelectedSlot(best);
+        return true;
+    }
+
+    /** Was der Server sieht: Strahl mit dem zuletzt gesendeten Blick. */
+    private BlockHitResult serverLook() {
+        var acc = (coconut.mixin.ClientPlayerEntityAccessor) mc.player;
+        Vec3d eye = mc.player.getEyePos();
+        Vec3d end = eye.add(Vec3d.fromPolar(acc.coconut$lastPitchClient(), acc.coconut$lastYawClient()).multiply(mc.player.getBlockInteractionRange()));
+        BlockHitResult h = mc.world.raycast(new RaycastContext(eye, end, RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        return h.getType() == HitResult.Type.BLOCK ? h : null;
+    }
+
+    /**
+     * Wohin schauen, um {@code b} abzubauen: der sichtbare Punkt auf einer zugewandten Seite, der dem jetzigen Blick am
+     * naechsten liegt (nicht stur die Mitte) - so dreht der Kopf viel weniger und trifft frueher. Sieht er keinen: Mitte.
+     */
+    private Vec3d aimPoint(BlockPos b) {
+        // Einmal pro Block festlegen (alle paar Ticks pruefen, ob noch sichtbar) - ein Punkt, der jedem Tick dem Blick
+        // nachlaeuft, landet auf der Kante, und das Fadenkreuz springt zwischen Block und dem dahinter
+        if (b.equals(aimFor) && aimAt != null && (++aimAge % 5 != 0 || sees(aimAt, b))) return aimAt;
+        aimFor = b.toImmutable();
+        aimAge = 0;
+        aimAt = findAim(b);
+        return aimAt;
+    }
+
+    private boolean sees(Vec3d pt, BlockPos b) {
+        Vec3d eye = mc.player.getEyePos();
+        if (eye.distanceTo(pt) > mc.player.getBlockInteractionRange() - 0.2) return false;
+        BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)),
+            RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b);
+    }
+
+    private Vec3d findAim(BlockPos b) {
+        Vec3d eye = mc.player.getEyePos(), look = mc.player.getRotationVector();
+        double reach = mc.player.getBlockInteractionRange() - 0.2;
+        Vec3d best = null;
+        double bestDot = -2;
+        for (Direction side : Direction.values()) {
+            Vec3d center = Vec3d.ofCenter(b).add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+            Vec3d normal = Vec3d.of(side.getVector());
+            if (eye.subtract(center).dotProduct(normal) <= 0) continue; // abgewandt
+            for (double u : AIM_GRID) {
+                for (double v : AIM_GRID) {
+                    Vec3d pt = facePoint(center, side, u, v);
+                    if (eye.distanceTo(pt) > reach) continue;
+                    Vec3d dir = pt.subtract(eye).normalize();
+                    // Nah am jetzigen Blick, aber nicht flach ueber eine Seite streifen (sonst rutscht der Strahl ab)
+                    double incidence = -dir.dotProduct(normal);
+                    if (incidence < 0.2) continue;
+                    double dot = dir.dotProduct(look) + 0.15 * incidence;
+                    if (dot <= bestDot) continue;
+                    BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)),
+                        RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+                    if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b)) {
+                        best = pt;
+                        bestDot = dot;
+                    }
+                }
+            }
+        }
+        return best == null ? Vec3d.ofCenter(b) : best;
+    }
+
     /** Block weg: merken und - wenn ein Weg laeuft - im selben Tick den naechsten anfangen (kein leerer Tick). */
     private void brokeTarget(BlockPos feet) {
         stillTicks = 0;
@@ -1313,7 +1424,7 @@ final class DebrisTunnel {
         walking = false;
         if (!path.isEmpty()) {
             followPath(feet);
-            if (target != null) head.lookAt(mc.player, Vec3d.ofCenter(target));
+            if (target != null) head.lookAt(mc.player, aimPoint(target));
         }
     }
 
