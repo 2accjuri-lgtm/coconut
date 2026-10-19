@@ -82,7 +82,7 @@ final class DebrisTunnel {
     private static final int BRIDGE_TIMEOUT = 100;
     private static final int WALK_STUCK = 40;
     /** So lange (Ticks) nicht vom Fleck und nichts abgebaut/gesetzt: festgefahren - andere Richtung (kein /rtp). */
-    private static final int STILL_LIMIT = 200;
+    private static final int STILL_LIMIT = 120;
     private static final float AIM_TOLERANCE = 4;
     /** Tunnel: so viele Felder geradeaus auf einmal planen; im Laufen bis so viele Felder voraus graben. */
     private static final int TUNNEL_AHEAD = 4;
@@ -150,6 +150,8 @@ final class DebrisTunnel {
     private Direction shiftDir, afterShift;
     /** Schon angesteuerte Stellen mit neuem Gestein - dort nicht nochmal hin (sonst Hin und Her zwischen Restflaechen). */
     private final List<BlockPos> frontierTried = new ArrayList<>();
+    /** Ziel des laufenden Wegs zu neuem Gestein - bricht der Weg ab, wird dasselbe Ziel wieder angesteuert. */
+    private BlockPos frontier;
     private int shiftLeft;
     private final Map<BlockPos, Integer> fails = new HashMap<>();
     /** Debris bzw. Drops, zu denen gerade kein Weg ging: erst ab diesem Zeitpunkt wieder versuchen. */
@@ -183,6 +185,7 @@ final class DebrisTunnel {
         walked.clear();
         revealed.clear();
         frontierTried.clear();
+        frontier = null;
         shiftLeft = 0;
         fails.clear();
         debrisLater.clear();
@@ -233,10 +236,12 @@ final class DebrisTunnel {
         BlockPos feet = mc.player.getBlockPos();
         if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
         // Kommt nicht voran (plant und verwirft immer wieder dasselbe): diese Richtung lassen, andere nehmen
-        if (!feet.equals(stillAt)) {
+        if (mc.player.isOnGround() && !feet.equals(stillAt)) {
             stillAt = feet;
             stillTicks = 0;
             reveal(feet);
+        } else if (!feet.equals(stillAt) && !mc.player.isOnGround() && mc.player.fallDistance > 2) {
+            stillTicks = 0; // faellt gerade (Sprung in die Tiefe)
         } else if (++stillTicks > STILL_LIMIT) {
             unstick(feet);
             return null;
@@ -498,6 +503,19 @@ final class DebrisTunnel {
      * nach aussen, bis {@link #FRONTIER_RANGE}), und dorthin graben - statt neben alten Gaengen herzulaufen.
      */
     private boolean goToFrontier(BlockPos feet, int tunnelY, boolean strict) {
+        // Schon unterwegs zu neuem Gestein: dasselbe Ziel weiter (nicht jedes Mal ein anderes - das waere im Kreis)
+        if (frontier != null) {
+            BlockPos f = frontier;
+            frontier = null;
+            if (!walked.contains(f) && !f.equals(feet) && gain(f) >= MIN_GAIN) {
+                List<BlockPos> r0 = route(feet, Set.of(f), f);
+                if (r0 != null && !r0.isEmpty()) {
+                    setPath(r0);
+                    frontier = f;
+                    return true;
+                }
+            }
+        }
         for (int r = LANE_GAP; r <= FRONTIER_RANGE; r += 2) {
             Set<BlockPos> goals = new LinkedHashSet<>();
             BlockPos nearest = null;
@@ -518,7 +536,8 @@ final class DebrisTunnel {
             if (nearest == null) continue;
             List<BlockPos> r2 = route(feet, goals, nearest);
             if (r2 == null || r2.isEmpty()) continue;
-            frontierTried.add(r2.get(r2.size() - 1));
+            frontier = r2.get(r2.size() - 1);
+            frontierTried.add(frontier);
             host.info(String.format("Hier ist alles abgesucht - grabe zu neuem Gestein (%d Schritte).", r2.size()));
             setPath(r2);
             return true;
@@ -905,9 +924,18 @@ final class DebrisTunnel {
         walkStuck = 0;
     }
 
+    /** Im Platz selbst steckt ein niedriger Block (Seelensand, Stufe, Schnee) - man steht darauf, also hoeher. */
+    private boolean partial(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        var shape = st.getCollisionShape(mc.world, p);
+        return !shape.isEmpty() && shape.getMax(Direction.Axis.Y) < 1;
+    }
+
     /** Bloecke, die fuer den Schritt {@code from} -> {@code to} frei sein muessen - von oben nach unten. */
-    private static BlockPos[] clearance(BlockPos from, BlockPos to) {
+    private BlockPos[] clearance(BlockPos from, BlockPos to) {
         int dy = to.getY() - from.getY();
+        // Steht er auf Seelensand, Stufe o. ae. (Platz selbst nicht ganz frei): der Kopf ragt eine Lage hoeher
+        if (dy == 0 && partial(from)) return new BlockPos[] {to.up(2), to.up(), to};
         if (dy > 0) return new BlockPos[] {from.up(2), to.up(), to};
         if (dy < -1) {
             // Sprung: nur das Feld an der Kante (Fuss- und Kopfhoehe) - darunter ist es frei
@@ -1063,9 +1091,10 @@ final class DebrisTunnel {
         BlockPos next = path.peekFirst();
         boolean ground = mc.player.isOnGround();
         int flat = Math.abs(next.getX() - feet.getX()) + Math.abs(next.getZ() - feet.getZ());
-        // Halb ueber der Stufe/Kante nach unten (steht noch drauf): weiter hinein, nicht neu planen
-        boolean overStep = flat == 0 && next.getY() < feet.getY();
-        if (ground && !overStep && (flat != 1 || next.getY() - feet.getY() > 1)) {
+        // Schon im naechsten Feld (noch nicht in der Mitte) oder halb ueber der Stufe/Kante nach unten: weiter hinein,
+        // nicht neu planen - sonst verwirft er bei jedem Feld den Weg und sucht sich ein neues Ziel (laeuft im Kreis)
+        boolean inside = flat == 0 && next.getY() <= feet.getY();
+        if (ground && !inside && (flat != 1 || next.getY() - feet.getY() > 1)) {
             path.clear(); // nicht mehr direkt daneben (abgerutscht, geschubst): neu planen
             releaseMovement();
             return;
@@ -1166,6 +1195,17 @@ final class DebrisTunnel {
         return false;
     }
 
+    /** Der Block ist Boden unter dem eigenen Platz oder unter den naechsten Feldern des Weges. */
+    private boolean pathFloor(BlockPos b, BlockPos feet) {
+        if (b.equals(feet.down())) return true;
+        int k = 0;
+        for (BlockPos cell : path) {
+            if (k++ > DIG_AHEAD) break;
+            if (b.equals(cell.down())) return true;
+        }
+        return false;
+    }
+
     /** Weg aufgeben - das Ziel (Debris oder Drop) erst spaeter wieder ansteuern. */
     private void dropPath() {
         if (pathFor != null) debrisLater.put(pathFor, System.currentTimeMillis() + RETRY_MS);
@@ -1230,15 +1270,22 @@ final class DebrisTunnel {
                 aimTicks = 1; // liegt schon im Fadenkreuz
                 return;
             }
-            // Ein Block davor (Kante, Nische): den zuerst - nur beim Debris; beim Graben des Weges nur, was im Weg liegt
-            if (in != null && !retargeted && !plannedDig(target) && in.getManhattanDistance(target) <= 2 && !open(in) && digSafe(in, feet)) {
+            // Ein Block davor (Kante, Nische, Stufe ueber dem Weg) verdeckt das Ziel: den zuerst - sonst zielt er immer
+            // wieder vergeblich. Beim Debris nur einmal; nie den Boden unter dem Weg.
+            if (in != null && (plannedDig(target) || !retargeted) && in.getManhattanDistance(target) <= 3 && !open(in)
+                && digSafe(in, feet) && !pathFloor(in, feet)) {
                 retargeted = true;
                 target = in;
                 targetTicks = 0;
                 aimTicks = 1;
                 return;
             }
-            if (++blockedTicks > 20) giveUp(target);
+            if (++blockedTicks > 20) {
+                // Verdeckt von einem Block, der nicht weg darf (Kies darueber, Lava daneben): von hier aus nie zu
+                // treffen - nicht 5x vergeblich zielen, sondern gleich einen anderen Weg
+                if (in != null && !open(in) && !digSafe(in, feet)) unreachable(target);
+                else giveUp(target);
+            }
             return;
         }
         if (++aimTicks < 2) return; // erst muss der Server den Blick haben
@@ -1275,6 +1322,16 @@ final class DebrisTunnel {
         if (Math.abs(to.getX() - from.getX()) + Math.abs(to.getZ() - from.getZ()) != 1) return false;
         for (BlockPos c : clearance(from, to)) if (!open(c)) return false;
         return true;
+    }
+
+    /** Ziel von hier aus nicht zu treffen: meiden und neu planen (zaehlt nicht als geschuetzter Block). */
+    private void unreachable(BlockPos b) {
+        mc.interactionManager.cancelBlockBreaking();
+        target = null;
+        avoid.add(b.toImmutable());
+        if (b.equals(shaftDig)) shaftDig = null;
+        dropPath();
+        host.info(String.format("Block bei %d %d %d von hier nicht zu treffen - anderer Weg.", b.getX(), b.getY(), b.getZ()));
     }
 
     private void giveUp(BlockPos b) {
