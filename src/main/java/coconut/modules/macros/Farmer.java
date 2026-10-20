@@ -258,7 +258,7 @@ public class Farmer extends Module {
     /** Debris: spaetestens nach so langer Zeit ohne /rtp woanders hin (30 min). */
     private static final long DEBRIS_RTP_MS = 30 * 60_000L;
     /** Debris-Drops liegen noch: so lange (Ticks) wird ein /rtp aufgeschoben, um sie aufzuheben. */
-    private static final int PICKUP_DELAY = 400;
+    private static final int PICKUP_DELAY = 1200;
     private static final double TOTEM_MAX_PRICE = 1000;
     private static final int MAX_STEP_DOWN = 3;
     /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
@@ -1114,13 +1114,13 @@ public class Farmer extends Module {
             return;
         }
         // Vor dem /rtp alles kaufen, was fehlt (nach dem Tod: Schaufel, Steak, Totem) - nie ohne Schaufel los
-        if (buyInShop.get() && shopCooldown == 0 && shopNeeded()) {
+        if (shopCooldown == 0 && (buyInShop.get() && shopNeeded() || kind().nether() && due("shovel", shopShovelNeeded()))) {
             shopReturn = Phase.SPAWN;
             startShopping();
             return;
         }
-        if (bestShovel() < 0) {
-            if (!buyInShop.get()) {
+        if (bestShovel() < 0 && (!kind().nether() || anyPickaxe() < 0)) {
+            if (!buyInShop.get() && !kind().nether()) {
                 stop("Keine " + kind().toolName() + " im Inventar.");
                 return;
             }
@@ -1245,7 +1245,16 @@ public class Farmer extends Module {
 
     private void rtpFailed(String why) {
         if (++rtpFails > MAX_RTP_FAILS) {
-            stop(why + " - " + MAX_RTP_FAILS + "x hintereinander.");
+            if (!kind().nether()) {
+                stop(why + " - " + MAX_RTP_FAILS + "x hintereinander.");
+                return;
+            }
+            // Debris: nie aufhoeren - eine Minute Pause, dann wieder von vorn versuchen
+            info("%s - %dx hintereinander, versuche es in 60 s wieder.", why, MAX_RTP_FAILS);
+            rtpFails = 0;
+            rtpGap = 1200;
+            phase = Phase.RTP;
+            timer = 0;
             return;
         }
         // Hat der Server geantwortet (z. B. "noch 18s im Kampf", Wartezeit)? Dann genau so lange warten
@@ -1590,7 +1599,8 @@ public class Farmer extends Module {
             phase = Phase.DROP;
             return;
         }
-        if (inventoryFull()) {
+        // Voll, aber nichts zu liefern (und nichts zu werfen): einfach weiter - nie stehen bleiben
+        if (inventoryFull() && countFarm() > 0) {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             if (orderCooldown > 0) {
@@ -2301,11 +2311,49 @@ public class Farmer extends Module {
      */
     private boolean trash(PlayerInventory inv, int i) {
         ItemStack s = inv.getStack(i);
+        // Notloesungs-Spitzhacke (keine Effi V da) nie wegwerfen
+        if (kind().nether() && s.isIn(ItemTags.PICKAXES) && bestShovel() < 0 && i == anyPickaxe()) return false;
+        // Debris: Platz gebraucht und sonst nichts zu werfen - auch doppelte Vorraete (nie stehen bleiben)
+        if (kind().nether() && spare(inv, i) && needRoom()) return true;
         if (s.isEmpty() || farmItem(s) || isTool(s) || goodFood(s)) return false;
         // Totems: nur so viele im Inventar behalten (dazu das in der Nebenhand) - mehr nimmt dem Sand den Platz
         if (s.isOf(Items.TOTEM_OF_UNDYING)) return !keptTotem(inv, i, totemStock());
         if (s.isOf(Items.EXPERIENCE_BOTTLE)) return false;
         return !(PILLAR_BLOCKS.contains(s.getItem()) && i == pillarStack(inv));
+    }
+
+    /**
+     * Entbehrlich, wenn Platz gebraucht wird: Essen und Erfahrungsflaschen ausser dem groessten Stapel, Spitzhacken
+     * ausser den zwei besten (sonst sammeln sich abgenutzte an, bis nichts mehr passt).
+     */
+    private boolean spare(PlayerInventory inv, int i) {
+        ItemStack s = inv.getStack(i);
+        if (s.isEmpty() || farmItem(s)) return false;
+        if (goodFood(s)) return i != biggest(inv, Farmer::goodFood);
+        if (s.isOf(Items.EXPERIENCE_BOTTLE)) return i != biggest(inv, st -> st.isOf(Items.EXPERIENCE_BOTTLE));
+        if (isTool(s)) {
+            int better = 0;
+            for (int j = 0; j < 36; j++) {
+                if (j == i || !isTool(inv.getStack(j))) continue;
+                double a = toolScore(inv.getStack(j)), b = toolScore(s);
+                if (a > b || a == b && j < i) better++;
+            }
+            return better >= 2;
+        }
+        return false;
+    }
+
+    /** Platz des groessten Stapels, auf den {@code what} passt; -1 = keiner. */
+    private static int biggest(PlayerInventory inv, java.util.function.Predicate<ItemStack> what) {
+        int best = -1, most = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (what.test(s) && s.getCount() > most) {
+                most = s.getCount();
+                best = i;
+            }
+        }
+        return best;
     }
 
     /** Gehoert das Totem auf Platz {@code i} zu den ersten {@link #TOTEM_STOCK} im Inventar (Schnellleiste zuerst)? */
@@ -2890,8 +2938,7 @@ public class Farmer extends Module {
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getStack(i);
             if (!isTool(s) || usesLeft(s) <= 2) continue; // nicht kaputt machen
-            double score = (durability(s) >= repairAt.get() / 100.0 ? 2_000_000 : 0) + (s.isOf(Items.NETHERITE_PICKAXE) ? 1_000_000 : 0)
-                + Math.min(usesLeft(s), 999_999); // Netherite baut schneller ab
+            double score = toolScore(s);
             if (score > bestScore || i == inv.getSelectedSlot() && score == bestScore) {
                 best = i;
                 bestScore = score;
@@ -2900,13 +2947,45 @@ public class Farmer extends Module {
         return best;
     }
 
+    /** Irgendeine Spitzhacke, die noch haelt (Notloesung): die schnellste. -1 = keine. */
+    private int anyPickaxe() {
+        PlayerInventory inv = mc.player.getInventory();
+        int best = -1;
+        float bestSpeed = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getStack(i);
+            if (!s.isIn(ItemTags.PICKAXES) || usesLeft(s) <= 2) continue;
+            float speed = s.getMiningSpeedMultiplier(Blocks.NETHERRACK.getDefaultState()) + efficiency(s) * efficiency(s);
+            if (speed > bestSpeed) {
+                bestSpeed = speed;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** Je hoeher, desto lieber: ueber repair-at, Netherite (baut schneller ab), dann die meisten Nutzungen. */
+    private double toolScore(ItemStack s) {
+        return (durability(s) >= repairAt.get() / 100.0 ? 2_000_000 : 0) + (s.isOf(Items.NETHERITE_PICKAXE) ? 1_000_000 : 0)
+            + Math.min(usesLeft(s), 999_999);
+    }
+
     private boolean selectShovel() {
         PlayerInventory inv = mc.player.getInventory();
         int best = bestShovel();
+        // Debris: keine Effi-V-Spitzhacke - mit der besten anderen weiter (nie stehen bleiben)
+        if (best < 0 && kind().nether()) {
+            best = anyPickaxe();
+            if (best >= 0 && !noShovelTold) {
+                noShovelTold = true;
+                info("Keine heile Effi-V-Spitzhacke - grabe mit %s weiter.", inv.getStack(best).getName().getString());
+            }
+        }
         if (best < 0) {
             releaseKeys();
             // Gleich kaputte Schaufel mit Reparatur (Flaschen kommen aus dem Shop) oder eine neue Schaufel: warten
-            if (buyInShop.get()) {
+            // (Debris: auch ohne buy-in-shop - ganz ohne Spitzhacke geht es nicht, stehen bleiben aber auch nicht)
+            if (buyInShop.get() || kind().nether()) {
                 // Ohne Schaufel wird nicht gefarmt - kaufen, bis eine da ist
                 if (!noShovelTold) {
                     noShovelTold = true;
@@ -3101,7 +3180,9 @@ public class Farmer extends Module {
 
     /** Keine brauchbare Schaufel mehr - und keine, die sich reparieren liesse? */
     private boolean shopShovelNeeded() {
-        return buyInShop.get() && bestShovel() < 0 && mendingLowShovel() < 0;
+        if (bestShovel() >= 0 || mendingLowShovel() >= 0) return false;
+        // Debris ohne buy-in-shop: nur kaufen, wenn gar keine Spitzhacke mehr da ist
+        return buyInShop.get() || kind().nether() && anyPickaxe() < 0;
     }
 
     private boolean due(String ware, boolean needed) {
@@ -3330,7 +3411,10 @@ public class Farmer extends Module {
         target = null;
         path.clear();
         if (countFarm() == 0) {
-            stop("Inventar voll, aber kein " + kind().unit() + " darin - mach Platz.");
+            // Nie ausgehen: nichts zu liefern und nichts zu werfen - weiterfarmen, spaeter nochmal schauen
+            info("Inventar voll, aber kein " + kind().unit() + " darin und nichts entbehrlich - farme weiter.");
+            orderCooldown = 600;
+            phase = Phase.FARM;
             return;
         }
         // Volle Orders nur fuer diese Lieferung ueberspringen - die grosse Order ist beim naechsten Mal wieder dran

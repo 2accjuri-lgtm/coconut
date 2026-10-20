@@ -93,32 +93,41 @@ final class DebrisTunnel {
     /**
      * Streifen: die naechsten {@link #LOOK_STEPS} Schritte in eine Richtung muessen zusammen mindestens so viele noch
      * ungesehene Bloecke aufdecken (frisch geradeaus 72, nach dem Versetzen in Gegenrichtung 64, neben einem alten Gang
-     * mit 3 Abstand 56, mit 1 Abstand 24) - sonst wird um {@link #LANE_GAP} versetzt und in Gegenrichtung gegraben. Mit
-     * 5 Abstand liegen die Streifen (je 2 Bloecke Sicht zu jeder Seite) lueckenlos und ohne Ueberlappung nebeneinander.
+     * mit 3 Abstand 56, mit 1 Abstand 24) - sonst wird um {@link #LANE_GAP} versetzt und in Gegenrichtung gegraben.
      */
     private static final int LOOK_STEPS = 4;
     private static final int MIN_LOOK_GAIN = 60;
     /** Ein einzelnes Feld lohnt ab so viel Neuem (Ziel beim Suchen nach neuem Gestein, Ende eines Geradeaus-Stuecks). */
     private static final int MIN_GAIN = 16;
+    /** Streifen-Abstand: 5 = 4 Bloecke Gestein dazwischen (jeder Gang zeigt 2 Bloecke zu jeder Seite). */
     private static final int LANE_GAP = 5;
+    /** Ein Streifen ist hoechstens so lang - dann versetzen und zurueck: so wird ein Bereich abgesucht, nicht nur ein Gang. */
+    private static final int LANE_LENGTH = 20;
     /** Hier alles abgesucht: bis so weit nach neuem Gestein suchen und hingraben. */
-    private static final int FRONTIER_RANGE = 24;
+    private static final int FRONTIER_RANGE = 40;
+    /** Neues Gestein suchen nur dort, wo rundherum noch so viel ungesehen ist - sonst lieber weiter weg. */
+    private static final double FRESH_SHARE = 0.7;
     private static final int DIG_AHEAD = 2;
     /** Debris-Drops so weit weg noch einsammeln. */
     private static final int ITEM_RANGE = 24;
+    /** ... und so weit hoch/runter (heruntergefallene Drops, Krater). */
+    private static final int ITEM_DY = 48;
     /** Debris-Drop gerade nicht erreichbar: schon nach so kurzer Zeit (ms) wieder versuchen - jedes Debris wird aufgehoben. */
     private static final long ITEM_RETRY_MS = 5_000;
     /** Block ging nach einem Versuch nicht kaputt: so lange Pause (0,7 s), dann nochmal - danach andere Richtung. */
     private static final int RETRY_PAUSE = 14;
+    /** Zu einem Debris hoechstens so oft einen Weg planen. */
+    private static final int MAX_PLANS = 8;
+    /** Ueber der Tunnelhoehe und so lange (Ticks) nicht tiefer gekommen, obwohl jeder Weg probiert wurde: /rtp. */
+    private static final int DOWN_LIMIT = 900;
+    /** Kein Weg nach unten gefunden: so lange (ms) nicht neu suchen (die Suche ist teuer). */
+    private static final long DOWN_RETRY_MS = 3_000;
     /**
      * Gute Gegend (wird bevorzugt, ist aber keine Pflicht - der HugoSMP-Nether ist ueberall zersprengt): so viele
-     * Bloecke zu jeder Seite des Tunnels fest (kein Hohlraum, kein alter Gang) ...
+     * Bloecke zu jeder Seite des Tunnels ohne Hoehle (Luft) und ohne Lava. Was im Gestein steckt, zaehlt nicht - das
+     * zeigt der Anti-Xray falsch (Magma, Erze).
      */
     private static final int SIDE_CLEAR = 1;
-    /** ... und so viel davon Netherrack, Basalt oder Blackstone. */
-    private static final double GOOD_SHARE = 0.5;
-    private static final Set<net.minecraft.block.Block> GOOD_ROCK = Set.of(Blocks.NETHERRACK, Blocks.BASALT, Blocks.SMOOTH_BASALT,
-        Blocks.BLACKSTONE, Blocks.GILDED_BLACKSTONE, Blocks.NETHER_QUARTZ_ORE, Blocks.NETHER_GOLD_ORE, Blocks.ANCIENT_DEBRIS);
 
     private final MinecraftClient mc = MinecraftClient.getInstance();
     private final SmoothLook head;
@@ -152,6 +161,10 @@ final class DebrisTunnel {
     private final Set<Long> revealed = new HashSet<>();
     /** Versetzen zum naechsten Streifen: Richtung, noch so viele Schritte, danach diese Richtung. */
     private Direction shiftDir, afterShift;
+    /** Bereich: hierhin wird immer versetzt (Schlangenlinie), Anfang des laufenden Streifens. */
+    private Direction sweepSide;
+    private BlockPos laneStart;
+    private Direction laneStartDir;
     /** Schon angesteuerte Stellen mit neuem Gestein - dort nicht nochmal hin (sonst Hin und Her zwischen Restflaechen). */
     private final List<BlockPos> frontierTried = new ArrayList<>();
     /** Ziel des laufenden Wegs zu neuem Gestein - bricht der Weg ab, wird dasselbe Ziel wieder angesteuert. */
@@ -160,6 +173,8 @@ final class DebrisTunnel {
     private final Map<BlockPos, Integer> fails = new HashMap<>();
     /** Debris bzw. Drops, zu denen gerade kein Weg ging: erst ab diesem Zeitpunkt wieder versuchen. */
     private final Map<BlockPos, Long> debrisLater = new HashMap<>();
+    /** So oft schon einen Weg zu diesem Debris geplant - kommt er nie an, irgendwann lassen. */
+    private final Map<BlockPos, Integer> plans = new HashMap<>();
     private final Map<Integer, Long> itemLater = new HashMap<>();
     private List<BlockPos> seen = List.of();
     private int avoided, turns, scanAge = SCAN_EVERY, walkStuck;
@@ -169,6 +184,12 @@ final class DebrisTunnel {
     private int stillTicks;
     /** Pause nach einem Fehlversuch; senkrechter Schacht: dieser Block unter den Fuessen darf weg. */
     private int pause;
+    /** Gerade Debris abgebaut: bis dahin (ms) erst den Drop einsammeln, bevor es weitergeht. */
+    private long collectUntil;
+    private boolean targetDebris;
+    /** Runter auf Tunnelhoehe: tiefster erreichter Platz, wie lange schon nicht tiefer, wo zuletzt ein Weg gesucht wurde. */
+    private int bestY = Integer.MAX_VALUE, downTicks;
+    private long downNext;
     private BlockPos shaftDig;
     /** Zielpunkt fuer den Block, der gerade abgebaut wird. */
     private BlockPos aimFor;
@@ -195,8 +216,11 @@ final class DebrisTunnel {
         frontierTried.clear();
         frontier = null;
         shiftLeft = 0;
+        sweepSide = null;
+        laneStart = null;
         fails.clear();
         debrisLater.clear();
+        plans.clear();
         itemLater.clear();
         seen = List.of();
         avoided = 0;
@@ -208,13 +232,16 @@ final class DebrisTunnel {
         stillTicks = 0;
         pause = 0;
         shaftDig = null;
+        bestY = Integer.MAX_VALUE;
+        downTicks = 0;
+        downNext = 0;
     }
 
     /** Liegt noch Debris auf dem Boden, das er aufheben koennte? */
     boolean looseDebris() {
         if (mc.player == null) return false;
         BlockPos feet = mc.player.getBlockPos();
-        return !mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, SCAN_DY, ITEM_RANGE),
+        return !mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE),
             e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && !later(itemLater, e.getId()) && e.getBlockStateAtPos().getFluidState().isEmpty()).isEmpty();
     }
 
@@ -260,6 +287,17 @@ final class DebrisTunnel {
             releaseMovement();
             return null;
         }
+        // Kommt er ueberhaupt runter? Nur Zeit zaehlen, in der er nicht gerade Debris/Drops holt
+        if (feet.getY() <= tunnelY) {
+            bestY = Integer.MAX_VALUE;
+            downTicks = 0;
+        } else if (mc.player.isOnGround() && feet.getY() < bestY) {
+            bestY = feet.getY();
+            downTicks = 0;
+        } else if (pathFor == null && pathItem == null && (target == null || !isDebris(target)) && ++downTicks > DOWN_LIMIT) {
+            downTicks = 0;
+            return String.format("Komme nicht auf Hoehe %d runter (nirgends ein sicherer Weg)", tunnelY);
+        }
         if (target != null) {
             mineTick(feet);
             return null;
@@ -302,6 +340,8 @@ final class DebrisTunnel {
             seen = scanDebris(feet, Math.min(radius, TRUST_CHUNKS * 16 + 8));
         }
         if (planToItem(feet)) return null;
+        // Drop des eben abgebauten Debris faellt noch / liegt gleich da: warten statt weggraben
+        if (System.currentTimeMillis() < collectUntil && looseDebris()) return null;
         if (planToDebris(feet)) return null;
         return tunnelStep(feet, tunnelY);
     }
@@ -312,7 +352,10 @@ final class DebrisTunnel {
         return mc.world.getBlockState(b).isOf(Blocks.ANCIENT_DEBRIS);
     }
 
-    /** Alles Debris im Umkreis, das echt sein muss (nah an Luft, hoechstens 2 Chunks weg) - das naechste zuerst. */
+    /**
+     * Alles Debris im Umkreis (hoechstens 2 Chunks weg) - das naechste zuerst. Der Anti-Xray zeigt falsche Bloecke
+     * im Gestein, aber nie falsches Debris: jedes sichtbare ist echt, auch tief im Stein.
+     */
     private List<BlockPos> scanDebris(BlockPos feet, int r) {
         List<BlockPos> out = new ArrayList<>();
         int pcx = feet.getX() >> 4, pcz = feet.getZ() >> 4;
@@ -327,25 +370,12 @@ final class DebrisTunnel {
                 for (int y = minY; y <= maxY; y++) {
                     m.set(x, y, z);
                     if (!mc.world.getBlockState(m).isOf(Blocks.ANCIENT_DEBRIS) || avoid.contains(m) || later(debrisLater, m)) continue;
-                    BlockPos b = m.toImmutable();
-                    if (trusted(b)) out.add(b);
+                    out.add(m.toImmutable());
                 }
             }
         }
         out.sort(Comparator.comparingDouble(b -> b.getSquaredDistance(feet)));
         return out;
-    }
-
-    /** Echt? Hoechstens 2 Schritte (durch einen Block hindurch) von Luft oder Fluessigkeit entfernt. */
-    private boolean trusted(BlockPos b) {
-        for (Direction d1 : Direction.values()) {
-            BlockPos n1 = b.offset(d1);
-            if (seeThrough(n1)) return true;
-            for (Direction d2 : Direction.values()) {
-                if (d2 != d1.getOpposite() && seeThrough(n1.offset(d2))) return true;
-            }
-        }
-        return false;
     }
 
     private boolean seeThrough(BlockPos p) {
@@ -372,7 +402,9 @@ final class DebrisTunnel {
             if (avoid.contains(d) || later(debrisLater, d) || !isDebris(d)) continue;
             // Wuerde an Lava/Wasser aufmachen: liegen lassen
             if (!digSafe(d, null)) {
-                avoid.add(d);
+                // Lava daneben, Kies darueber: spaeter nochmal (vielleicht war es ein falscher Block) - nach 5x lassen
+                if (fails.merge(d, 1, Integer::sum) >= BLOCK_FAILS) avoid.add(d);
+                else debrisLater.put(d, System.currentTimeMillis() + RETRY_MS);
                 continue;
             }
             Set<BlockPos> goals = stands(d);
@@ -389,6 +421,11 @@ final class DebrisTunnel {
             if (r.isEmpty()) {
                 startMining(d);
                 return true;
+            }
+            if (plans.merge(d, 1, Integer::sum) > MAX_PLANS) {
+                host.info(String.format("Debris bei %d %d %d - komme nach %d Versuchen nicht hin, lasse es.", d.getX(), d.getY(), d.getZ(), MAX_PLANS));
+                avoid.add(d);
+                continue;
             }
             host.info(String.format("Debris bei %d %d %d - grabe hin (%d Schritte).", d.getX(), d.getY(), d.getZ(), r.size()));
             setPath(r);
@@ -407,7 +444,7 @@ final class DebrisTunnel {
     /** Debris-Drops, die nicht von selbst aufgehoben wurden (Nische, Grube, Kraterboden): hinlaufen bzw. hinspringen. */
     private boolean planToItem(BlockPos feet) {
         Box grab = mc.player.getBoundingBox().expand(1, 0.5, 1);
-        List<ItemEntity> items = mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, SCAN_DY, ITEM_RANGE),
+        List<ItemEntity> items = mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE),
             e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && e.isOnGround() && !later(itemLater, e.getId())
                 && !grab.intersects(e.getBoundingBox()) && e.getBlockStateAtPos().getFluidState().isEmpty());
         if (items.isEmpty()) return false;
@@ -459,6 +496,13 @@ final class DebrisTunnel {
     }
 
     // ------------------------------------------------------------------ Tunnel
+
+    /** Ein Block ist weg: alles hoechstens 2 Schritte darum zeigt der Server jetzt echt. */
+    private void revealAround(BlockPos b) {
+        for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) for (int dz = -2; dz <= 2; dz++) {
+            if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) <= 2) revealed.add(BlockPos.asLong(b.getX() + dx, b.getY() + dy, b.getZ() + dz));
+        }
+    }
 
     /** Von hier aus gesehen: alles hoechstens 2 Schritte um Fuss- und Kopfhoehe. */
     private void reveal(BlockPos feet) {
@@ -524,7 +568,8 @@ final class DebrisTunnel {
                 }
             }
         }
-        for (int r = LANE_GAP; r <= FRONTIER_RANGE; r += 2) {
+        int routes = 0;
+        for (int r = LANE_GAP; r <= FRONTIER_RANGE; r += 3) {
             Set<BlockPos> goals = new LinkedHashSet<>();
             BlockPos nearest = null;
             double nearestD = Double.MAX_VALUE;
@@ -532,7 +577,7 @@ final class DebrisTunnel {
                 for (int dz = -r; dz <= r; dz++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
                     BlockPos c = new BlockPos(feet.getX() + dx, tunnelY, feet.getZ() + dz);
-                    if (walked.contains(c) || triedNear(c) || gain(c) < MIN_GAIN || !laneStarts(c, strict)) continue;
+                    if (walked.contains(c) || triedNear(c) || gain(c) < MIN_GAIN || unseenShare(c) < FRESH_SHARE || !laneStarts(c, strict)) continue;
                     goals.add(c);
                     double d = c.getSquaredDistance(feet);
                     if (d < nearestD) {
@@ -542,6 +587,7 @@ final class DebrisTunnel {
                 }
             }
             if (nearest == null) continue;
+            if (++routes > 3) return false; // Wegsuche ist teuer - naechstes Mal weiter
             List<BlockPos> r2 = route(feet, goals, nearest);
             if (r2 == null || r2.isEmpty()) continue;
             frontier = r2.get(r2.size() - 1);
@@ -551,6 +597,16 @@ final class DebrisTunnel {
             return true;
         }
         return false;
+    }
+
+    /** Anteil noch ungesehener Plaetze rund um {@code c} (Stichproben, 12 Bloecke weit) - 1 = ganz neue Gegend. */
+    private double unseenShare(BlockPos c) {
+        int total = 0, unseen = 0;
+        for (int dx = -12; dx <= 12; dx += 3) for (int dz = -12; dz <= 12; dz += 3) for (int dy = -1; dy <= 1; dy++) {
+            total++;
+            if (!revealed.contains(BlockPos.asLong(c.getX() + dx, c.getY() + dy, c.getZ() + dz))) unseen++;
+        }
+        return unseen / (double) total;
     }
 
     private boolean triedNear(BlockPos c) {
@@ -566,12 +622,11 @@ final class DebrisTunnel {
 
     /**
      * Gute Gegend fuer die naechsten {@link #LOOK_STEPS} Schritte in Richtung {@code d}: links und rechts je
-     * {@link #SIDE_CLEAR} Bloecke (dazu eine Lage darueber und darunter) ganz fest - keine Hoehle, keine Fluessigkeit,
-     * kein fremder (schon abgebauter) Gang - und zum groessten Teil Netherrack, Basalt oder Blackstone.
+     * {@link #SIDE_CLEAR} Bloecke (dazu eine Lage darueber und darunter) ohne Hoehle, Lava oder fremden (schon
+     * abgebauten) Gang. Welcher Block im Gestein steckt, ist egal (Anti-Xray zeigt dort falsche).
      */
     private boolean goodArea(BlockPos feet, Direction d) {
         Direction perp = d.rotateYClockwise();
-        int total = 0, good = 0;
         BlockPos.Mutable m = new BlockPos.Mutable();
         for (int k = 1; k <= LOOK_STEPS; k++) {
             BlockPos cell = feet.offset(d, k);
@@ -581,13 +636,11 @@ final class DebrisTunnel {
                     m.set(cell.getX() + perp.getOffsetX() * side, cell.getY() + h, cell.getZ() + perp.getOffsetZ() * side);
                     if (walked.contains(m) || mined.contains(m)) continue; // eigener Gang
                     BlockState st = mc.world.getBlockState(m);
-                    if (st.getCollisionShape(mc.world, m).isEmpty() || !st.getFluidState().isEmpty() || hurts(st)) return false;
-                    total++;
-                    if (GOOD_ROCK.contains(st.getBlock())) good++;
+                    if (st.getCollisionShape(mc.world, m).isEmpty() || !st.getFluidState().isEmpty()) return false;
                 }
             }
         }
-        return total > 0 && good >= total * GOOD_SHARE;
+        return true;
     }
 
     /**
@@ -616,28 +669,46 @@ final class DebrisTunnel {
         if (avoid.contains(b)) return false;
         BlockState st = mc.world.getBlockState(b);
         float h = st.getHardness(mc.world, b);
-        if (h < 0 || h > MAX_HARDNESS && !st.isOf(Blocks.ANCIENT_DEBRIS) || st.hasBlockEntity() || !st.getFluidState().isEmpty() || hurts(st)) return false;
+        if (h < 0 || h > MAX_HARDNESS && !st.isOf(Blocks.ANCIENT_DEBRIS) || st.hasBlockEntity() || !st.getFluidState().isEmpty() || hurts(b)) return false;
         for (Direction d : Direction.values()) if (d != Direction.UP && !mc.world.getFluidState(b.offset(d)).isEmpty()) return false;
         // Nachrutschendes ueber dem Kopf
-        if (mc.world.getBlockState(feet.up(2)).getBlock() instanceof FallingBlock) return false;
+        if (mc.world.getBlockState(feet.up(2)).getBlock() instanceof FallingBlock && exposed(feet.up(2))) return false;
         // Was kommt darunter: fester Boden, oder eine sichere Landung
         BlockPos below = b.down();
         if (!open(below)) {
             BlockState bs = mc.world.getBlockState(below);
-            return bs.getFluidState().isEmpty() && !hurts(bs);
+            return bs.getFluidState().isEmpty() && !hurts(below);
         }
         int limit = maxDrop();
         for (int k = 1; k <= limit + 1; k++) {
             BlockPos c = b.down(k);
             BlockState cs = mc.world.getBlockState(c);
-            if (!cs.getFluidState().isEmpty() || hurts(cs)) return false;
+            if (!cs.getFluidState().isEmpty() || hurts(c)) return false;
             if (open(c)) continue;
             BlockPos land = c.up();
             if (!floorSolid(land)) return false;
-            for (Direction d : HORIZONTAL) if (hurts(mc.world.getBlockState(land.offset(d))) || hurts(mc.world.getBlockState(land.up().offset(d)))) return false;
+            for (Direction d : HORIZONTAL) if (hurts(land.offset(d)) || hurts(mc.world.getBlockState(land.up().offset(d)))) return false;
             return true;
         }
         return false;
+    }
+
+    /**
+     * Weg zu irgendeinem Platz auf Tunnelhoehe suchen (A*, darf graben, springen). Ohne Erfolg erst nach
+     * {@link #DOWN_RETRY_MS} wieder.
+     */
+    private boolean planDown(BlockPos feet, int tunnelY) {
+        long now = System.currentTimeMillis();
+        if (now < downNext) return false;
+        downNext = now + DOWN_RETRY_MS;
+        BlockPos toward = new BlockPos(feet.getX(), tunnelY, feet.getZ());
+        List<BlockPos> r = route(feet, p -> p.getY() == tunnelY, toward, p -> Math.max(0, p.getY() - tunnelY) * 4);
+        if (r == null || r.isEmpty()) return false;
+        downNext = now + 500; // gefunden - erst laufen
+        // Nur die ersten Felder - unten angekommen wird neu geschaut (dort ist mehr zu sehen)
+        while (r.size() > 24) r.remove(r.size() - 1);
+        setPath(r);
+        return true;
     }
 
     /** Geht ein Schritt in Richtung {@code d} (laufen/graben, oder bruecken)? */
@@ -679,6 +750,8 @@ final class DebrisTunnel {
         int dy = Integer.signum(tunnelY - feet.getY());
         // Zu hoch: senkrecht nach unten graben, solange das sicher ist (sonst wie bisher per Treppe)
         if (dy < 0 && shaftStep(feet)) return null;
+        // Schacht geht nicht (Lava, Kies, Leere darunter): einen Weg nach unten planen - Treppe, Umweg, Sprung
+        if (dy < 0 && planDown(feet, tunnelY)) return null;
         Direction[] order = {lane, lane.rotateYClockwise(), lane.rotateYCounterclockwise(), lane.getOpposite()};
         if (dy == 0) {
             // Versetzen zum naechsten Streifen laeuft
@@ -691,6 +764,13 @@ final class DebrisTunnel {
                 lane = afterShift;
                 order = new Direction[] {lane, lane.rotateYClockwise(), lane.rotateYCounterclockwise(), lane.getOpposite()};
             }
+            // Bereich absuchen: nach LANE_LENGTH Feldern zur Seite versetzen und parallel zurueck
+            if (laneStart == null || laneStartDir != lane) {
+                laneStart = feet;
+                laneStartDir = lane;
+            }
+            int along = Math.abs((feet.getX() - laneStart.getX()) * lane.getOffsetX() + (feet.getZ() - laneStart.getZ()) * lane.getOffsetZ());
+            if (along >= LANE_LENGTH && startShift(feet, tunnelY)) return null;
             Direction best = null;
             int bestGain = -1, bestRaw = 0;
             // Erst nur Richtungen in guter Gegend; gibt es keine, jede (nicht gleich /rtp)
@@ -715,26 +795,8 @@ final class DebrisTunnel {
                 step(feet, best, tunnelY, true);
                 return null;
             }
-            // Hier ist alles schon gesehen: zum naechsten Streifen versetzen (Seite mit mehr Ungesehenem)
-            Direction side = null;
-            int sideGain = 0;
-            for (Direction s2 : new Direction[] {lane.rotateYClockwise(), lane.rotateYCounterclockwise()}) {
-                if (!canStep(feet, s2)) continue;
-                // Lohnt der neue Streifen dort (in Gegenrichtung)?
-                int g = lookGain(feet.offset(s2, LANE_GAP).offset(lane), lane.getOpposite());
-                if (g > sideGain) {
-                    sideGain = g;
-                    side = s2;
-                }
-            }
-            if (side != null && sideGain >= MIN_LOOK_GAIN) {
-                shiftDir = side;
-                afterShift = lane.getOpposite();
-                shiftLeft = LANE_GAP;
-                step(feet, side, tunnelY, false);
-                shiftLeft--;
-                return null;
-            }
+            // Hier ist alles schon gesehen: zum naechsten Streifen versetzen
+            if (startShift(feet, tunnelY)) return null;
             // Auch daneben schon gesehen: weiter weg neues Gestein suchen (erst gute Gegend, dann jede)
             if (goToFrontier(feet, tunnelY, true) || goToFrontier(feet, tunnelY, false)) return null;
         }
@@ -781,6 +843,27 @@ final class DebrisTunnel {
         return "Der Tunnel kommt hier nicht weiter (Lava, Leere)";
     }
 
+    /**
+     * Zum naechsten Streifen versetzen ({@link #LANE_GAP} zur Seite, dann in Gegenrichtung): immer zur selben Seite wie
+     * zuletzt (Schlangenlinie ueber den Bereich), geht das nicht, zur anderen. Nur wenn der neue Streifen Neues zeigt.
+     */
+    private boolean startShift(BlockPos feet, int tunnelY) {
+        Direction first = sweepSide != null && sweepSide.getAxis() != lane.getAxis() ? sweepSide : lane.rotateYClockwise();
+        for (Direction s2 : new Direction[] {first, first.getOpposite()}) {
+            if (!canStep(feet, s2)) continue;
+            if (lookGain(feet.offset(s2, LANE_GAP).offset(lane), lane.getOpposite()) < MIN_LOOK_GAIN) continue;
+            sweepSide = s2;
+            shiftDir = s2;
+            afterShift = lane.getOpposite();
+            shiftLeft = LANE_GAP;
+            laneStart = null;
+            step(feet, s2, tunnelY, false);
+            shiftLeft--;
+            return true;
+        }
+        return false;
+    }
+
     /** Ab {@code first} geradeaus in Richtung {@code d} weiter (auf die Tunnelhoehe zu) - bis {@link #TUNNEL_AHEAD} Felder. */
     private List<BlockPos> straight(BlockPos first, Direction d, int tunnelY) {
         List<BlockPos> cells = new ArrayList<>();
@@ -805,7 +888,7 @@ final class DebrisTunnel {
     /** Hier laesst sich ein Bodenblock setzen: frei, keine Fluessigkeit. */
     private boolean bridgeable(BlockPos p) {
         BlockState st = mc.world.getBlockState(p);
-        return st.isReplaceable() && st.getFluidState().isEmpty() && !hurts(st);
+        return st.isReplaceable() && st.getFluidState().isEmpty() && !hurts(p);
     }
 
     /**
@@ -962,7 +1045,7 @@ final class DebrisTunnel {
         int digs = 0;
         for (BlockPos c : clearance(from, to)) {
             if (open(c)) {
-                if (hurts(mc.world.getBlockState(c))) return -1;
+                if (hurts(c)) return -1;
                 continue;
             }
             if (!digSafe(c, from)) return -1;
@@ -971,7 +1054,7 @@ final class DebrisTunnel {
         if (needFloor && !floorSolid(to)) return -1;
         // Neben dem neuen Platz keine Lava und kein Feuer
         for (BlockPos c : new BlockPos[] {to, to.up()}) {
-            for (Direction d : HORIZONTAL) if (hurts(mc.world.getBlockState(c.offset(d)))) return -1;
+            for (Direction d : HORIZONTAL) if (hurts(c.offset(d))) return -1;
         }
         return digs;
     }
@@ -1002,13 +1085,13 @@ final class DebrisTunnel {
         for (int k = 1; k <= limit + 1; k++) {
             BlockPos c = edge.down(k);
             BlockState st = mc.world.getBlockState(c);
-            if (!st.getFluidState().isEmpty() || hurts(st)) return null;
+            if (!st.getFluidState().isEmpty() || hurts(c)) return null;
             if (open(c)) continue;
             if (k <= 2) return null; // Boden da oder nur 1 tiefer: normaler Schritt
             BlockPos land = edge.down(k - 1);
             if (!floorSolid(land)) return null;
             for (BlockPos n : new BlockPos[] {land, land.up()}) {
-                for (Direction h : HORIZONTAL) if (hurts(mc.world.getBlockState(n.offset(h)))) return null;
+                for (Direction h : HORIZONTAL) if (hurts(n.offset(h))) return null;
             }
             return land;
         }
@@ -1020,7 +1103,7 @@ final class DebrisTunnel {
         int digs = 0;
         for (BlockPos c : clearance(from, land)) {
             if (open(c)) {
-                if (hurts(mc.world.getBlockState(c))) return -1;
+                if (hurts(c)) return -1;
                 continue;
             }
             if (!digSafe(c, from)) return -1;
@@ -1033,7 +1116,7 @@ final class DebrisTunnel {
     private boolean floorSolid(BlockPos at) {
         BlockPos f = at.down();
         BlockState st = mc.world.getBlockState(f);
-        if (st.getCollisionShape(mc.world, f).isEmpty() || hurts(st)) return false;
+        if (st.getCollisionShape(mc.world, f).isEmpty() || hurts(f)) return false;
         return !(st.getBlock() instanceof FallingBlock) || !open(f.down());
     }
 
@@ -1042,20 +1125,26 @@ final class DebrisTunnel {
      * {@code goals}. Leer = schon da, null = keiner.
      */
     private List<BlockPos> route(BlockPos start, Set<BlockPos> goals, BlockPos toward) {
-        if (goals.contains(start)) return List.of();
+        return route(start, goals::contains, toward, p -> guess(p, toward));
+    }
+
+    /** Wie oben, Ziel als Bedingung, eigene Schaetzung der Restkosten. */
+    private List<BlockPos> route(BlockPos start, java.util.function.Predicate<BlockPos> goals, BlockPos toward,
+                                 java.util.function.ToIntFunction<BlockPos> guess) {
+        if (goals.test(start)) return List.of();
         int minY = Math.min(start.getY(), toward.getY()) - ROUTE_DY, maxY = Math.max(start.getY(), toward.getY()) + ROUTE_DY;
         Map<BlockPos, BlockPos> prev = new HashMap<>();
         Map<BlockPos, Integer> cost = new HashMap<>();
         PriorityQueue<long[]> queue = new PriorityQueue<>((a, b) -> Long.compare(a[0], b[0]));
         prev.put(start, start);
         cost.put(start, 0);
-        queue.add(new long[] {guess(start, toward), start.asLong()});
+        queue.add(new long[] {guess.applyAsInt(start), start.asLong()});
         while (!queue.isEmpty() && cost.size() < ROUTE_NODES) {
             long[] top = queue.poll();
             BlockPos cur = BlockPos.fromLong(top[1]);
             int c = cost.get(cur);
-            if (top[0] > c + guess(cur, toward)) continue;
-            if (goals.contains(cur)) {
+            if (top[0] > c + guess.applyAsInt(cur)) continue;
+            if (goals.test(cur)) {
                 ArrayDeque<BlockPos> out = new ArrayDeque<>();
                 for (BlockPos p = cur; !p.equals(start); p = prev.get(p)) out.addFirst(p);
                 return new ArrayList<>(out);
@@ -1071,7 +1160,7 @@ final class DebrisTunnel {
                     if (old != null && old <= nc) continue;
                     cost.put(n, nc);
                     prev.put(n, cur);
-                    queue.add(new long[] {nc + guess(n, toward), n.asLong()});
+                    queue.add(new long[] {nc + guess.applyAsInt(n), n.asLong()});
                 }
                 // Springen, wenn es anders nicht geht - teuer, damit ein Weg zu Fuss immer vorgeht
                 BlockPos land = dropLanding(cur, d);
@@ -1084,7 +1173,7 @@ final class DebrisTunnel {
                 if (old != null && old <= nc) continue;
                 cost.put(land, nc);
                 prev.put(land, cur);
-                queue.add(new long[] {nc + guess(land, toward), land.asLong()});
+                queue.add(new long[] {nc + guess.applyAsInt(land), land.asLong()});
             }
         }
         return null;
@@ -1132,7 +1221,7 @@ final class DebrisTunnel {
             BlockPos cellDig = null;
             for (BlockPos c : clearance(from, cell)) {
                 if (open(c)) {
-                    if (hurts(mc.world.getBlockState(c))) bad = true;
+                    if (hurts(c)) bad = true;
                     continue;
                 }
                 if (!digSafe(c, from)) {
@@ -1141,7 +1230,8 @@ final class DebrisTunnel {
                     break;
                 }
                 if (k == 0) nextClear = false;
-                if (cellDig == null && inReach(c)) cellDig = c.toImmutable();
+                // Nicht unter den eigenen Fuessen (der Weg fuehrt erst weg und dann dort runter): spaeter, von dort aus
+                if (cellDig == null && inReach(c) && digSafe(c, feet)) cellDig = c.toImmutable();
             }
             if (bad) {
                 if (k == 0) {
@@ -1249,6 +1339,7 @@ final class DebrisTunnel {
             return;
         }
         target = b.toImmutable();
+        targetDebris = isDebris(target);
         walking = false;
         targetTicks = 0;
         blockedTicks = 0;
@@ -1267,11 +1358,17 @@ final class DebrisTunnel {
             return;
         }
         // Jetzt (neu aufgedeckt) Lava daneben: sofort aufhoeren
-        if (!digSafe(target, feet)) {
+        if (!digSafe(target, null)) {
             mc.interactionManager.cancelBlockBreaking();
             avoid.add(target);
             target = null;
             dropPath();
+            return;
+        }
+        // Liegt (noch) unter den eigenen Fuessen: erst weitergehen, der Weg bleibt
+        if (!digSafe(target, feet)) {
+            mc.interactionManager.cancelBlockBreaking();
+            target = null;
             return;
         }
         if (!betterHotbarTool(target) && !host.selectTool()) return;
@@ -1420,6 +1517,17 @@ final class DebrisTunnel {
         stillTicks = 0;
         if (target.equals(shaftDig)) shaftDig = null;
         mined.add(target);
+        revealAround(target);
+        if (targetDebris) {
+            // Debris weg: zuerst den Drop holen (faellt er runter, hinterher) - nicht weitergraben
+            collectUntil = System.currentTimeMillis() + 4000;
+            target = null;
+            walking = false;
+            path.clear();
+            pathFor = null;
+            releaseMovement();
+            return;
+        }
         target = null;
         walking = false;
         if (!path.isEmpty()) {
@@ -1502,11 +1610,23 @@ final class DebrisTunnel {
         if (h < 0 || h > MAX_HARDNESS && !st.isOf(Blocks.ANCIENT_DEBRIS) || st.hasBlockEntity()) return false;
         if (!st.getFluidState().isEmpty()) return false;
         if (feet != null && b.getX() == feet.getX() && b.getZ() == feet.getZ() && b.getY() < feet.getY() && !b.equals(shaftDig)) return false;
-        if (mc.world.getBlockState(b.up()).getBlock() instanceof FallingBlock) return false;
+        if (fallsOn(b)) return false;
         for (Direction d : Direction.values()) {
             if (!mc.world.getFluidState(b.offset(d)).isEmpty()) return false;
         }
         return true;
+    }
+
+    /** Ueber {@code b} liegt Kies/Sand, der nachrutschen wuerde - nur echter (an Luft), im Gestein zeigt der Anti-Xray falsche. */
+    private boolean fallsOn(BlockPos b) {
+        BlockPos up = b.up();
+        return mc.world.getBlockState(up).getBlock() instanceof FallingBlock && exposed(up);
+    }
+
+    /** Grenzt an Luft oder Fluessigkeit - nur solche Bloecke zeigt der Server echt. */
+    private boolean exposed(BlockPos p) {
+        for (Direction d : Direction.values()) if (seeThrough(p.offset(d))) return true;
+        return false;
     }
 
     /** Begehbar: keine Kollision, keine Fluessigkeit. */
@@ -1518,6 +1638,16 @@ final class DebrisTunnel {
     private static boolean hurts(BlockState s) {
         return s.isIn(BlockTags.FIRE) || s.isIn(BlockTags.CAMPFIRES) || s.isOf(Blocks.MAGMA_BLOCK) || s.isOf(Blocks.WITHER_ROSE)
             || s.isOf(Blocks.POINTED_DRIPSTONE) || s.getFluidState().isIn(FluidTags.LAVA);
+    }
+
+    /**
+     * Tut weh - Lava und Feuer immer (die sind echt); Magma nur, wenn es an Luft grenzt: im festen Gestein zeigt der
+     * Anti-Xray falsche Bloecke, darunter Magma - wird dort gegraben, zeigt der Server den echten Block.
+     */
+    private boolean hurts(BlockPos p) {
+        BlockState st = mc.world.getBlockState(p);
+        if (!hurts(st)) return false;
+        return !st.isOf(Blocks.MAGMA_BLOCK) || exposed(p);
     }
 
     private void releaseMovement() {
