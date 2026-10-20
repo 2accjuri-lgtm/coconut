@@ -184,6 +184,9 @@ final class DebrisTunnel {
     private int stillTicks;
     /** Pause nach einem Fehlversuch; senkrechter Schacht: dieser Block unter den Fuessen darf weg. */
     private int pause;
+    /** Lava: letzter sicherer Stand (dorthin zurueck) und das Ziel beim Rausschwimmen. */
+    private BlockPos lastSafe, escapeTo;
+    private int lavaTicks;
     /** Gerade Debris abgebaut: bis dahin (ms) erst den Drop einsammeln, bevor es weitergeht. */
     private long collectUntil;
     private boolean targetDebris;
@@ -248,6 +251,7 @@ final class DebrisTunnel {
     /** Nur einsammeln (vor einem /rtp): zum naechsten Debris-Drop laufen bzw. graben. */
     void collectOnly() {
         BlockPos feet = mc.player.getBlockPos();
+        if (lavaEscape(feet)) return;
         if (target != null) {
             mineTick(feet);
             return;
@@ -269,6 +273,7 @@ final class DebrisTunnel {
      */
     String tick(int tunnelY, int radius) {
         BlockPos feet = mc.player.getBlockPos();
+        if (lavaEscape(feet)) return null;
         if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
         // Kommt nicht voran (plant und verwirft immer wieder dasselbe): diese Richtung lassen, andere nehmen
         if (mc.player.isOnGround() && !feet.equals(stillAt)) {
@@ -344,6 +349,81 @@ final class DebrisTunnel {
         if (System.currentTimeMillis() < collectUntil && looseDebris()) return null;
         if (planToDebris(feet)) return null;
         return tunnelStep(feet, tunnelY);
+    }
+
+    // ------------------------------------------------------------------ Lava
+
+    /**
+     * In Lava gefallen: alles liegen lassen, springen (in Lava steigt man so auf) und zum naechsten sicheren Stand am
+     * Ufer - am liebsten dahin, wo er zuletzt sicher stand. Die Totems halten ihn so lange am Leben.
+     * @return true, solange er rausschwimmt
+     */
+    private boolean lavaEscape(BlockPos feet) {
+        boolean inLava = mc.player.isInLava();
+        // Erst fertig, wenn er wieder fest auf sicherem Boden steht - an der Oberflaeche taucht er sonst kurz auf und
+        // wieder ein (dann liesse er jedes Mal los)
+        if (!inLava && (lavaTicks == 0 || mc.player.isOnGround() && standable(feet))) {
+            if (lavaTicks > 0) {
+                escapeTo = null;
+                releaseMovement();
+                host.info("Aus der Lava raus.");
+            }
+            lavaTicks = 0;
+            if (mc.player.isOnGround() && standable(feet)) lastSafe = feet;
+            return false;
+        }
+        if (lavaTicks++ == 0) {
+            host.info("In Lava gefallen - schwimme raus.");
+            mc.interactionManager.cancelBlockBreaking();
+            target = null;
+            bridge = null;
+            path.clear();
+            pathFor = null;
+            pathItem = null;
+            escapeTo = null;
+        }
+        // Ziel alle paar Ticks neu waehlen (man treibt ab, der Rand ist erst im Schwimmen zu sehen)
+        if (escapeTo == null || lavaTicks % 20 == 0 || !standable(escapeTo)) escapeTo = findEscape(feet);
+        mc.options.sneakKey.setPressed(false);
+        mc.options.sprintKey.setPressed(false);
+        mc.options.jumpKey.setPressed(true);
+        if (escapeTo == null) {
+            mc.options.forwardKey.setPressed(false);
+            return true;
+        }
+        Vec3d goal = Vec3d.ofBottomCenter(escapeTo), pos = mc.player.getEntityPos();
+        head.look((float) Math.toDegrees(Math.atan2(-(goal.x - pos.x), goal.z - pos.z)), 0);
+        steerTo(goal);
+        return true;
+    }
+
+    /** So lange (Ticks) schwimmt er schon in Lava (0 = nicht drin). */
+    int lavaTicks() {
+        return lavaTicks;
+    }
+
+    /** Hier kann man sicher stehen: Fuss- und Kopffeld frei, fester Boden, keine Lava im Feld oder daneben. */
+    private boolean standable(BlockPos c) {
+        if (!open(c) || !open(c.up()) || !floorSolid(c)) return false;
+        for (BlockPos p : new BlockPos[] {c, c.up()}) {
+            for (Direction d : HORIZONTAL) if (mc.world.getFluidState(p.offset(d)).isIn(FluidTags.LAVA)) return false;
+        }
+        return true;
+    }
+
+    /** Naechster sichere Stand am Lavaufer (bis 8 Bloecke, bis 3 hoeher) - der letzte sichere zuerst, wenn nah. */
+    private BlockPos findEscape(BlockPos feet) {
+        if (lastSafe != null && lastSafe.getSquaredDistance(feet) <= 64 && standable(lastSafe)) return lastSafe;
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        for (int dx = -8; dx <= 8; dx++) for (int dz = -8; dz <= 8; dz++) for (int dy = -1; dy <= 3; dy++) {
+            BlockPos c = feet.add(dx, dy, dz);
+            double d = dx * dx + dz * dz + dy * dy * 2;
+            if (d >= bestD || !standable(c)) continue;
+            best = c;
+            bestD = d;
+        }
+        return best;
     }
 
     // ------------------------------------------------------------------ Debris finden

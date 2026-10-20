@@ -753,7 +753,8 @@ public class Farmer extends Module {
         // 3 Totems in 20 s: hier stirbt er gleich - weg (nicht am Spawn, nicht schon unterwegs)
         long nowMs = System.currentTimeMillis();
         while (!pops.isEmpty() && nowMs - pops.peekFirst() > POP_WINDOW_MS) pops.pollFirst();
-        if (pops.size() >= POP_LIMIT && phase != Phase.RTP && phase != Phase.RTP_MENU && phase != Phase.RTP_WAIT && !atSpawn()) {
+        // (in Lava erst 10 s selbst rausschwimmen - erst dann per /rtp weg)
+        if (pops.size() >= POP_LIMIT && (!mc.player.isInLava() || debris.lavaTicks() > 200) && phase != Phase.RTP && phase != Phase.RTP_MENU && phase != Phase.RTP_WAIT && !atSpawn()) {
             pops.clear();
             startRtp(POP_LIMIT + " Totems in 20 s");
             return;
@@ -1577,6 +1578,11 @@ public class Farmer extends Module {
         // Wenig Leben durch einen Mob: nicht riskieren - zum Spawn, dort heilen
         if (mobDanger()) {
             startSpawn(String.format(Locale.ROOT, "Nur noch %.0f Leben", mc.player.getHealth()));
+            return;
+        }
+        // In Lava: nur rausschwimmen - kein Shop, kein Essen, kein Liefern (ein Menue in der Lava waere der Tod)
+        if (kind().nether() && mc.player.isInLava()) {
+            debris.tick(debrisY.get(), radius.get());
             return;
         }
         // Drops zaehlen als Fortschritt
