@@ -162,12 +162,12 @@ public abstract class EspBase extends Module {
         this.tracerColor.set(color);
         if (this.tracerColor.a <= 0) return;
 
-        double x = MathHelper.lerp(event.tickDelta, entity.lastX, entity.getX());
-        double y = MathHelper.lerp(event.tickDelta, entity.lastY, entity.getY());
-        double z = MathHelper.lerp(event.tickDelta, entity.lastZ, entity.getZ());
-        double height = entity.getBoundingBox().maxY - entity.getBoundingBox().minY;
+        Box box = this.worldBox(entity, event.tickDelta);
+        double x = (box.minX + box.maxX) / 2.0;
+        double y = (box.minY + box.maxY) / 2.0;
+        double z = (box.minZ + box.maxZ) / 2.0;
 
-        event.renderer.line(RenderUtils.center.x, RenderUtils.center.y, RenderUtils.center.z, x, y + height / 2.0, z, this.tracerColor);
+        event.renderer.line(RenderUtils.center.x, RenderUtils.center.y, RenderUtils.center.z, x, y, z, this.tracerColor);
     }
 
     private void drawBoundingBox(Render3DEvent event, Entity entity) {
@@ -177,13 +177,20 @@ public abstract class EspBase extends Module {
         this.lineColor.set(color);
         this.sideColor.set(color).a((int) (this.sideColor.a * this.fillOpacity.get()));
 
-        double x = MathHelper.lerp(event.tickDelta, entity.lastRenderX, entity.getX()) - entity.getX();
-        double y = MathHelper.lerp(event.tickDelta, entity.lastRenderY, entity.getY()) - entity.getY();
-        double z = MathHelper.lerp(event.tickDelta, entity.lastRenderZ, entity.getZ()) - entity.getZ();
-
-        Box box = entity.getBoundingBox();
-        event.renderer.box(x + box.minX, y + box.minY, z + box.minZ, x + box.maxX, y + box.maxY, z + box.maxZ,
+        Box box = this.worldBox(entity, event.tickDelta);
+        event.renderer.box(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ,
             this.sideColor, this.lineColor, this.shapeMode.get(), 0);
+    }
+
+    /**
+     * Kasten in Weltkoordinaten, fluessig zwischen zwei Ticks. Standard ist die Hitbox;
+     * Unterklassen duerfen etwas anderes liefern (Display-Entities haben keine Hitbox).
+     */
+    protected Box worldBox(Entity entity, double tickDelta) {
+        double x = MathHelper.lerp(tickDelta, entity.lastRenderX, entity.getX()) - entity.getX();
+        double y = MathHelper.lerp(tickDelta, entity.lastRenderY, entity.getY()) - entity.getY();
+        double z = MathHelper.lerp(tickDelta, entity.lastRenderZ, entity.getZ()) - entity.getZ();
+        return entity.getBoundingBox().offset(x, y, z);
     }
 
     public boolean shouldSkip(Entity entity) {

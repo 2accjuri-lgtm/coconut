@@ -104,7 +104,7 @@ public abstract class MinecraftClientMixin {
     /** Das Glow-ESP faerbt Entities ueber den Vanilla-Umriss - Spieler- und Entity-ESP. */
     @ModifyReturnValue(method = "hasOutline", at = @At("RETURN"))
     private boolean hasOutline(boolean original, Entity entity) {
-        for (EspBase esp : new EspBase[] {Modules.get(PlayerESP.class), Modules.get(EntityESP.class)}) {
+        for (EspBase esp : new EspBase[] {Modules.get(PlayerESP.class), Modules.get(EntityESP.class), Modules.get(coconut.modules.render.CustomESP.class)}) {
             if (esp != null && esp.isGlow() && !esp.shouldSkip(entity) && esp.getColor(entity) != null) return true;
         }
         coconut.modules.fun.FunVisuals visuals = Modules.get(coconut.modules.fun.FunVisuals.class);

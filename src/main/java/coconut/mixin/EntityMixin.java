@@ -63,7 +63,7 @@ public abstract class EntityMixin {
     /** Ein ESP, das diese Entity ohnehin anmalt, will sie auch sehen. */
     @Unique
     private static boolean coconut$drawnByEsp(Entity entity) {
-        for (EspBase esp : new EspBase[] {Modules.get(PlayerESP.class), Modules.get(EntityESP.class)}) {
+        for (EspBase esp : new EspBase[] {Modules.get(PlayerESP.class), Modules.get(EntityESP.class), Modules.get(coconut.modules.render.CustomESP.class)}) {
             if (esp != null && esp.isActive() && !esp.shouldSkip(entity)) return true;
         }
 

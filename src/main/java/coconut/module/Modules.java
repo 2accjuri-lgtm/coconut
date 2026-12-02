@@ -46,6 +46,7 @@ public class Modules {
         register(new coconut.modules.render.blockesp.BlockESP(), "Esp");
         register(new coconut.modules.render.EntityESP(), "Esp");
         register(new coconut.modules.render.PlayerESP(), "Esp");
+        register(new coconut.modules.render.CustomESP(), "Esp");
         register(new coconut.modules.render.AntiInvis(), "Player");
         register(new coconut.modules.render.Freecam(), "Player");
         register(new coconut.modules.render.Freelook(), "Player");
