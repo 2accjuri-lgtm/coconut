@@ -128,6 +128,11 @@ final class DebrisTunnel {
     private static final long ITEM_RETRY_MS = 5_000;
     /** Block ging nach einem Versuch nicht kaputt: so lange Pause (0,7 s), dann nochmal - danach andere Richtung. */
     private static final int RETRY_PAUSE = 14;
+    /**
+     * Gerade gelandet: so viele Ticks am Boden warten, bevor ein Block angefangen wird. Im Landetick haelt der Server
+     * den Spieler oft noch fuer "in der Luft" (5x langsamer) und setzt den schon abgebauten Block zurueck.
+     */
+    private static final int LAND_SETTLE = 3;
     /** Zu einem Debris hoechstens so oft einen Weg planen. */
     private static final int MAX_PLANS = 8;
     /** Ueber der Tunnelhoehe und so lange (Ticks) nicht tiefer gekommen, obwohl jeder Weg probiert wurde: /rtp. */
@@ -196,6 +201,8 @@ final class DebrisTunnel {
     private int stillTicks;
     /** Pause nach einem Fehlversuch; senkrechter Schacht: dieser Block unter den Fuessen darf weg. */
     private int pause;
+    /** Wie viele Ticks am Stueck er schon auf dem Boden steht (fuer {@link #LAND_SETTLE}). */
+    private int groundTicks;
     /** Lava: letzter sicherer Stand (dorthin zurueck) und das Ziel beim Rausschwimmen. */
     private BlockPos lastSafe, escapeTo;
     private int lavaTicks;
@@ -305,6 +312,7 @@ final class DebrisTunnel {
 
     /** Nur einsammeln (vor einem /rtp): zum naechsten Debris-Drop laufen bzw. graben. */
     void collectOnly() {
+        countGround();
         BlockPos feet = mc.player.getBlockPos();
         if (lavaEscape(feet)) return;
         if (target != null) {
@@ -327,6 +335,7 @@ final class DebrisTunnel {
      * @return Grund fuer ein /rtp, sonst null
      */
     String tick(int tunnelY, int radius) {
+        countGround();
         BlockPos feet = mc.player.getBlockPos();
         if (workingSpot != null && !AncientMiningPlan.containsStand(workingSpot, feet)) workingSpot = null;
         if (approachSpot != null && AncientMiningPlan.containsStand(approachSpot, feet)) {
@@ -1589,6 +1598,26 @@ final class DebrisTunnel {
 
     // ------------------------------------------------------------------ Abbauen
 
+    private void countGround() {
+        groundTicks = mc.player.isOnGround() ? Math.min(groundTicks + 1, 1000) : 0;
+    }
+
+    /**
+     * Statt des geplanten Ziels den Block im Fadenkreuz nehmen. War der schon einmal abgebaut und ist wieder da, hat der
+     * Server ihn zurueckgesetzt: das zaehlt als Fehlversuch fuer diesen Block (sonst endlos: Ziel - Block davor - Ziel).
+     */
+    private void retarget(BlockPos in) {
+        if (mined.remove(in)) {
+            failed(in);
+            return;
+        }
+        target = in;
+        targetDebris = isDebris(in);
+        clearExposureSnapshot();
+        targetTicks = 0;
+        aimTicks = 1; // liegt schon im Fadenkreuz
+    }
+
     private void startMining(BlockPos b) {
         // Schon einmal abgebaut und wieder da: der Server hat ihn zurueckgesetzt - Fehlversuch
         if (mined.remove(b)) {
@@ -1641,11 +1670,7 @@ final class DebrisTunnel {
             BlockPos in = hit == null ? null : hit.getBlockPos().toImmutable();
             // Schaut schon auf einen Block, der ohnehin weg muss: den zuerst (kein Warten aufs genaue Zielen)
             if (in != null && !open(in) && plannedDig(in) && digSafe(in, feet)) {
-                target = in;
-                targetDebris = isDebris(in);
-                clearExposureSnapshot();
-                targetTicks = 0;
-                aimTicks = 1; // liegt schon im Fadenkreuz
+                retarget(in);
                 return;
             }
             // Ein Block davor (Kante, Nische, Stufe ueber dem Weg) verdeckt das Ziel: den zuerst - sonst zielt er immer
@@ -1653,11 +1678,7 @@ final class DebrisTunnel {
             if (in != null && (plannedDig(target) || !retargeted) && in.getManhattanDistance(target) <= 3 && !open(in)
                 && digSafe(in, feet) && !pathFloor(in, feet)) {
                 retargeted = true;
-                target = in;
-                targetDebris = isDebris(in);
-                clearExposureSnapshot();
-                targetTicks = 0;
-                aimTicks = 1;
+                retarget(in);
                 return;
             }
             if (++blockedTicks > 20) {
@@ -1684,6 +1705,8 @@ final class DebrisTunnel {
         if (!target.equals(exposureTarget) || axis != attemptedAreaAxis) captureExposure(axis);
         diagnostics.work(targetDebris ? "ore" : "mining");
         BlockState st = mc.world.getBlockState(target);
+        // Gerade gelandet: kurz stehen, sonst rechnet der Server noch mit "in der Luft" und setzt den Block zurueck
+        if (mc.player.isOnGround() && groundTicks < LAND_SETTLE && !mc.interactionManager.isBreakingBlock()) return;
         float delta = st.calcBlockBreakingDelta(mc.player, mc.world, target);
         int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 600;
         if (++targetTicks > expected * 3 / 2 + 40) {
@@ -1808,9 +1831,9 @@ final class DebrisTunnel {
 
     /** Block weg: merken und - wenn ein Weg laeuft - im selben Tick den naechsten anfangen (kein leerer Tick). */
     private void brokeTarget(BlockPos feet) {
-        stillTicks = 0;
+        // Nur echter Fortschritt setzt den Waechter zurueck - ein Block, den der Server immer wieder zuruecksetzt, nicht
+        if (mined.add(target)) stillTicks = 0;
         if (target.equals(shaftDig)) shaftDig = null;
-        mined.add(target);
         revealAround(target);
         boolean area = attemptedAreaAxis != null;
         if (!targetExposure.isEmpty()) {
