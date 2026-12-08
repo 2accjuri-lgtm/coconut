@@ -410,7 +410,7 @@ public class Farmer extends Module {
     private static final int SLOT_FILTER = 49;
     private static final int SLOT_NEXT = 50;
     private static final int SLOT_CONFIRM = 8;
-    private static final Pattern DELIVERED_CHAT = Pattern.compile("Geliefert:\\s*(\\d[\\d.,]*?)\\.?\\s+Auszahlung:\\s*(\\$?\\d[\\d.,]*\\d|\\$?\\d)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DELIVERED_CHAT = Pattern.compile("G(?:e)?liefer(?:e)?t:\\s*(\\d[\\d.,]*?)\\.?\\s+\\p{L}+:\\s*(\\$?\\d[\\d.,]*\\d|\\$?\\d)", Pattern.CASE_INSENSITIVE);
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
 
@@ -806,7 +806,7 @@ public class Farmer extends Module {
             });
         }
         if (msg.overlay()) return;
-        if (text.contains("Geliefert")) deliveredChat = text;
+        if (text.contains("Geliefert") || text.contains("Glieferet")) deliveredChat = text;
     }
 
     @EventHandler
@@ -3856,7 +3856,7 @@ public class Farmer extends Module {
                 ItemStack filter = h.getSlot(SLOT_FILTER).getStack();
                 if (!filter.isEmpty() && filterClicks < 4 && ItemRecognizer.plain(filter.getName()).equalsIgnoreCase("Filter")) {
                     String marked = GuiParser.marked(ItemRecognizer.snapshot(SLOT_FILTER, filter).lore()).toLowerCase(Locale.ROOT);
-                    if (!marked.contains("geld pro item")) {
+                    if (!marked.contains("geld pro item") && !marked.contains("gäld pro item")) {
                         filterClicks++;
                         click(h, SLOT_FILTER);
                         return;
@@ -3882,8 +3882,9 @@ public class Farmer extends Module {
                         ItemStack s = h.getSlot(i).getStack();
                         if (s.isEmpty() || !orderKey().equals(Registries.ITEM.getId(s.getItem()).toString())) continue;
                         String name = ItemRecognizer.plain(s.getName()).toLowerCase(Locale.ROOT);
-                        if (!name.startsWith("order von")) continue;
-                        best = new BuyOrder(orderKey(), name, name.substring(9).trim(), 0, 0, 1, System.currentTimeMillis());
+                        if (!name.startsWith("order vo")) continue;
+                        String owner = name.replaceFirst("^order von?\\s*", "").trim();
+                        best = new BuyOrder(orderKey(), name, owner, 0, 0, 1, System.currentTimeMillis());
                         bestSlot = i;
                         info("Order nur am Namen erkannt (Tooltip unlesbar) - liefere trotzdem.");
                         dumpOrderMenu(h, "fallback");
@@ -3900,7 +3901,7 @@ public class Farmer extends Module {
                 String pageSig = sig.toString();
                 ItemStack next = h.getSlot(SLOT_NEXT).getStack();
                 if (page < ORDER_PAGES && !next.isEmpty() && !pageSig.equals(lastPageSig)
-                    && ItemRecognizer.plain(next.getName()).toLowerCase(Locale.ROOT).contains("chste")) {
+                    && ItemRecognizer.plain(next.getName()).toLowerCase(Locale.ROOT).contains("chst")) { // "Nächste" / "Nächsti Siite"
                     lastPageSig = pageSig;
                     page++;
                     click(h, SLOT_NEXT);
@@ -3917,7 +3918,9 @@ public class Farmer extends Module {
             case DELIVER_MENU -> {
                 ScreenHandler h = freshMenu(9);
                 if (h == null) return;
+                // "Ganzes Inventar liefern" (Schweizerdeutsch evtl. "Ganzes Inventar liefere")
                 int slot = slotNamed(h, "ganzes inventar");
+                if (slot < 0) slot = slotNamed(h, "inventar liefer");
                 if (slot < 0) {
                     finishOrder("Im Order-Menue fehlt \"Ganzes Inventar liefern\"", ORDER_ERROR_WAIT);
                     return;
@@ -3930,7 +3933,7 @@ public class Farmer extends Module {
                 if (h == null) return;
                 ItemStack confirm = h.getSlot(SLOT_CONFIRM).getStack();
                 List<String> lore = ItemRecognizer.snapshot(SLOT_CONFIRM, confirm).lore();
-                boolean ours = lore.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("du lieferst"));
+                boolean ours = lore.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("du liefer")); // "Du lieferst" / "Du lieferisch"
                 if (confirm.isEmpty() || !ours) {
                     finishOrder("Lieferung nicht bestaetigbar (kein \"Du lieferst\")", ORDER_ERROR_WAIT);
                     return;

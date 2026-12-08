@@ -11,7 +11,9 @@ import java.util.regex.Pattern;
  *
  * <p>Erkannt wird am Inhalt, nicht am Fenstertitel: ein Angebot hat "Preis:", "Verkaeufer:"
  * und "Laeuft ab in:", eine Order hat "Preis pro Stueck:" und "x/y Geliefert". Umlaute
- * duerfen auch als ae/oe/ue kommen. Unvollstaendige Plaetze werden nicht geraten, sondern als
+ * duerfen auch als ae/oe/ue kommen. Schweizerdeutsch (Spielsprache) wird mitgelesen: "Order vo",
+ * "Priis pro Stück", "Glieferet".
+ * Unvollstaendige Plaetze werden nicht geraten, sondern als
  * ungueltig gezaehlt.
  */
 public final class GuiParser {
@@ -21,7 +23,7 @@ public final class GuiParser {
     private static final Pattern SELLER = Pattern.compile("^Verk(?:ä|ae)ufer:\\s*(\\S+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern EXPIRES = Pattern.compile("^L(?:ä|ae)uft ab in:\\s*(.+)$", Pattern.CASE_INSENSITIVE);
 
-    private static final Pattern ORDER_OWNER = Pattern.compile("^Order von\\s+(\\S+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORDER_OWNER = Pattern.compile("^Order von?\\s+(\\S+)", Pattern.CASE_INSENSITIVE);
 
     /** Die eigene Order heisst auf HugoSMP so - sie ist keine Konkurrenz und kein Marktpreis. */
     private static final Pattern OWN_ORDER = Pattern.compile("^Deine Order\\b", Pattern.CASE_INSENSITIVE);
@@ -31,12 +33,12 @@ public final class GuiParser {
      * {@code >}; nur die erste Wahl ("Alle Auktionen anzeigen", "Alle Orders") zeigt den Markt.
      */
     private static final Pattern VIEW_BUTTON = Pattern.compile("^Deine (Auktionen|Orders)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern UNIT_PRICE = Pattern.compile("^Preis pro St(?:ü|ue)ck:\\s*" + AMOUNT, Pattern.CASE_INSENSITIVE);
+    private static final Pattern UNIT_PRICE = Pattern.compile("^Pr(?:ei|ii)s pro St(?:ü|ue)ck:\\s*" + AMOUNT, Pattern.CASE_INSENSITIVE);
 
     /** ANNAHME: Die Seitennummer steht in einem Knopf-Tooltip als "Seite 3" oder "Seite 3/12". */
     private static final Pattern PAGE = Pattern.compile("\\bSeite\\s*(\\d+)(?:\\s*/\\s*\\d+)?", Pattern.CASE_INSENSITIVE);
 
-    private static final Pattern DELIVERED = Pattern.compile("^" + AMOUNT + "\\s*/\\s*" + AMOUNT + "\\s+Geliefert", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DELIVERED = Pattern.compile("^" + AMOUNT + "\\s*/\\s*" + AMOUNT + "\\s+G(?:e)?liefer(?:e)?t", Pattern.CASE_INSENSITIVE);
 
     private GuiParser() {}
 
@@ -145,7 +147,7 @@ public final class GuiParser {
         for (String raw : slot.lore()) {
             String line = raw.trim();
             Matcher m;
-            if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = Money.parse(m.group(1));
+            if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = unitPrice(line, m.group(1));
             else if ((m = DELIVERED.matcher(line)).find()) {
                 // Stueckzahlen: Punkte sind dort Tausendertrenner ("12.345/1.000.000 Geliefert")
                 delivered = Money.parseCount(m.group(1));
@@ -166,6 +168,12 @@ public final class GuiParser {
         return "";
     }
 
+    /** Stueckpreis; Schweizerdeutsch schreibt Punkte als Tausendertrenner ("Priis pro Stück: $378.001"). */
+    private static double unitPrice(String line, String amount) {
+        boolean swiss = line.regionMatches(true, 0, "Priis", 0, 5) && amount.trim().matches("\\$?\\s*\\d{1,3}(\\.\\d{3})+");
+        return swiss ? Money.parseCount(amount) : Money.parse(amount);
+    }
+
     public static BuyOrder parseOrder(SlotSnapshot slot, long now) {
         Matcher owner = slot.name() == null ? null : ORDER_OWNER.matcher(slot.name().trim());
         if (owner == null || !owner.find()) return null;
@@ -176,7 +184,7 @@ public final class GuiParser {
         for (String raw : slot.lore()) {
             String line = raw.trim();
             Matcher m;
-            if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = Money.parse(m.group(1));
+            if ((m = UNIT_PRICE.matcher(line)).find()) unitPrice = unitPrice(line, m.group(1));
             else if ((m = DELIVERED.matcher(line)).find()) {
                 // Stueckzahlen: Punkte sind dort Tausendertrenner ("12.345/1.000.000 Geliefert")
                 delivered = Money.parseCount(m.group(1));
@@ -195,7 +203,7 @@ public final class GuiParser {
         if (slot.name() != null) lines.add(slot.name());
         lines.addAll(slot.lore());
         for (String line : lines) {
-            if (line.contains("Preis") || line.contains("Order von")) return 0;
+            if (line.contains("Preis") || line.contains("Priis") || line.startsWith("Order vo")) return 0;
             Matcher m = PAGE.matcher(line);
             if (m.find()) {
                 try {

@@ -53,6 +53,20 @@ class GuiParserTest {
     }
 
     @Test
+    void readsSwissGermanOrder() {
+        // Spielsprache Schweizerdeutsch (HugoSMP-Mitschnitt 2026-12-08)
+        SlotSnapshot s = new SlotSnapshot(1, "minecraft:ancient_debris", "Antiker Schrott", 1, 64, true, "Order vo TheRedDe4th",
+            List.of("Antiker Schrott", "Priis pro Stück: $378.001", "", "1,877/3,000 Glieferet",
+                "$709.507.877/$1.134.003.000 Usbezahlt", "", "Klick, um TheRedDe4th Antiker Schrott z'liefere"));
+        BuyOrder o = GuiParser.parseOrder(s, T0);
+        assertNotNull(o);
+        assertEquals("TheRedDe4th", o.owner());
+        assertEquals(378_001, o.unitPrice(), 1e-9);
+        assertEquals(1_877, o.delivered());
+        assertEquals(3_000, o.target());
+    }
+
+    @Test
     void readsSortAndStackFilter() {
         ParsedPage page = GuiParser.parse(List.of(Fixtures.filterSlot("Niedrigster Preis", "Nur ganze Stacks"),
             Fixtures.listingSlot(0, "minecraft:bamboo", 64, "$4,444", "A", "1h")), T0);
