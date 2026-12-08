@@ -150,13 +150,22 @@ public class AutoBuilder extends Module {
 
     final Setting<Boolean> singleLayer = sgBuild.add(new BoolSetting.Builder()
         .name("single-layer")
-        .description("Nur eine Ebene bauen und danach aufhören. Welche, stellst du bei \"Ebene\" ein.")
+        .description("Nur bestimmte Ebenen bauen (von – bis) und danach aufhören.")
         .defaultValue(false)
         .build());
 
     final Setting<Integer> layerNumber = sgBuild.add(new IntSetting.Builder()
         .name("layer")
-        .description("Diese Ebene wird gebaut, wenn \"Nur eine Ebene\" an ist. 1 = unterste Ebene der Schematic.")
+        .description("Erste Ebene, die gebaut wird. 1 = unterste Ebene der Schematic.")
+        .defaultValue(1)
+        .range(1, 512)
+        .sliderRange(1, 64)
+        .visible(singleLayer::get)
+        .build());
+
+    final Setting<Integer> layerTo = sgBuild.add(new IntSetting.Builder()
+        .name("layer-to")
+        .description("Letzte Ebene, die gebaut wird. Gleich der ersten = nur eine Ebene.")
         .defaultValue(1)
         .range(1, 512)
         .sliderRange(1, 64)

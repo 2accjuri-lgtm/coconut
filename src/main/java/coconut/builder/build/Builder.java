@@ -382,6 +382,7 @@ public final class Builder {
 
     /** Schematic aus Datei (Schematic-Koordinaten). Drehung/Spiegelung werden zurueckgesetzt. */
     public void setSchematic(Schematic s) {
+        layerMode = false;
         this.source = s;
         this.worldAnchored = false;
         this.rotation = BlockRotation.NONE;

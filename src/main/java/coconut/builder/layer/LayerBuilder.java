@@ -74,8 +74,9 @@ public final class LayerBuilder {
     private long ticks;
     /** Aktuelle Ebene (Y), MIN_VALUE = noch keine. */
     private int layerY = Integer.MIN_VALUE;
-    /** Nur diese Ebene bauen (Y), null = alle. */
+    /** Nur diese Ebenen bauen (Y von/bis), null = alle. */
     private Integer onlyY;
+    private int toY;
     /** Unterste Ebene der ganzen Schematic (fuer die Ebenen-Nummern). */
     private int baseY;
     private LayerPlan.Region region;
@@ -114,7 +115,10 @@ public final class LayerBuilder {
         onlyY = null;
         if (cfg.singleLayer) {
             // Ebene 1 = unterste Ebene der ganzen Schematic (im Team hat jeder nur einen Streifen davon).
-            onlyY = baseY + Math.max(1, cfg.layerNumber) - 1;
+            int from = Math.max(1, cfg.layerNumber);
+            int to = Math.max(from, cfg.layerTo);
+            onlyY = baseY + from - 1;
+            toY = baseY + to - 1;
             if (onlyY > plan.maxY()) return "Die Schematic hat nur " + (plan.maxY() - baseY + 1) + " Ebenen";
         }
         fails.clear(); cooldown.clear(); walks.clear(); skipped.clear(); exhausted.clear();
@@ -130,7 +134,7 @@ public final class LayerBuilder {
         total = 0;
         done = 0;
         for (Map.Entry<Integer, List<LayerPlan.Region>> e : plan.layers().entrySet()) {
-            if (onlyY != null && e.getKey().intValue() != onlyY) continue;
+            if (!inRange(e.getKey())) continue;
             for (LayerPlan.Region r : e.getValue()) {
                 for (BlockPos p : r.cells) {
                     scope.add(p);
@@ -144,7 +148,7 @@ public final class LayerBuilder {
         verifyCursor = 0;
         running = true;
         finishing = false;
-        info = onlyY == null ? "Baut Ebene für Ebene" : "Baut nur Ebene " + layerNo(onlyY);
+        info = onlyY == null ? "Baut Ebene für Ebene" : "Baut nur " + rangeText();
         BuilderCore.LOG.info("[LayerBuilder] Start: {} Felder, {} schon fertig, {} Ebenen, nur Ebene: {}",
             total, done, plan.layers().size(), onlyY == null ? "-" : layerNo(onlyY));
         recomputeBudget(player);
@@ -174,7 +178,7 @@ public final class LayerBuilder {
     public String describe() {
         if (plan == null || layerY == Integer.MIN_VALUE) return "";
         String s = "Ebene " + layerNo(layerY) + " / " + (plan.maxY() - baseY + 1);
-        if (onlyY != null) s = "Nur Ebene " + layerNo(onlyY);
+        if (onlyY != null) s = "Ebene " + layerNo(layerY) + " (" + rangeText() + ")";
         if (region != null) s += " · " + region.label() + " (" + region.open.size() + " offen)";
         return s;
     }
@@ -236,11 +240,8 @@ public final class LayerBuilder {
 
     /** Aktuelle Ebene bestimmen. false = nichts mehr zu tun. */
     private boolean chooseLayer() {
-        if (onlyY != null) {
-            layerY = onlyY;
-            return hasWork(onlyY);
-        }
         for (int y : plan.layers().keySet()) {
+            if (!inRange(y)) continue;
             if (hasWork(y)) {
                 if (y != layerY) {
                     if (layerY != Integer.MIN_VALUE) BuilderCore.LOG.info("[LayerBuilder] Ebene {} fertig, weiter mit {}",
@@ -483,6 +484,7 @@ public final class LayerBuilder {
     private Job jobFor(ClientWorld world, BlockPos p) {
         BlockState want = plan.want(p);
         BlockPos primary = SpecialBlocks.primaryPart(want, p);
+        if (primary == null) primary = p; // normaler Block: wird selbst gesetzt
         if (!primary.equals(p) && plan.want(primary) != null && isOpen(primary)) return Job.WAIT; // entsteht mit dem ersten Teil
         BuildStatus st = status(world, p);
         return switch (st) {
@@ -610,7 +612,7 @@ public final class LayerBuilder {
     private List<LayerPlan.Region> scopeRegions() {
         List<LayerPlan.Region> out = new ArrayList<>();
         for (Map.Entry<Integer, List<LayerPlan.Region>> e : plan.layers().entrySet()) {
-            if (onlyY != null ? e.getKey().intValue() != onlyY : layerY != Integer.MIN_VALUE && e.getKey() < layerY) continue;
+            if (!inRange(e.getKey()) || (layerY != Integer.MIN_VALUE && e.getKey() < layerY)) continue;
             out.addAll(e.getValue());
         }
         return out;
@@ -690,7 +692,7 @@ public final class LayerBuilder {
         Aim.clear();
         MinecraftClient.getInstance().options.sneakKey.setPressed(false);
         StringBuilder sb = new StringBuilder("Fertig");
-        if (onlyY != null) sb.append(" mit Ebene ").append(layerNo(onlyY));
+        if (onlyY != null) sb.append(" mit ").append(rangeText());
         Map<Item, Integer> missing = new HashMap<>(budget.missing());
         int other = skipped.size();
         if (!missing.isEmpty()) sb.append(" – fehlt: ").append(MaterialManager.describe(missing, 3));
@@ -701,6 +703,12 @@ public final class LayerBuilder {
     }
 
     // ------------------------------------------------------------------ Hilfen
+
+    private boolean inRange(int y) { return onlyY == null || (y >= onlyY && y <= toY); }
+
+    private String rangeText() {
+        return onlyY == toY ? "Ebene " + layerNo(onlyY) : "Ebene " + layerNo(onlyY) + " bis " + layerNo(toY);
+    }
 
     /** Nummer der Ebene {@code y} (1 = unterste der ganzen Schematic). */
     private int layerNo(int y) { return y - baseY + 1; }

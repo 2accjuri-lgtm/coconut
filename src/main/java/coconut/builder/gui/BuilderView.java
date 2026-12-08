@@ -224,8 +224,14 @@ public class BuilderView {
             Ui.text(ctx, "Unten eine Datei anklicken.", x + INSET, y + 24, Ui.TEXT_DIM);
         } else {
             String size = s.width() + " × " + s.height() + " × " + s.length() + "  ·  " + s.size() + " Blöcke";
-            Ui.textRight(ctx, size, x + w - INSET, y + 8, Ui.TEXT_DIM);
-            Ui.textTrimmed(ctx, s.name(), x + INSET, y + 8, w - INSET * 3 - Ui.width(size), Ui.TEXT_BRIGHT);
+            int rw = textButtonWidth("Entfernen");
+            smallButton(ctx, x + w - INSET - rw, y + 2, "Entfernen", mx, my, () -> {
+                if (b.isRunning()) b.stop();
+                b.setSchematic(null);
+                say("Schematic entfernt", false);
+            }, "Schematic und Platzierung entfernen – auch die Vorschau verschwindet");
+            Ui.textRight(ctx, size, x + w - INSET * 2 - rw, y + 8, Ui.TEXT_DIM);
+            Ui.textTrimmed(ctx, s.name(), x + INSET, y + 8, w - INSET * 4 - rw - Ui.width(size), Ui.TEXT_BRIGHT);
             int[] p = progress();
             double f = p[1] == 0 ? 0 : (double) p[0] / p[1];
             Ui.round(ctx, x + INSET, y + 21, w - INSET * 2, 4, 2, Ui.TRACK);
@@ -285,6 +291,29 @@ public class BuilderView {
             }
         }
         y += 4;
+
+        // Ebenen: alle oder nur von - bis
+        if (s != null) {
+            BuilderConfig c = BuilderConfig.get();
+            y = section(ctx, "Ebenen", x, y, w);
+            int layers = Math.max(1, s.height());
+            int from = Math.min(Math.max(1, c.layerNumber), layers);
+            int to = Math.min(Math.max(from, c.layerTo), layers);
+            String desc = c.singleLayer
+                ? (from == to ? "Baut nur Ebene " + from + " von " + layers + "." : "Baut Ebene " + from + " bis " + to + " von " + layers + ".")
+                : "Baut alle " + layers + " Ebenen, von unten nach oben.";
+            y = toggleCard(ctx, x, y, w, "Nur bestimmte Ebenen", desc, c.singleLayer, mx, my,
+                v -> { c.singleLayer = v; c.save(); restartIfBuilding(); });
+            if (c.singleLayer && layers > 1) {
+                y = sliderCard(ctx, x, y, w, "Von Ebene", "Erste Ebene, die gebaut wird – 1 ist die unterste.",
+                    from, 1, layers, "", mx, my,
+                    v -> { c.layerNumber = v; if (c.layerTo < v) c.layerTo = v; c.save(); });
+                y = sliderCard(ctx, x, y, w, "Bis Ebene", "Letzte Ebene, die gebaut wird. Gleich „Von“ = nur eine Ebene.",
+                    to, 1, layers, "", mx, my,
+                    v -> { c.layerTo = v; if (c.layerNumber > v) c.layerNumber = v; c.save(); });
+            }
+            y += 4;
+        }
 
         // Gespeicherte Platzierungen (pro Server und Dimension)
         int pby = y;
@@ -446,16 +475,6 @@ public class BuilderView {
                     ? BuilderConfig.BuildMode.SEMI_AUTO : BuilderConfig.BuildMode.FULL_AUTO;
                 c.save();
             });
-        y = toggleCard(ctx, x, y, w, "Nur eine Ebene bauen",
-            "Baut nur die eingestellte Ebene und hört danach auf.", c.singleLayer, mx, my,
-            v -> { c.singleLayer = v; c.save(); });
-        if (c.singleLayer) {
-            coconut.builder.schematic.Schematic sch = Builder.INSTANCE.schematic();
-            int layers = sch == null || sch.isEmpty() ? 64 : Math.max(2, sch.height());
-            y = sliderCard(ctx, x, y, w, "Ebene", "Welche Ebene gebaut wird – 1 ist die unterste der Schematic.",
-                Math.min(Math.max(1, c.layerNumber), layers), 1, layers, "", mx, my,
-                v -> { c.layerNumber = v; c.save(); });
-        }
         y = toggleCard(ctx, x, y, w, "Falsche Blöcke ersetzen",
             "Steht irgendwo der falsche Block, baut er ihn ab und setzt den richtigen.", c.replaceWrong, mx, my,
             v -> { c.replaceWrong = v; c.save(); });
@@ -870,6 +889,14 @@ public class BuilderView {
         scroll = 0;
         nameFocus = false;
         if (t == Tab.SCHEMATIC) files = SchematicFiles.list();
+    }
+
+    /** Laeuft der Bau, mit den neuen Ebenen-Einstellungen neu beginnen. */
+    private static void restartIfBuilding() {
+        Builder b = Builder.INSTANCE;
+        if (!b.isRunning() || b.isMining()) return;
+        b.stop();
+        b.start();
     }
 
     private void say(String msg, boolean bad) {
