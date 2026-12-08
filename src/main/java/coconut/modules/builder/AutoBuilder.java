@@ -7,6 +7,7 @@ import coconut.event.EventHandler;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
+import coconut.setting.ActionSetting;
 import coconut.setting.BoolSetting;
 import coconut.setting.EnumSetting;
 import coconut.setting.IntSetting;
@@ -31,6 +32,14 @@ public class AutoBuilder extends Module {
     private final SettingGroup sgPreview = settings.createGroup("Vorschau");
     private final SettingGroup sgControl = settings.createGroup("Bedienung");
 
+    /** Knopf: Builder-Fenster auf dem Reiter "Schematic" oeffnen (Datei waehlen, platzieren, drehen). */
+    final Setting<String> schematic = sgBuild.add(new ActionSetting.Builder()
+        .name("schematic")
+        .description("Schematic auswählen, platzieren, drehen und spiegeln – öffnet das Builder-Fenster.")
+        .summary(AutoBuilder::schematicSummary)
+        .action(() -> mc().setScreen(BuilderScreen.schematic(mc().currentScreen)))
+        .build());
+
     final Setting<BuilderConfig.BuildMode> mode = sgBuild.add(new EnumSetting.Builder<BuilderConfig.BuildMode>()
         .name("mode")
         .description("Alles automatisch: läuft selbst, holt Material, räumt auf. Nur setzen: du läufst, er setzt, was in Reichweite liegt.")
@@ -53,6 +62,17 @@ public class AutoBuilder extends Module {
         .name("team")
         .description("Namen der Mitspieler, die sich Bau und Abbau teilen (mit Komma getrennt, auf jedem Client gleich). Leer = allein.")
         .defaultValue("")
+        .build());
+
+    /** Knopf: Reiter "Kisten" (markierte Nachschub-Kisten ansehen/entfernen). */
+    final Setting<String> chests = sgChests.add(new ActionSetting.Builder()
+        .name("chests")
+        .description("Markierte Nachschub-Kisten ansehen und entfernen. Markieren: Kiste anschauen und die Kisten-Taste drücken.")
+        .summary(() -> {
+            int n = coconut.builder.restock.RestockManager.marks().size();
+            return n == 0 ? "keine markiert" : n + (n == 1 ? " Kiste" : " Kisten");
+        })
+        .action(() -> mc().setScreen(BuilderScreen.chests(mc().currentScreen)))
         .build());
 
     final Setting<Boolean> restock = sgChests.add(new BoolSetting.Builder()
@@ -107,6 +127,14 @@ public class AutoBuilder extends Module {
         .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_R))
         .build());
 
+    private static String schematicSummary() {
+        Builder b = Builder.INSTANCE;
+        if (b.schematic() == null) return "keine gewählt";
+        String name = b.schematic().name();
+        if (name.length() > 18) name = name.substring(0, 17) + "…";
+        return b.placed() == null ? name + " – nicht platziert" : name;
+    }
+
     public AutoBuilder() {
         super(Categories.Builder, "auto-builder",
             "Baut eine Litematica-Schematic selbst nach: läuft, holt Material aus Kisten, baut Säulen und Wege. Platzieren im Builder-Fenster.",
@@ -121,8 +149,10 @@ public class AutoBuilder extends Module {
         BuilderSettings.push();
         b.start();
         if (!b.isRunning()) {
-            info(b.info() + " – Fenster mit " + windowKey.get() + " öffnen.");
+            info(b.info() + " – dafür geht jetzt das Builder-Fenster auf.");
             toggle();
+            // Gleich dorthin, wo man Schematic auswaehlt und platziert
+            mc.execute(() -> mc.setScreen(BuilderScreen.schematic(mc.currentScreen)));
         }
     }
 

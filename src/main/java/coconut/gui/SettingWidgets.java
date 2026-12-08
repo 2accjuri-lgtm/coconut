@@ -52,6 +52,7 @@ public class SettingWidgets {
         if (setting instanceof ItemScaleSetting s) return new ItemScaleButton(s);
         if (setting instanceof coconut.setting.WareListSetting s) return new WareButton(s);
         if (setting instanceof coconut.setting.KitSetting s) return new KitButton(s);
+        if (setting instanceof coconut.setting.ActionSetting s) return new ActionButton(s);
         if (isList(setting)) return new ListButton(setting);
         return new ReadOnly(setting);
     }
@@ -1086,6 +1087,26 @@ public class SettingWidgets {
         @Override
         protected void open() {
             Coconut.mc.setScreen(new KitEditScreen(setting, Coconut.mc.currentScreen));
+        }
+    }
+
+    /** Knopf ohne Wert: zeigt einen kurzen Stand und fuehrt beim Klick eine Aktion aus. */
+    private static class ActionButton extends EditorButton {
+        private final coconut.setting.ActionSetting setting;
+
+        ActionButton(coconut.setting.ActionSetting setting) {
+            super(setting);
+            this.setting = setting;
+        }
+
+        @Override
+        protected String summary() {
+            return setting.summary();
+        }
+
+        @Override
+        protected void open() {
+            setting.run();
         }
     }
 

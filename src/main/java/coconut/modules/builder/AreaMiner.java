@@ -7,6 +7,7 @@ import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.module.Modules;
+import coconut.setting.ActionSetting;
 import coconut.setting.BoolSetting;
 import coconut.setting.EnumSetting;
 import coconut.setting.Setting;
@@ -20,6 +21,22 @@ import coconut.setting.SettingGroup;
  */
 public class AreaMiner extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+
+    /** Knopf: Builder-Fenster auf dem Reiter "Abbau" oeffnen (Ecken setzen, gespeicherte Bereiche). */
+    final Setting<String> area = sgGeneral.add(new ActionSetting.Builder()
+        .name("area")
+        .description("Die zwei Ecken des Abbaubereichs setzen oder einen gespeicherten Bereich laden – öffnet das Builder-Fenster.")
+        .summary(() -> {
+            int[] s = coconut.builder.mine.MineSelection.size();
+            if (s != null) return s[0] + "×" + s[1] + "×" + s[2];
+            return coconut.builder.mine.MineSelection.pos1() == null && coconut.builder.mine.MineSelection.pos2() == null
+                ? "keine Ecken" : "eine Ecke fehlt";
+        })
+        .action(() -> {
+            var mc = net.minecraft.client.MinecraftClient.getInstance();
+            mc.setScreen(coconut.builder.gui.BuilderScreen.mine(mc.currentScreen));
+        })
+        .build());
 
     final Setting<BuilderConfig.MineMode> mode = sgGeneral.add(new EnumSetting.Builder<BuilderConfig.MineMode>()
         .name("mode")
@@ -58,9 +75,10 @@ public class AreaMiner extends Module {
         BuilderSettings.push();
         String err = b.startMining();
         if (err != null || !b.isRunning()) {
-            AutoBuilder ab = Modules.get(AutoBuilder.class);
-            info((err != null ? err : b.info()) + " – Fenster mit " + (ab == null ? "B" : ab.windowKey.get()) + " öffnen.");
+            info((err != null ? err : b.info()) + " – dafür geht jetzt das Builder-Fenster auf.");
             toggle();
+            // Gleich dorthin, wo man die Ecken setzt
+            mc.execute(() -> mc.setScreen(coconut.builder.gui.BuilderScreen.mine(mc.currentScreen)));
         }
     }
 

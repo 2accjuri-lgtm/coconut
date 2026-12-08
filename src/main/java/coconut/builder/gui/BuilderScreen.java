@@ -98,8 +98,46 @@ public class BuilderScreen extends Screen {
     private boolean messageBad;
     private long messageUntil;
 
+    /** Wohin das Schliessen zurueckfuehrt (Click-GUI) - null = ins Spiel. */
+    private final net.minecraft.client.gui.screen.Screen parent;
+
     public BuilderScreen() {
+        this(null);
+    }
+
+    private BuilderScreen(net.minecraft.client.gui.screen.Screen parent) {
         super(Text.literal("Auto Builder"));
+        this.parent = parent;
+    }
+
+    /** Aus der Click-GUI: Reiter "Schematic" (auswaehlen und platzieren), Schliessen fuehrt zurueck. */
+    public static BuilderScreen schematic(net.minecraft.client.gui.screen.Screen parent) {
+        BuilderScreen s = new BuilderScreen(parent);
+        s.tab = Tab.SCHEMATIC;
+        lastTab = Tab.SCHEMATIC;
+        return s;
+    }
+
+    /** Aus der Click-GUI: Reiter "Abbau" (Ecken setzen), Schliessen fuehrt zurueck. */
+    public static BuilderScreen mine(net.minecraft.client.gui.screen.Screen parent) {
+        BuilderScreen s = new BuilderScreen(parent);
+        s.tab = Tab.MINE;
+        lastTab = Tab.MINE;
+        return s;
+    }
+
+    /** Aus der Click-GUI: Reiter "Kisten", Schliessen fuehrt zurueck. */
+    public static BuilderScreen chests(net.minecraft.client.gui.screen.Screen parent) {
+        BuilderScreen s = new BuilderScreen(parent);
+        s.tab = Tab.CHESTS;
+        lastTab = Tab.CHESTS;
+        return s;
+    }
+
+    @Override
+    public void close() {
+        if (client != null && parent != null) client.setScreen(parent);
+        else super.close();
     }
 
     @Override
