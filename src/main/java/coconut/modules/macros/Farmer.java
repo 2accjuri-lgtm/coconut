@@ -181,7 +181,7 @@ public class Farmer extends Module {
 
     private final Setting<Integer> ancientSellAt = sgGeneral.add(new IntSetting.Builder()
         .name("sell-debris-at").description("Ab dieser Menge per /order liefern. 0 = erst bei vollem Inventar.")
-        .defaultValue(0).range(0, 256).sliderRange(0, 128).visible(this::isAncient).build());
+        .defaultValue(10).range(0, 256).sliderRange(0, 128).visible(this::isAncient).build());
 
     private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
         .name("radius")
