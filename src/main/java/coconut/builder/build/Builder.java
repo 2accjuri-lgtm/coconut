@@ -761,6 +761,8 @@ public final class Builder {
         walkCommit = null;
         routeTries.clear();
         routeBadNodes.clear();
+        fillTries.clear();
+        fillPlaced.clear();
         cancelBreak();
         Aim.clear();
         walkGoal = null;
@@ -2535,6 +2537,16 @@ public final class Builder {
                 // Kein passendes Werkzeug, aber auch keins noetig (Kies ohne Schaufel): mit der Hand - nicht mit dem, was
                 // gerade in der Hand liegt (3x3-Spitzhacke naehme Stein ringsum mit, ein fast verbrauchtes Werkzeug sperrt
                 // der Haltbarkeits-Schutz).
+                // Selbst gesetzte Mitte ohne 3x3-Schlag (andere Flaeche, anderes Werkzeug): dann ist sie nur ein Block -
+                // nicht wieder fuellen, sonst setzt und baut er sie im Kreis (Nutzer 2026-12-08)
+                if (fillPlaced.remove(p)) {
+                    boolean strikes3x3 = clear.grid3() && cleanClick && slot >= 0
+                        && slot == coconut.builder.mine.MineTools.find3x3(player.getInventory(), cur);
+                    if (!strikes3x3) {
+                        clear.noFill(p);
+                        coconut.builder.BuilderCore.LOG.info("[Builder] Abbau: Mitte {} geht nicht mit dem 3x3-Schlag - nicht wieder fuellen", p.toShortString());
+                    }
+                }
                 if (slot < 0) slot = coconut.builder.mine.MineTools.handSlot(player.getInventory());
                 held = PlacementEngine.prepareSlot(slot);
             } else if (mining) {
@@ -2668,6 +2680,14 @@ public final class Builder {
      */
     private void startFill(ClientPlayerEntity player, BlockPos pos) {
         if (!route.isEmpty()) { clearCurrent(); return; } // erst der angefangene Weg, dann das hier
+        // Schon zweimal gefuellt und die Mitte ist wieder leer: der 3x3-Schlag klappt hier nicht - die Bloecke einzeln
+        // (sonst setzt er den Block endlos neu und baut ihn wieder ab)
+        if (fillTries.merge(pos, 1, Integer::sum) > MAX_FILLS) {
+            coconut.builder.BuilderCore.LOG.info("[Builder] Abbau: Mitte {} schon {}x gefuellt - baut die Bloecke einzeln ab", pos.toShortString(), MAX_FILLS);
+            clear.noFill(pos);
+            clearCurrent();
+            return;
+        }
         if (coconut.builder.mine.MineTools.fillItem(player.getInventory()) == null) {
             clear.noFill(pos); // kein Bruchstein & Co. dabei: die Bloecke einzeln
             clearCurrent();
@@ -2680,6 +2700,12 @@ public final class Builder {
         nextPickAt = 0;
         info = "Setzt einen Block in die Lücke, damit die 3x3-Spitzhacke greift";
     }
+
+    /** Wie oft dieselbe Mitte schon gefuellt wurde. */
+    private final Map<BlockPos, Integer> fillTries = new HashMap<>();
+    private static final int MAX_FILLS = 2;
+    /** Selbst gesetzte Mittel-Bloecke, die noch stehen: nur mit dem 3x3-Schlag abbauen, sonst nicht wieder fuellen. */
+    private final java.util.Set<BlockPos> fillPlaced = new java.util.HashSet<>();
 
     /**
      * Abbau: Lava/Wasser neben {@code pos} (seitlich, oben) mit einem Block zubauen, bevor {@code pos} weg ist.
@@ -4722,6 +4748,7 @@ public final class Builder {
                 pitFor.remove(pos); // Mulde wieder zu: bleibt so (Boden wie vorher)
             } else if (fillForMining.remove(pos)) {
                 if (clear != null) { clear.unprotect(pos); clear.track(pos); }
+                fillPlaced.add(pos);
             } else if (sealForMining.remove(pos)) {
                 if (clear != null) clear.unprotect(pos); // Wand gegen Lava/Wasser: bleibt stehen
             } else if (retries > 0 && cur.isOf(current.state().getBlock())) {
