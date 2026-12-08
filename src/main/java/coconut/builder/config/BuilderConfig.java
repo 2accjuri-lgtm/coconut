@@ -76,6 +76,8 @@ public final class BuilderConfig {
     public boolean sellWhenFull = true;
     /** Beim Abbauen mit vollem Inventar Bruchstein, Erde & Co. wegwerfen (ein Stapel bleibt fuers Ueberbruecken). */
     public boolean dropJunk = true;
+    /** Abbau: Lava und Wasser, die in das Loch liefen, vorher mit einem Block zubauen (Seen/Hoehlen trocknen aus). */
+    public boolean sealFluids = true;
 
     // ------------------------------------------------------------------ Team
     /** Namen der Bots, die sich Bau/Abbau teilen (auf jedem Client dieselbe Liste; leer = allein). */

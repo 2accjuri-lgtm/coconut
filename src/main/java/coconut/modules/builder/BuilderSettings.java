@@ -44,6 +44,7 @@ public final class BuilderSettings {
         c.autoMend = am.autoMend.get();
         c.sellWhenFull = am.sellWhenFull.get();
         c.dropJunk = am.dropJunk.get();
+        c.sealFluids = am.sealFluids.get();
     }
 
     /** BuilderConfig -> Einstellungen (nach der Uebernahme der alten autobuilder.json). */
@@ -66,6 +67,7 @@ public final class BuilderSettings {
         setIfChanged(am.autoMend, c.autoMend);
         setIfChanged(am.sellWhenFull, c.sellWhenFull);
         setIfChanged(am.dropJunk, c.dropJunk);
+        setIfChanged(am.sealFluids, c.sealFluids);
     }
 
     private static <T> void setIfChanged(coconut.setting.Setting<T> s, T value) {

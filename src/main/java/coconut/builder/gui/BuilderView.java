@@ -601,6 +601,9 @@ public class BuilderView {
         y = toggleCard(ctx, x, y, w, "Bei vollem Inventar Müll wegwerfen",
             "Was /sell nicht nimmt (oder ohne /sell): Bruchstein, Erde, Kies & Co. fliegen raus, ein Stapel bleibt. Markierte Kisten gehen vor.",
             c.dropJunk, mx, my, v -> { c.dropJunk = v; c.save(); });
+        y = toggleCard(ctx, x, y, w, "Lava und Wasser zubauen",
+            "Lava und Wasser, die in das Loch laufen würden, baut er erst mit Bruchstein & Co. zu. Im Bereich baut er den Block danach mit ab – so trocknen Lavaseen und Wasserhöhlen Schicht für Schicht aus.",
+            c.sealFluids, mx, my, v -> { c.sealFluids = v; c.save(); });
 
         if (MineSelection.pos1() != null || MineSelection.pos2() != null) {
             smallButton(ctx, x, y, "Ecken zurücksetzen", mx, my, MineSelection::clear, null);

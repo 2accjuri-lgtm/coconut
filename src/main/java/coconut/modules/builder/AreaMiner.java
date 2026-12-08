@@ -63,6 +63,12 @@ public class AreaMiner extends Module {
         .defaultValue(true)
         .build());
 
+    final Setting<Boolean> sealFluids = sgGeneral.add(new BoolSetting.Builder()
+        .name("seal-fluids")
+        .description("Lava und Wasser, die in das Loch laufen würden, erst mit Bruchstein & Co. zubauen. So trocknen Lavaseen und Wasserhöhlen aus, statt dass Blöcke daneben stehen bleiben.")
+        .defaultValue(true)
+        .build());
+
     private final SettingGroup sgSaved = settings.createGroup("Gespeicherte Bereiche");
 
     final Setting<String> saved = sgSaved.add(new ActionSetting.Builder()
