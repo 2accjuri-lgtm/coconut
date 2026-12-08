@@ -44,7 +44,7 @@ import java.util.Locale;
  * Waehrend eine Taste belegt wird, wird nichts in die Suche getippt.
  */
 public class ClickGuiScreen extends CoconutScreen {
-    private enum View { CATEGORY, GENERAL, CONFIGS, KEYBINDS, MODULE, STATISTICS, STAT_SETTINGS }
+    private enum View { CATEGORY, GENERAL, CONFIGS, KEYBINDS, MODULE, BUILDER, MINER }
     private enum Focus { SEARCH, CONFIG_NAME, NONE }
 
     private static final int WINDOW_W = 540;
@@ -70,7 +70,8 @@ public class ClickGuiScreen extends CoconutScreen {
     private View view = View.CATEGORY;
     private Module openModule;
     private SettingsView settingsView;
-    private final StatisticsView statisticsView = new StatisticsView();
+    private final coconut.builder.gui.BuilderView builderView = new coconut.builder.gui.BuilderView(false);
+    private final coconut.builder.gui.BuilderView minerView = new coconut.builder.gui.BuilderView(true);
 
     private Focus focus = Focus.SEARCH;
     private String search = "";
@@ -124,7 +125,7 @@ public class ClickGuiScreen extends CoconutScreen {
     private static Category findCategory(String name) {
         Category first = null;
         for (Category c : Categories.ALL) {
-            if (Modules.getGroup(c).isEmpty()) continue;
+            if (Modules.getGroup(c).isEmpty() || c == Categories.Builder) continue; // Builder hat eigene Tabs
             if (first == null) first = c;
             if (c.name.equals(name)) return c;
         }
@@ -164,12 +165,10 @@ public class ClickGuiScreen extends CoconutScreen {
         listScroll = 0;
         configMessage = "";
         focus = v == View.CONFIGS ? Focus.CONFIG_NAME
-            : v == View.STATISTICS || v == View.STAT_SETTINGS ? Focus.NONE : Focus.SEARCH;
-        settingsView = switch (v) {
-            case GENERAL -> new SettingsView(generalSections());
-            case STAT_SETTINGS -> new SettingsView(List.of(settingSection(Config.get().statisticsSettings)));
-            default -> null;
-        };
+            : isBuilderView(v) ? Focus.NONE : Focus.SEARCH;
+        settingsView = v == View.GENERAL ? new SettingsView(generalSections()) : null;
+        if (v == View.BUILDER) builderView.opened();
+        if (v == View.MINER) minerView.opened();
     }
 
     private void openModule(Module module) {
@@ -222,13 +221,22 @@ public class ClickGuiScreen extends CoconutScreen {
         return new SettingsView.Section(group.name, widgets, group);
     }
 
-    private boolean isStatisticsView() {
-        return view == View.STATISTICS || view == View.STAT_SETTINGS;
+    private static boolean isBuilderView(View v) {
+        return v == View.BUILDER || v == View.MINER;
+    }
+
+    /** Die gerade offene Builder-Ansicht (Auto Builder oder Abbau), sonst null. */
+    private coconut.builder.gui.BuilderView activeBuilder() {
+        return view == View.BUILDER ? builderView : view == View.MINER ? minerView : null;
+    }
+
+    private boolean builderHasFocus() {
+        coconut.builder.gui.BuilderView b = activeBuilder();
+        return b != null && b.hasFocus();
     }
 
     private void goBack() {
-        if (view == View.STAT_SETTINGS) showView(View.STATISTICS);
-        else if (view != View.CATEGORY) showCategory(category);
+        if (view != View.CATEGORY) showCategory(category);
     }
 
     private List<Module> listedModules() {
@@ -294,15 +302,8 @@ public class ClickGuiScreen extends CoconutScreen {
         switch (view) {
             case CONFIGS -> renderConfigs(ctx, mouseX, mouseY);
             case KEYBINDS -> renderKeybinds(ctx, mouseX, mouseY);
-            case STATISTICS -> statisticsView.render(ctx, cx, bodyY, cw, bodyH, mouseX, mouseY,
-                () -> showView(View.STAT_SETTINGS));
-            case STAT_SETTINGS -> {
-                boolean hover = Theme.hovered(mouseX, mouseY, cx, bodyY, 112, 22);
-                Theme.card(ctx, cx, bodyY, 112, 22, 6, hover ? Theme.CARD_HOVER : Theme.CARD, Theme.BORDER);
-                Theme.textCentered(ctx, "‹  Zur Übersicht", cx + 9, bodyY, 22, Theme.TEXT);
-                hits.add(new Hit(cx, bodyY, 112, 22, () -> showView(View.STATISTICS), null));
-                settingsView.render(ctx, cx, bodyY + 28, cw, bodyH - 28, mouseX, mouseY);
-            }
+            case BUILDER -> builderView.render(ctx, cx, bodyY, cw, bodyH, mouseX, mouseY);
+            case MINER -> minerView.render(ctx, cx, bodyY, cw, bodyH, mouseX, mouseY);
             default -> {
                 if (showsModuleList()) {
                     renderModuleList(ctx, mouseX, mouseY);
@@ -330,7 +331,7 @@ public class ClickGuiScreen extends CoconutScreen {
         // Kategorien
         int iy = sy + 36;
         for (Category c : Categories.ALL) {
-            if (Modules.getGroup(c).isEmpty()) continue;
+            if (Modules.getGroup(c).isEmpty() || c == Categories.Builder) continue; // Builder hat eigene Tabs
 
             int ix = sx + 6, iw = sw - 12, ih = 20;
             boolean selected = c.equals(category) && (view == View.CATEGORY || view == View.MODULE) && search.isBlank();
@@ -367,7 +368,12 @@ public class ClickGuiScreen extends CoconutScreen {
             iy += ih + 3;
         }
 
-        renderStatisticsLink(ctx, sx + 6, iy + 8, sw - 12, mouseX, mouseY);
+        // Builder-Werkzeuge: eigene Tabs, aufgebaut wie das alte Builder-Fenster
+        Theme.rect(ctx, sx + 12, iy + 4, sw - 24, 1, Theme.BORDER_SOFT);
+        renderToolLink(ctx, sx + 6, iy + 9, sw - 12, mouseX, mouseY, View.BUILDER, "Auto Builder",
+            net.minecraft.item.Items.BRICKS.getDefaultStack());
+        renderToolLink(ctx, sx + 6, iy + 32, sw - 12, mouseX, mouseY, View.MINER, "Abbau",
+            net.minecraft.item.Items.DIAMOND_PICKAXE.getDefaultStack());
 
         // Unten: Seitenleiste einklappen und Spieler
         int toggleY = sy + sh - 50;
@@ -389,19 +395,25 @@ public class ClickGuiScreen extends CoconutScreen {
         }
     }
 
-    private void renderStatisticsLink(DrawContext ctx, int x, int y, int width, int mouseX, int mouseY) {
-        boolean selected = isStatisticsView();
+    private void renderToolLink(DrawContext ctx, int x, int y, int width, int mouseX, int mouseY,
+                                View target, String label, net.minecraft.item.ItemStack icon) {
+        boolean selected = view == target;
         boolean hover = Theme.hovered(mouseX, mouseY, x, y, width, 20);
-        if (selected || hover) {
-            Theme.card(ctx, x, y, width, 20, 7, selected ? Theme.ACCENT_SOFT : Theme.CARD_HOVER,
-                selected ? Theme.ACCENT : Theme.BORDER_SOFT);
+        if (selected) {
+            switch (Theme.design) {
+                case Kantig -> {
+                    Theme.rect(ctx, x, y, width, 20, Theme.CARD_HOVER);
+                    Theme.rect(ctx, x, y, 2, 20, Theme.ACCENT);
+                }
+                case Glas -> Theme.round(ctx, x, y, width, 20, 7, Theme.ACCENT_SOFT);
+                default -> Theme.card(ctx, x, y, width, 20, 7, Theme.CARD_HOVER, Theme.BORDER);
+            }
+        } else if (hover) {
+            Theme.round(ctx, x, y, width, 20, 7, Theme.CARD);
         }
-        int color = selected || hover ? Theme.TEXT : Theme.TEXT_DIM;
-        Theme.rect(ctx, x + 7, y + 11, 2, 4, color);
-        Theme.rect(ctx, x + 11, y + 8, 2, 7, color);
-        Theme.rect(ctx, x + 15, y + 5, 2, 10, color);
-        if (!collapsed) Theme.textCentered(ctx, "Statistik", x + 23, y, 20, color);
-        hits.add(new Hit(x, y, width, 20, () -> showView(View.STATISTICS), collapsed ? "Statistik" : null));
+        Icons.item(ctx, icon, x + 12, y + 10f, 11);
+        if (!collapsed) Theme.textCentered(ctx, label, x + 23, y, 20, selected ? Theme.TEXT : Theme.TEXT_DIM);
+        hits.add(new Hit(x, y, width, 20, () -> showView(target), collapsed ? label : null));
     }
 
     private void drawHead(DrawContext ctx, int x, int y, int size) {
@@ -416,7 +428,7 @@ public class ClickGuiScreen extends CoconutScreen {
         int x = cx;
         int y = cy;
 
-        boolean stats = isStatisticsView();
+        boolean stats = isBuilderView(view);
         int searchX = cx + cw - (stats ? 0 : SEARCH_W);
         if (!stats) {
             boolean searching = !search.isBlank();
@@ -502,8 +514,8 @@ public class ClickGuiScreen extends CoconutScreen {
             case GENERAL -> parts.add("Allgemein");
             case CONFIGS -> parts.add("Configs");
             case KEYBINDS -> parts.add("Keybinds");
-            case STATISTICS -> parts.add("Statistik");
-            case STAT_SETTINGS -> { parts.add("Statistik"); parts.add("Einstellungen"); }
+            case BUILDER -> parts.add("Auto Builder");
+            case MINER -> parts.add("Abbau");
             case MODULE -> {
                 parts.add(category.name);
                 parts.add(openModule.title);
@@ -935,7 +947,7 @@ public class ClickGuiScreen extends CoconutScreen {
             }
         }
 
-        if (view == View.STATISTICS) return statisticsView.click(mx, my, button);
+        if (activeBuilder() != null) return activeBuilder().mouseClicked(mx, my, button);
 
         if (view == View.KEYBINDS) {
             for (RowHit row : rows) {
@@ -976,16 +988,19 @@ public class ClickGuiScreen extends CoconutScreen {
 
     @Override
     protected void onRelease(double mx, double my, int button) {
+        if (activeBuilder() != null) activeBuilder().mouseReleased();
         if (settingsView != null) settingsView.mouseReleased(mx, my, button);
     }
 
     @Override
     protected void onDrag(double mx, double my) {
+        if (activeBuilder() != null) activeBuilder().mouseDragged(mx, my);
         if (settingsView != null) settingsView.mouseDragged(mx, my);
     }
 
     @Override
     protected boolean onScroll(double mx, double my, double amount) {
+        if (activeBuilder() != null) return activeBuilder().mouseScrolled(mx, my, amount);
         if (view == View.CONFIGS || view == View.KEYBINDS) {
             listScroll = MathHelper.clamp(listScroll - (int) (amount * 18), 0, Math.max(0, listContentHeight - bodyH));
             return true;
@@ -1003,6 +1018,7 @@ public class ClickGuiScreen extends CoconutScreen {
         if (Binder.keyPressed(input)) return true;
 
         if (settingsHasFocus() && settingsView.keyPressed(input)) return true;
+        if (builderHasFocus() && activeBuilder().keyPressed(input)) return true;
 
         switch (input.key()) {
             case GLFW.GLFW_KEY_ENTER, GLFW.GLFW_KEY_KP_ENTER -> {
@@ -1052,6 +1068,7 @@ public class ClickGuiScreen extends CoconutScreen {
         if (Binder.isBinding() || Binder.consumeChar()) return true;
 
         if (settingsHasFocus()) return settingsView.charTyped(input);
+        if (builderHasFocus()) return activeBuilder().charTyped(input);
 
         char c = (char) input.codepoint();
         if (c < ' ') return false;
