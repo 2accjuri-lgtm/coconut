@@ -39,6 +39,7 @@ public final class BuilderCore {
         BuilderSettings.push();
         Keys.init();
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            Watchdog.beat();
             BuilderSettings.push();
             BuilderStore.tick();
             // Erst der Builder (entscheidet, wohin geschaut wird), dann der Blick: ein neues Ziel wird so noch im selben
