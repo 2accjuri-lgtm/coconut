@@ -121,7 +121,12 @@ public final class BuilderStore {
         if (dirty && mc.world.getTime() % 20 == 0) flush();
     }
 
-    /** Vom Fenster nach dem Laden einer Datei: diese Schematic ist speicherbar. */
+    /** Dateiname der geladenen Schematic, solange sie im Builder steckt - sonst null. */
+    public static String currentFile() {
+        return fileSource != null && Builder.INSTANCE.schematic() == fileSource ? fileName : null;
+    }
+
+    /** Nach dem Laden einer Datei: diese Schematic ist speicherbar. */
     public static void noteFile(String name, Schematic s) {
         fileName = name;
         fileSource = s;

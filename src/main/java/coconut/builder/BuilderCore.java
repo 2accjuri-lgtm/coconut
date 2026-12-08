@@ -22,7 +22,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Verdrahtet Tick-Loop, Welt-Vorschau, HUD und Tasten. Der Builder-Code selbst ist
  * unveraendert uebernommen und bewusst mixin-frei; bedient wird er ueber die Module
- * {@link AutoBuilder} und {@link AreaMiner} und das Builder-Fenster.
+ * {@link AutoBuilder} und {@link AreaMiner} - komplett in der Click-GUI.
  */
 public final class BuilderCore {
     private BuilderCore() {}
@@ -52,7 +52,7 @@ public final class BuilderCore {
         HudRenderCallback.EVENT.register((ctx, tickCounter) -> Hud.render(ctx));
     }
 
-    /** Im Fenster gestartet -> passendes Modul anzeigen (das Ausschalten machen die Module selbst). */
+    /** Laeuft der Builder, ohne dass das Modul an ist -> Modul anzeigen (das Ausschalten machen die Module selbst). */
     private static void mirrorModules() {
         Builder b = Builder.INSTANCE;
         if (!b.isRunning()) return;

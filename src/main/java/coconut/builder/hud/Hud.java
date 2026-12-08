@@ -16,7 +16,7 @@ public final class Hud {
 
     public static void render(DrawContext ctx) {
         MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || mc.currentScreen instanceof coconut.builder.gui.BuilderScreen) return;
+        if (mc.player == null || mc.currentScreen instanceof coconut.gui.ClickGuiScreen) return;
         Builder b = Builder.INSTANCE;
         if (b.schematic() == null) return;
         BuilderConfig cfg = BuilderConfig.get();
@@ -32,7 +32,7 @@ public final class Hud {
         line(ctx, mc, "Auto Builder – " + b.schematic().name() + " [" + cfg.buildMode.label + "]", x, y, titleColor);
         y += 11;
         if (b.placed() == null) {
-            line(ctx, mc, "Noch nicht platziert (" + coconut.builder.input.Keys.openKeyName() + " drücken)", x, y, 0xFFFFB020);
+            line(ctx, mc, "Noch nicht platziert (Click-GUI › Builder › Auto Builder › place)", x, y, 0xFFFFB020);
             return;
         }
         line(ctx, mc, cached[0] + " / " + cached[1] + (b.isMining() ? " Blöcke abgebaut" : " Blöcke fertig"), x, y, 0xFFC0C0C0);

@@ -12,7 +12,7 @@ import java.util.List;
  *
  * <p>Gespeichert wird nur in den Coconut-Einstellungen (config.nbt, Profile). Der Builder-Code
  * liest weiter seine {@code BuilderConfig}-Felder: {@link #push()} kopiert jeden Tick die
- * Einstellungen hinein, {@link #pull()} schreibt Aenderungen aus dem Builder-Fenster zurueck.
+ * Einstellungen hinein, {@link #pull()} schreibt Werte zurueck, die der Builder selbst setzt (z. B. alte autobuilder.json).
  */
 public final class BuilderSettings {
     private BuilderSettings() {}
@@ -46,7 +46,7 @@ public final class BuilderSettings {
         c.dropJunk = am.dropJunk.get();
     }
 
-    /** BuilderConfig -> Einstellungen (nach einer Aenderung im Builder-Fenster). */
+    /** BuilderConfig -> Einstellungen (nach der Uebernahme der alten autobuilder.json). */
     public static void pull() {
         AutoBuilder ab = Modules.get(AutoBuilder.class);
         AreaMiner am = Modules.get(AreaMiner.class);

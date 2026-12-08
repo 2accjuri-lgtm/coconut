@@ -6,36 +6,37 @@ import coconut.event.EventHandler;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
-import coconut.module.Modules;
 import coconut.setting.ActionSetting;
 import coconut.setting.BoolSetting;
 import coconut.setting.EnumSetting;
 import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
+import coconut.builder.mine.MineSelection;
+import coconut.builder.store.BuilderStore;
+import net.minecraft.util.math.BlockPos;
+
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Baut einen markierten Bereich ab - Schicht fuer Schicht, mit 3x3-Spitzhacke als 3x3-Gang.
  *
- * <p>Die Ecken werden im Builder-Fenster (Reiter "Abbau") gesetzt und pro Server und Dimension
- * gespeichert. Wie {@link AutoBuilder} spiegelt das Modul nur den Zustand des {@link Builder}.
+ * <p>Die Ecken werden hier in der Click-GUI gesetzt und pro Server und Dimension gespeichert. Wie {@link AutoBuilder} spiegelt das Modul nur den Zustand des {@link Builder}.
  */
 public class AreaMiner extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
-    /** Knopf: Builder-Fenster auf dem Reiter "Abbau" oeffnen (Ecken setzen, gespeicherte Bereiche). */
-    final Setting<String> area = sgGeneral.add(new ActionSetting.Builder()
-        .name("area")
-        .description("Die zwei Ecken des Abbaubereichs setzen oder einen gespeicherten Bereich laden – öffnet das Builder-Fenster.")
-        .summary(() -> {
-            int[] s = coconut.builder.mine.MineSelection.size();
-            if (s != null) return s[0] + "×" + s[1] + "×" + s[2];
-            return coconut.builder.mine.MineSelection.pos1() == null && coconut.builder.mine.MineSelection.pos2() == null
-                ? "keine Ecken" : "eine Ecke fehlt";
-        })
-        .action(() -> {
-            var mc = net.minecraft.client.MinecraftClient.getInstance();
-            mc.setScreen(coconut.builder.gui.BuilderScreen.mine(mc.currentScreen));
-        })
+    final Setting<String> corner1 = sgGeneral.add(corner("corner-1", "Erste Ecke des Bereichs, der abgebaut wird.",
+        MineSelection::pos1, MineSelection::setPos1));
+    final Setting<String> corner2 = sgGeneral.add(corner("corner-2", "Gegenüberliegende Ecke (oben oder unten, egal).",
+        MineSelection::pos2, MineSelection::setPos2));
+
+    final Setting<String> size = sgGeneral.add(new ActionSetting.Builder()
+        .name("size")
+        .description("Größe des Bereichs in Blöcken (Breite × Höhe × Tiefe). Klick setzt beide Ecken zurück.")
+        .summary(() -> BuilderActions.sizeSummary(MineSelection.size()))
+        .action(() -> { MineSelection.clear(); say("Ecken zurückgesetzt"); })
+        .hint("Klick: Ecken zurücksetzen")
         .build());
 
     final Setting<BuilderConfig.MineMode> mode = sgGeneral.add(new EnumSetting.Builder<BuilderConfig.MineMode>()
@@ -62,24 +63,63 @@ public class AreaMiner extends Module {
         .defaultValue(true)
         .build());
 
+    private final SettingGroup sgSaved = settings.createGroup("Gespeicherte Bereiche");
+
+    final Setting<String> saved = sgSaved.add(new ActionSetting.Builder()
+        .name("saved")
+        .description("Gespeicherte Bereiche dieses Servers und dieser Dimension. Auswählen übernimmt die Ecken. Die zuletzt gesetzten Ecken werden ohnehin gemerkt.")
+        .summary(BuilderActions::areaSummary)
+        .action(() -> BuilderActions.cycleArea(1, this::say))
+        .rightAction(() -> BuilderActions.cycleArea(-1, this::say))
+        .hint("Links: nächsten laden, Rechts: vorigen")
+        .cycle()
+        .build());
+
+    final Setting<String> saveArea = sgSaved.add(new ActionSetting.Builder()
+        .name("save-area")
+        .description("Den aktuellen Bereich in die Liste aufnehmen – bleibt auch nach einem Neustart.")
+        .summary(() -> "Speichern")
+        .action(() -> say(BuilderStore.saveArea()))
+        .build());
+
+    final Setting<String> deleteArea = sgSaved.add(new ActionSetting.Builder()
+        .name("delete-area")
+        .description("Den gerade ausgewählten gespeicherten Bereich aus der Liste löschen.")
+        .summary(() -> "Löschen")
+        .action(() -> BuilderActions.deleteArea(this::say))
+        .build());
+
     public AreaMiner() {
         super(Categories.Builder, "area-miner",
-            "Baut den markierten Bereich ab: Schicht für Schicht, isst, repariert, verkauft. Ecken im Builder-Fenster setzen.",
+            "Baut den markierten Bereich ab: Schicht für Schicht, isst, repariert, verkauft. Ecken oben in den Einstellungen setzen.",
             "mine-area", "excavate");
     }
 
     @Override
     public void onActivate() {
         Builder b = Builder.INSTANCE;
-        if (b.isRunning() && b.isMining()) return; // im Fenster gestartet - nur nachziehen
+        if (b.isRunning() && b.isMining()) return; // laeuft schon - nur nachziehen
         BuilderSettings.push();
         String err = b.startMining();
         if (err != null || !b.isRunning()) {
-            info((err != null ? err : b.info()) + " – dafür geht jetzt das Builder-Fenster auf.");
+            info((err != null ? err : b.info()) + " – oben in den Einstellungen von Area Miner.");
             toggle();
-            // Gleich dorthin, wo man die Ecken setzt
-            mc.execute(() -> mc.setScreen(coconut.builder.gui.BuilderScreen.mine(mc.currentScreen)));
         }
+    }
+
+    private ActionSetting corner(String name, String description, Supplier<BlockPos> get, Consumer<BlockPos> set) {
+        return new ActionSetting.Builder()
+            .name(name)
+            .description(description)
+            .summary(() -> BuilderActions.cornerSummary(get.get()))
+            .action(() -> BuilderActions.setCorner(set, true, true, this::say))
+            .rightAction(() -> BuilderActions.setCorner(set, false, true, this::say))
+            .hint("Links: der Block, den du anschaust, Rechts: der Block, auf dem du stehst")
+            .build();
+    }
+
+    private void say(String msg) {
+        if (msg != null && !msg.isBlank()) info(msg);
     }
 
     @Override

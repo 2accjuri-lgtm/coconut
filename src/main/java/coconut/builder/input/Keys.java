@@ -1,7 +1,6 @@
 package coconut.builder.input;
 
 import coconut.Coconut;
-import coconut.builder.gui.BuilderScreen;
 import coconut.builder.restock.RestockManager;
 import coconut.event.EventHandler;
 import coconut.event.events.input.KeyEvent;
@@ -19,8 +18,8 @@ import net.minecraft.util.math.BlockPos;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * Die beiden Builder-Tasten. Sie liegen als Einstellungen im Modul {@link AutoBuilder}
- * (in der Click-GUI belegbar) und wirken auch, wenn das Modul aus ist.
+ * Die Kisten-Taste des Builders. Sie liegt als Einstellung im Modul {@link AutoBuilder}
+ * (in der Click-GUI belegbar) und wirkt auch, wenn das Modul aus ist.
  */
 public final class Keys {
     private Keys() {}
@@ -45,32 +44,7 @@ public final class Keys {
         MinecraftClient mc = MinecraftClient.getInstance();
         AutoBuilder ab = Modules.get(AutoBuilder.class);
         if (ab == null || mc.currentScreen != null || mc.player == null) return;
-        if (hit.test(ab.windowKey.get())) {
-            // F3+B (Hitboxen) liegt auch auf B - dann nicht das Fenster oeffnen
-            if (!InputUtil.isKeyPressed(mc.getWindow(), GLFW.GLFW_KEY_F3)) mc.setScreen(new BuilderScreen());
-        } else if (hit.test(ab.chestKey.get())) {
-            markLookedAt(mc);
-        }
-    }
-
-    /** Anzeigename der Taste, die das Fenster oeffnet, z.B. "B". */
-    public static String openKeyName() {
-        AutoBuilder ab = Modules.get(AutoBuilder.class);
-        return ab == null ? "B" : ab.windowKey.get().toString();
-    }
-
-    /** Anzeigename der Markier-Taste, z.B. "R". */
-    public static String markRestockKeyName() {
-        AutoBuilder ab = Modules.get(AutoBuilder.class);
-        return ab == null ? "R" : ab.chestKey.get().toString();
-    }
-
-    /** Ist {@code keyCode} die Taste zum Oeffnen des Fensters? (dann schliesst sie es auch) */
-    public static boolean isOpenKey(int keyCode) {
-        AutoBuilder ab = Modules.get(AutoBuilder.class);
-        if (ab == null) return false;
-        Keybind kb = ab.windowKey.get();
-        return kb.isSet() && kb.isKey() && kb.getValue() == keyCode;
+        if (hit.test(ab.chestKey.get()) && !InputUtil.isKeyPressed(mc.getWindow(), GLFW.GLFW_KEY_F3)) markLookedAt(mc);
     }
 
     private static void markLookedAt(MinecraftClient mc) {

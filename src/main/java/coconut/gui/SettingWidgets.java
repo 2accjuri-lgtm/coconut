@@ -1090,8 +1090,8 @@ public class SettingWidgets {
         }
     }
 
-    /** Knopf ohne Wert: zeigt einen kurzen Stand und fuehrt beim Klick eine Aktion aus. */
-    private static class ActionButton extends EditorButton {
+    /** Knopf ohne Wert: zeigt einen kurzen Stand und fuehrt beim Links-/Rechtsklick eine Aktion aus. */
+    private static class ActionButton extends SettingWidget {
         private final coconut.setting.ActionSetting setting;
 
         ActionButton(coconut.setting.ActionSetting setting) {
@@ -1099,14 +1099,32 @@ public class SettingWidgets {
             this.setting = setting;
         }
 
-        @Override
-        protected String summary() {
-            return setting.summary();
+        private String label() {
+            String v = setting.summary();
+            return setting.cycle() ? "‹  " + v + "  ›" : v + "  ›";
         }
 
         @Override
-        protected void open() {
-            setting.run();
+        public void render(DrawContext ctx, int mouseX, int mouseY) {
+            String value = Theme.trim(label(), width / 2 + 20);
+            drawName(ctx, Theme.textWidth(value) + 18);
+            drawPill(ctx, value, right(), y + Theme.SETTING_HEIGHT / 2, Theme.ACCENT, Theme.ACCENT_SOFT);
+        }
+
+        @Override
+        public boolean mouseClicked(double mx, double my, int button) {
+            if (!hovered(mx, my) || (button != 0 && button != 1)) return false;
+            if (button == 1 && !setting.hasRight()) return false;
+            setting.click(button);
+            return true;
+        }
+
+        @Override
+        public String tooltip() {
+            String base = super.tooltip();
+            String hint = setting.hint();
+            if (hint == null || hint.isBlank()) return base;
+            return (base == null ? "" : base + "  ·  ") + hint;
         }
     }
 

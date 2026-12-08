@@ -2,7 +2,8 @@ package coconut.modules.builder;
 
 import coconut.builder.build.Builder;
 import coconut.builder.config.BuilderConfig;
-import coconut.builder.gui.BuilderScreen;
+import coconut.builder.schematic.CaptureSelection;
+import coconut.builder.store.BuilderStore;
 import coconut.event.EventHandler;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
@@ -16,29 +17,124 @@ import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.setting.StringSetting;
 import coconut.util.misc.Keybind;
+import net.minecraft.util.math.BlockPos;
 import org.lwjgl.glfw.GLFW;
 
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
 /**
- * Baut die platzierte Schematic (Litematica-Datei oder Litematica-Platzierung) selbst nach.
+ * Baut eine Litematica-Schematic selbst nach. Alles wird hier in der Click-GUI eingestellt:
+ * Datei waehlen, platzieren, verschieben, drehen, Kisten, Vorschau und "als Schematic speichern".
  *
- * <p>Die eigentliche Arbeit macht {@link Builder} - dieses Modul ist nur der Schalter und
- * haelt die Einstellungen. Schematic waehlen, platzieren und drehen geht im Builder-Fenster
- * ({@link #windowKey}, Standard B). Das Modul spiegelt den Zustand des Builders: wird im
- * Fenster gestartet, geht es an; ist der Bau fertig oder gestoppt, geht es aus.
+ * <p>Die eigentliche Arbeit macht {@link Builder}. Das Modul ist der Schalter: an = bauen,
+ * aus = stoppen; ist der Bau fertig, geht es von selbst aus.
  */
 public class AutoBuilder extends Module {
-    private final SettingGroup sgBuild = settings.getDefaultGroup();
+    private final SettingGroup sgSchematic = settings.getDefaultGroup();
+    private final SettingGroup sgPlace = settings.createGroup("Platzieren");
+    private final SettingGroup sgSaved = settings.createGroup("Gespeicherte Platzierungen", false);
+    private final SettingGroup sgBuild = settings.createGroup("Bauen");
     private final SettingGroup sgChests = settings.createGroup("Kisten");
-    private final SettingGroup sgPreview = settings.createGroup("Vorschau");
-    private final SettingGroup sgControl = settings.createGroup("Bedienung");
+    private final SettingGroup sgPreview = settings.createGroup("Vorschau", false);
+    private final SettingGroup sgCapture = settings.createGroup("Als Schematic speichern", false);
 
-    /** Knopf: Builder-Fenster auf dem Reiter "Schematic" oeffnen (Datei waehlen, platzieren, drehen). */
-    final Setting<String> schematic = sgBuild.add(new ActionSetting.Builder()
+    // ------------------------------------------------------------------ Schematic
+
+    final Setting<String> file = sgSchematic.add(new ActionSetting.Builder()
         .name("schematic")
-        .description("Schematic auswählen, platzieren, drehen und spiegeln – öffnet das Builder-Fenster.")
-        .summary(AutoBuilder::schematicSummary)
-        .action(() -> mc().setScreen(BuilderScreen.schematic(mc().currentScreen)))
+        .description("Welche Datei aus dem Ordner „schematics“ gebaut wird.")
+        .summary(BuilderActions::fileSummary)
+        .action(() -> BuilderActions.cycleFile(1, this::say))
+        .rightAction(() -> BuilderActions.cycleFile(-1, this::say))
+        .hint("Links: nächste Datei, Rechts: vorige")
+        .cycle()
         .build());
+
+    final Setting<String> litematica = sgSchematic.add(new ActionSetting.Builder()
+        .name("from-litematica")
+        .description("Die in Litematica platzierte Schematic übernehmen – Ort und Drehung kommen dann von dort.")
+        .summary(() -> "Übernehmen")
+        .action(() -> BuilderActions.fromLitematica(this::say))
+        .build());
+
+    final Setting<String> folder = sgSchematic.add(new ActionSetting.Builder()
+        .name("open-folder")
+        .description("Den Ordner „schematics“ öffnen, um .litematic-Dateien hineinzulegen.")
+        .summary(() -> "Öffnen")
+        .action(() -> BuilderActions.openFolder(this::say))
+        .build());
+
+    final Setting<String> material = sgSchematic.add(new ActionSetting.Builder()
+        .name("material")
+        .description("Was dir für den Rest des Baus noch fehlt.")
+        .summary(BuilderActions::materialSummary)
+        .action(() -> BuilderActions.listMaterial(this::say))
+        .hint("Klick: Liste in den Chat")
+        .build());
+
+    // ------------------------------------------------------------------ Platzieren
+
+    final Setting<String> place = sgPlace.add(new ActionSetting.Builder()
+        .name("place")
+        .description("Wo die Schematic beginnt (ihre untere Ecke).")
+        .summary(BuilderActions::originSummary)
+        .action(() -> BuilderActions.place(true, this::say))
+        .rightAction(() -> BuilderActions.place(false, this::say))
+        .hint("Links: vor dem Block, den du anschaust, Rechts: wo du stehst")
+        .build());
+
+    final Setting<String> moveX = sgPlace.add(axis("move-x", "X", 0));
+    final Setting<String> moveY = sgPlace.add(axis("move-y", "Y (Höhe)", 1));
+    final Setting<String> moveZ = sgPlace.add(axis("move-z", "Z", 2));
+
+    final Setting<String> rotate = sgPlace.add(new ActionSetting.Builder()
+        .name("rotate")
+        .description("Die Schematic um 90° drehen.")
+        .summary(BuilderActions::rotationSummary)
+        .action(() -> BuilderActions.rotate(true, this::say))
+        .rightAction(() -> BuilderActions.rotate(false, this::say))
+        .hint("Links: rechts herum, Rechts: links herum")
+        .cycle()
+        .build());
+
+    final Setting<String> mirror = sgPlace.add(new ActionSetting.Builder()
+        .name("mirror")
+        .description("Die Schematic spiegeln.")
+        .summary(BuilderActions::mirrorSummary)
+        .action(() -> BuilderActions.mirror(1, this::say))
+        .rightAction(() -> BuilderActions.mirror(-1, this::say))
+        .hint("Links: weiter, Rechts: zurück")
+        .cycle()
+        .build());
+
+    // ------------------------------------------------------------------ Gespeicherte Platzierungen
+
+    final Setting<String> saved = sgSaved.add(new ActionSetting.Builder()
+        .name("saved")
+        .description("Gespeicherte Platzierungen dieses Servers und dieser Dimension. Auswählen lädt Datei, Ort, Drehung und Spiegelung. Die letzte Platzierung wird ohnehin gemerkt.")
+        .summary(BuilderActions::placementSummary)
+        .action(() -> BuilderActions.cyclePlacement(1, this::say))
+        .rightAction(() -> BuilderActions.cyclePlacement(-1, this::say))
+        .hint("Links: nächste laden, Rechts: vorige")
+        .cycle()
+        .build());
+
+    final Setting<String> savePlacement = sgSaved.add(new ActionSetting.Builder()
+        .name("save-placement")
+        .description("Die aktuelle Platzierung in die Liste aufnehmen – bleibt auch nach einem Neustart.")
+        .summary(() -> "Speichern")
+        .action(() -> say(BuilderStore.savePlacement()))
+        .build());
+
+    final Setting<String> deletePlacement = sgSaved.add(new ActionSetting.Builder()
+        .name("delete-placement")
+        .description("Die gerade ausgewählte gespeicherte Platzierung aus der Liste löschen.")
+        .summary(() -> "Löschen")
+        .action(() -> BuilderActions.deletePlacement(this::say))
+        .build());
+
+    // ------------------------------------------------------------------ Bauen
 
     final Setting<BuilderConfig.BuildMode> mode = sgBuild.add(new EnumSetting.Builder<BuilderConfig.BuildMode>()
         .name("mode")
@@ -64,15 +160,28 @@ public class AutoBuilder extends Module {
         .defaultValue("")
         .build());
 
-    /** Knopf: Reiter "Kisten" (markierte Nachschub-Kisten ansehen/entfernen). */
+    // ------------------------------------------------------------------ Kisten
+
     final Setting<String> chests = sgChests.add(new ActionSetting.Builder()
         .name("chests")
-        .description("Markierte Nachschub-Kisten ansehen und entfernen. Markieren: Kiste anschauen und die Kisten-Taste drücken.")
-        .summary(() -> {
-            int n = coconut.builder.restock.RestockManager.marks().size();
-            return n == 0 ? "keine markiert" : n + (n == 1 ? " Kiste" : " Kisten");
-        })
-        .action(() -> mc().setScreen(BuilderScreen.chests(mc().currentScreen)))
+        .description("Markierte Nachschub-Kisten (pro Server und Dimension gespeichert). Markieren: Kiste anschauen und die Kisten-Taste drücken.")
+        .summary(BuilderActions::chestSummary)
+        .action(() -> BuilderActions.listChests(this::say))
+        .hint("Klick: Liste in den Chat")
+        .build());
+
+    final Setting<String> clearChests = sgChests.add(new ActionSetting.Builder()
+        .name("clear-chests")
+        .description("Alle Kisten-Markierungen auf diesem Server und in dieser Dimension entfernen.")
+        .summary(() -> "Alle entfernen")
+        .action(() -> BuilderActions.clearChests(this::say))
+        .build());
+
+    /** Markiert die Kiste im Fadenkreuz als Nachschub-Kiste - geht auch, wenn das Modul aus ist. */
+    public final Setting<Keybind> chestKey = sgChests.add(new KeybindSetting.Builder()
+        .name("chest-key")
+        .description("Kiste im Fadenkreuz als Nachschub-Kiste markieren oder die Markierung entfernen. Geht auch, wenn das Modul aus ist.")
+        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_R))
         .build());
 
     final Setting<Boolean> restock = sgChests.add(new BoolSetting.Builder()
@@ -86,6 +195,8 @@ public class AutoBuilder extends Module {
         .description("Dabei alles, was nicht mehr gebraucht wird, in die Kiste legen.")
         .defaultValue(true)
         .build());
+
+    // ------------------------------------------------------------------ Vorschau
 
     final Setting<Boolean> preview = sgPreview.add(new BoolSetting.Builder()
         .name("preview")
@@ -113,46 +224,91 @@ public class AutoBuilder extends Module {
         .sliderRange(BuilderConfig.PREVIEW_RANGE_MIN, BuilderConfig.PREVIEW_RANGE_MAX)
         .build());
 
-    /** Oeffnet das Builder-Fenster - geht auch, wenn das Modul aus ist (siehe {@code coconut.builder.input.Keys}). */
-    public final Setting<Keybind> windowKey = sgControl.add(new KeybindSetting.Builder()
-        .name("window-key")
-        .description("Öffnet das Builder-Fenster (Schematic wählen, platzieren, Abbau-Bereich, Kisten). Geht auch, wenn das Modul aus ist.")
-        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_B))
+    // ------------------------------------------------------------------ Als Schematic speichern
+
+    final Setting<String> capture1 = sgCapture.add(corner("corner-1", "Erste Ecke des Bereichs, der als Schematic gespeichert wird.",
+        CaptureSelection::pos1, CaptureSelection::setPos1));
+    final Setting<String> capture2 = sgCapture.add(corner("corner-2", "Gegenüberliegende Ecke.",
+        CaptureSelection::pos2, CaptureSelection::setPos2));
+
+    final Setting<String> captureName = sgCapture.add(new StringSetting.Builder()
+        .name("file-name")
+        .description("Name der neuen Datei im Ordner „schematics“, z. B. mein_haus.")
+        .defaultValue("")
+        .placeholder("mein_haus")
         .build());
 
-    /** Markiert die Kiste im Fadenkreuz als Nachschub-Kiste - geht auch, wenn das Modul aus ist. */
-    public final Setting<Keybind> chestKey = sgControl.add(new KeybindSetting.Builder()
-        .name("chest-key")
-        .description("Kiste im Fadenkreuz als Nachschub-Kiste markieren oder die Markierung entfernen.")
-        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_R))
+    final Setting<String> captureSave = sgCapture.add(new ActionSetting.Builder()
+        .name("save-schematic")
+        .description("Den Bereich zwischen den Ecken als .litematic-Datei speichern.")
+        .summary(() -> {
+            int[] s = captureSize();
+            return s == null ? "Ecken fehlen" : "Speichern · " + BuilderActions.sizeSummary(s);
+        })
+        .action(() -> BuilderActions.capture(captureName.get(), this::say))
         .build());
 
-    private static String schematicSummary() {
-        Builder b = Builder.INSTANCE;
-        if (b.schematic() == null) return "keine gewählt";
-        String name = b.schematic().name();
-        if (name.length() > 18) name = name.substring(0, 17) + "…";
-        return b.placed() == null ? name + " – nicht platziert" : name;
-    }
+    final Setting<String> captureClear = sgCapture.add(new ActionSetting.Builder()
+        .name("clear-corners")
+        .description("Beide Ecken zurücksetzen.")
+        .summary(() -> "Zurücksetzen")
+        .action(() -> { CaptureSelection.clear(); say("Ecken zurückgesetzt"); })
+        .build());
 
     public AutoBuilder() {
         super(Categories.Builder, "auto-builder",
-            "Baut eine Litematica-Schematic selbst nach: läuft, holt Material aus Kisten, baut Säulen und Wege. Platzieren im Builder-Fenster.",
+            "Baut eine Litematica-Schematic selbst nach: läuft, holt Material aus Kisten, baut Säulen und Wege. Schematic oben auswählen und platzieren.",
             "schematic", "builder", "printer");
     }
+
+    // ------------------------------------------------------------------ Bausteine
+
+    private ActionSetting axis(String name, String label, int axis) {
+        return new ActionSetting.Builder()
+            .name(name)
+            .description("Die Platzierung um einen Block entlang " + label + " verschieben.")
+            .summary(() -> BuilderActions.axisSummary(axis))
+            .action(() -> BuilderActions.nudge(axis, 1, this::say))
+            .rightAction(() -> BuilderActions.nudge(axis, -1, this::say))
+            .hint("Links: +1, Rechts: −1")
+            .cycle()
+            .build();
+    }
+
+    private ActionSetting corner(String name, String description, Supplier<BlockPos> get, Consumer<BlockPos> set) {
+        return new ActionSetting.Builder()
+            .name(name)
+            .description(description)
+            .summary(() -> BuilderActions.cornerSummary(get.get()))
+            .action(() -> BuilderActions.setCorner(set, true, false, this::say))
+            .rightAction(() -> BuilderActions.setCorner(set, false, false, this::say))
+            .hint("Links: der Block, den du anschaust, Rechts: wo du stehst")
+            .build();
+    }
+
+    private static int[] captureSize() {
+        if (!CaptureSelection.complete()) return null;
+        BlockPos a = CaptureSelection.pos1();
+        BlockPos b = CaptureSelection.pos2();
+        return new int[] {Math.abs(a.getX() - b.getX()) + 1, Math.abs(a.getY() - b.getY()) + 1, Math.abs(a.getZ() - b.getZ()) + 1};
+    }
+
+    private void say(String msg) {
+        if (msg != null && !msg.isBlank()) info(msg);
+    }
+
+    // ------------------------------------------------------------------ An/Aus
 
     @Override
     public void onActivate() {
         Builder b = Builder.INSTANCE;
-        if (b.isRunning() && !b.isMining()) return; // im Fenster gestartet - nur nachziehen
+        if (b.isRunning() && !b.isMining()) return;
         if (b.isRunning()) b.stop();
         BuilderSettings.push();
         b.start();
         if (!b.isRunning()) {
-            info(b.info() + " – dafür geht jetzt das Builder-Fenster auf.");
+            info(b.info() + " – oben in den Einstellungen von Auto Builder.");
             toggle();
-            // Gleich dorthin, wo man Schematic auswaehlt und platziert
-            mc.execute(() -> mc.setScreen(BuilderScreen.schematic(mc.currentScreen)));
         }
     }
 
@@ -183,14 +339,5 @@ public class AutoBuilder extends Module {
         if (mc.world == null) return null;
         int[] p = Builder.INSTANCE.progress(mc.world);
         return p == null ? null : p[0] + "/" + p[1];
-    }
-
-    /** Fenster oeffnen (Klick in der Click-GUI ist nicht noetig - die Taste reicht). */
-    public static void openWindow() {
-        mc().setScreen(new BuilderScreen());
-    }
-
-    private static net.minecraft.client.MinecraftClient mc() {
-        return net.minecraft.client.MinecraftClient.getInstance();
     }
 }
