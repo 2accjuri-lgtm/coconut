@@ -274,6 +274,15 @@ tasks.register('yguardObfuscate') {
 						patternset { include(name: 'coconut.iface.**') }
 					}
 
+					// Builder: Gson liest/schreibt orte.json, kisten.json und die alte
+					// autobuilder.json ueber Feldnamen - diese Klassen behalten ihre Felder.
+					'class'(classes: 'private', methods: 'none', fields: 'private') {
+						patternset {
+							include(name: 'coconut.builder.store.**')
+							include(name: 'coconut.builder.config.BuilderConfig')
+						}
+					}
+
 					// @EventHandler wird reflektiv gelesen (isAnnotationPresent + .priority()).
 					'class'(name: 'coconut.event.EventHandler',
 							classes: 'private', methods: 'private', fields: 'private')

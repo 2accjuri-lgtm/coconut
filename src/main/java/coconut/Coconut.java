@@ -107,9 +107,11 @@ public class Coconut implements ClientModInitializer {
         EVENTS.subscribe(Coconut.class);
 
         ConfigManager.load();
+        coconut.builder.BuilderCore.init();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             AncientFarmer.flushDiagnosticsAtShutdown();
             AncientSearchRecording.flushAtShutdown();
+            coconut.builder.store.BuilderStore.flush();
             ConfigManager.save();
         }, "coconut-save"));
 
@@ -144,6 +146,7 @@ public class Coconut implements ClientModInitializer {
     /** Beim Verlassen einer Welt sichern - der Shutdown-Hook faengt nur den Programmende-Fall. */
     @EventHandler
     private static void onGameLeft(GameLeftEvent event) {
+        coconut.builder.store.BuilderStore.flush();
         ConfigManager.save();
     }
 

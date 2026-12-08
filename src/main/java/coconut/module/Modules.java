@@ -102,6 +102,10 @@ public class Modules {
         register(new AncientFarmer());
         register(new AncientSearchRecording());
 
+        // --- Builder
+        register(new coconut.modules.builder.AutoBuilder());
+        register(new coconut.modules.builder.AreaMiner());
+
         // --- Fun
         register(new coconut.modules.fun.SwingSpeed());
         register(new coconut.modules.fun.FunVisuals());
