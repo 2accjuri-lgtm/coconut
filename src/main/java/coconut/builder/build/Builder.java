@@ -753,6 +753,7 @@ public final class Builder {
         accessDig.clear();
         walkCommit = null;
         routeTries.clear();
+        routeBadNodes.clear();
         cancelBreak();
         Aim.clear();
         walkGoal = null;
@@ -2520,6 +2521,13 @@ public final class Builder {
                 // der Haltbarkeits-Schutz).
                 if (slot < 0) slot = coconut.builder.mine.MineTools.handSlot(player.getInventory());
                 held = PlacementEngine.prepareSlot(slot);
+            } else if (mining) {
+                // Abbau, aber kein Rasterfeld (Weg freiraeumen, Zugang, Hilfsblock): nie die 3x3-Spitzhacke - sie naehme den
+                // Boden der naechsten Wegstelle mit (Log 2026-12-08: "Wegstelle ... nicht erreichbar", 25 Anlaeufe).
+                int slot = coconut.builder.mine.MineTools.chooseSlot(player.getInventory(), cur, false, false);
+                if (slot >= 0 && coconut.builder.mine.MineTools.looks3x3(player.getInventory().getStack(slot)) && !cur.isToolRequired()) slot = -1;
+                if (slot < 0) slot = coconut.builder.mine.MineTools.handSlot(player.getInventory());
+                held = slot < 0 ? PlacementEngine.prepareBestTool(cur) : PlacementEngine.prepareSlot(slot);
             } else {
                 held = PlacementEngine.prepareBestTool(cur);
             }
@@ -3423,6 +3431,7 @@ public final class Builder {
         walkFrom.clear();
         walkVain.clear();
         routeTries.clear();
+        routeBadNodes.clear();
         coconut.builder.BuilderCore.LOG.info("[Builder] Neuer Durchgang: versucht {} aufgegebene Bloecke nochmal", again);
         return true;
     }
@@ -3696,6 +3705,7 @@ public final class Builder {
         walker.startTo(world, player, a.from());
         if (walker.isFailed()) {
             walker.stop();
+            routeBadNodes.add(a.from()); // derselbe Weg kaeme sonst gleich wieder (Log: 11x hintereinander)
             abandonRoute("Wegstelle " + a.from().toShortString() + " nicht erreichbar");
             return false;
         }
@@ -3705,6 +3715,8 @@ public final class Builder {
 
     /** Wegstelle, zu der er fuer den naechsten Schritt zuletzt gegangen ist (je Stelle nur einmal). */
     private BlockPos routeStepWalked;
+    /** Wegstellen, die sich als nicht erreichbar zeigten: Wege ueber sie werden nicht mehr genommen. */
+    private final java.util.Set<BlockPos> routeBadNodes = new java.util.HashSet<>();
 
     /** Naechster Schritt eines gebauten Weges (Boden setzen / Block wegraeumen). true = angefangen. */
     private boolean routeNext(ClientWorld world, ClientPlayerEntity player) {
@@ -3761,6 +3773,7 @@ public final class Builder {
             p -> mayPlace && item != null && placed.stateAt(p) == null && !helpers.containsKey(p) && !scaffoldBad.contains(p),
             p -> breakableForRoute(world, p));
         if (r == null || r.actions().isEmpty() || r.actions().size() > maxActions) return false;
+        if (r.nodes().stream().anyMatch(routeBadNodes::contains)) return false;
         long places = r.actions().stream().filter(coconut.builder.path.PathFinder.RouteAction::place).count();
         if (places > blocks) return false;
         route.clear();
