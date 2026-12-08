@@ -9,7 +9,6 @@ import coconut.event.events.game.OpenScreenEvent;
 import coconut.event.events.game.ResourcePacksReloadedEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Modules;
-import coconut.license.LicenseGate;
 import coconut.modules.combat.AutoMace;
 import coconut.modules.macros.AutoMiner;
 import coconut.modules.render.Freecam;
@@ -51,9 +50,6 @@ public abstract class MinecraftClientMixin {
 
     @Inject(at = @At("HEAD"), method = "tick")
     private void onPreTick(CallbackInfo info) {
-        // Ohne Lizenz laeuft sonst nichts vom Client - der Bildschirm dafuer kommt hierueber
-        LicenseGate.tick();
-
         Profilers.get().push("coconut_pre_update");
         Coconut.EVENTS.post(TickEvent.Pre.get());
         Profilers.get().pop();
@@ -136,7 +132,7 @@ public abstract class MinecraftClientMixin {
     private boolean wrapHandleBlockBreaking(MinecraftClient instance, boolean breaking) {
         // Auto Miner und Farmer bauen selbst ab wie mit gehaltener Maustaste - ohne gedrueckte Angriffstaste wuerde
         // Vanilla den Abbau sonst jeden Tick abbrechen (ABORT zwischen START und STOP)
-        coconut.modules.macros.Farmer farmer = Modules.get(coconut.modules.macros.Farmer.class);
+        coconut.modules.macros.Farmer farmer = coconut.modules.macros.Farmer.activeFarmer();
         return !Modules.isActive(Freecam.class) && !Modules.isActive(AutoMiner.class) && (farmer == null || !farmer.mining());
     }
 }

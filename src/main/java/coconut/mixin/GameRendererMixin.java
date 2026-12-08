@@ -177,6 +177,6 @@ public abstract class GameRendererMixin implements IGameRenderer {
     /** Auto Miner / Farmer laufen: beim Verlassen des Fensters kein Pausenmenue - es wuerde die Shop-/Order-Menues stoeren. */
     @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/MinecraftClient;openGameMenu(Z)V"))
     private boolean coconut$noAutoPause(MinecraftClient client, boolean pauseOnly) {
-        return !Modules.isActive(coconut.modules.macros.AutoMiner.class) && !Modules.isActive(coconut.modules.macros.Farmer.class);
+        return !Modules.isActive(coconut.modules.macros.AutoMiner.class) && coconut.modules.macros.Farmer.activeFarmer() == null;
     }
 }

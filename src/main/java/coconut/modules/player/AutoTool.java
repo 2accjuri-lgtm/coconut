@@ -142,6 +142,8 @@ public class AutoTool extends Module {
 
     @EventHandler(priority = 100)
     private void onStartBreakingBlock(StartBreakingBlockEvent event) {
+        var ancientFarmer = coconut.module.Modules.get(coconut.modules.macros.AncientFarmer.class);
+        if (ancientFarmer != null && ancientFarmer.mining()) return;
         if (mc.player == null || mc.world == null || mc.player.isCreative()) return;
 
         BlockState state = mc.world.getBlockState(event.blockPos);
@@ -164,7 +166,7 @@ public class AutoTool extends Module {
         }
 
         boolean better = bestSlot != -1 && bestScore > score(current, state);
-        if (better || shouldStopUsing(current) || !isTool(current)) {
+        if (better || shouldStopUsing(current) || DurabilityGuard.blocks(current) || !isTool(current)) {
             ticks = switchDelay.get();
             if (ticks == 0) InvUtils.swap(bestSlot, true);
             else shouldSwitch = true;
@@ -184,7 +186,7 @@ public class AutoTool extends Module {
 
     /** Wie gut passt das Werkzeug zu diesem Block? Negativ heisst: gar nicht. */
     private double score(ItemStack stack, BlockState state) {
-        if (!isTool(stack) || shouldStopUsing(stack)) return -1.0;
+        if (!isTool(stack) || shouldStopUsing(stack) || DurabilityGuard.blocks(stack)) return -1.0;
 
         Block block = state.getBlock();
         boolean bamboo = block instanceof BambooBlock || block instanceof BambooShootBlock;

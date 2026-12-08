@@ -1,17 +1,17 @@
 package coconut;
 
 import coconut.config.ConfigManager;
+import coconut.stats.Statistics;
 import coconut.event.EventBus;
 import coconut.event.EventHandler;
 import coconut.event.events.game.GameLeftEvent;
 import coconut.event.events.input.KeyEvent;
 import coconut.event.events.input.MouseClickEvent;
 import coconut.gui.ClickGuiScreen;
-import coconut.license.LicenseManager;
-import coconut.license.LicenseResult;
-import coconut.license.LicenseStorage;
 import net.minecraft.client.gui.screen.TitleScreen;
 import coconut.module.Modules;
+import coconut.modules.macros.AncientFarmer;
+import coconut.modules.macros.AncientSearchRecording;
 import coconut.render.Fonts;
 import coconut.render.FullScreenRenderer;
 import coconut.render.Renderer2D;
@@ -57,7 +57,7 @@ public class Coconut implements ClientModInitializer {
     public static MinecraftClient mc;
     public static Path FOLDER;
 
-    /** Ob die Features schon laufen - die Lizenz gibt sie genau einmal frei. */
+    /** Ob die Features bereits initialisiert wurden. */
     private static boolean started;
 
     public static Identifier identifier(String path) {
@@ -74,14 +74,7 @@ public class Coconut implements ClientModInitializer {
         LOG.info("{} {}", NAME, VERSION);
     }
 
-    /**
-     * Faehrt die Grundlagen hoch und prueft die Lizenz.
-     *
-     * <p>Was hier laeuft, ist nur das Geruest: Faden-Pool, Zeichenwerkzeug, Schriften. Die
-     * eigentlichen Features kommen erst in {@link #startFeatures()}, und das ruft nur, wer
-     * eine gueltige Lizenz hat. Ohne sie bleibt der Client ein Minecraft mit einem
-     * Aktivierungsfenster - keine Module, keine Haken in den Events, keine Konfiguration.
-     */
+    /** Initialisiert die gemeinsamen Helfer und startet den Client. */
     public static void lateInit() {
         mc = MinecraftClient.getInstance();
         FOLDER = FabricLoader.getInstance().getGameDir().resolve(MOD_ID);
@@ -97,35 +90,30 @@ public class Coconut implements ClientModInitializer {
         Rotations.init();
         RenderUtils.init();
 
-        LicenseResult license = LicenseManager.init(LicenseStorage.shared(FOLDER));
-        if (license.unlocked()) startFeatures();
-        else LOG.info("{} wartet auf die Aktivierung.", NAME);
+        startFeatures();
     }
 
-    /**
-     * Schaltet den Client scharf. Laeuft entweder gleich beim Start oder direkt nach einer
-     * erfolgreichen Aktivierung - und in jedem Fall nur einmal.
-     */
-    public static synchronized void startFeatures() {
+    private static synchronized void startFeatures() {
         if (started) return;
-        if (!LicenseManager.unlocked()) return;
 
         started = true;
 
         Modules.init();
         RainbowColors.init();
         OwnWater.init();
+        Statistics.init();
+        AncientSearchRecording.init();
 
         EVENTS.subscribe(Coconut.class);
 
         ConfigManager.load();
-        Runtime.getRuntime().addShutdownHook(new Thread(ConfigManager::save, "coconut-save"));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            AncientFarmer.flushDiagnosticsAtShutdown();
+            AncientSearchRecording.flushAtShutdown();
+            ConfigManager.save();
+        }, "coconut-save"));
 
         LOG.info("{} bereit - GUI mit {} oeffnen", NAME, KeyBinds.OPEN_GUI.getBoundKeyLocalizedText().getString());
-    }
-
-    public static boolean started() {
-        return started;
     }
 
     @EventHandler

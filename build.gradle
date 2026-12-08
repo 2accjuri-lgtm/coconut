@@ -1,3 +1,13 @@
+// ASM fuer den eigenen String-Verschluesselungs-Pass (stringEncrypt) auf den Buildscript-Classpath.
+// Wird nur beim Release-Build (-Pobfuscate=true) wirklich benutzt.
+buildscript {
+	repositories { mavenCentral() }
+	dependencies {
+		classpath 'org.ow2.asm:asm:9.10.1'
+		classpath 'org.ow2.asm:asm-tree:9.10.1'
+	}
+}
+
 plugins {
 	id 'fabric-loom' version '1.17.19'
 }
@@ -24,15 +34,6 @@ dependencies {
 	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
 
-	// Lizenzpruefung. 'include' legt die Bibliothek als Jar-in-Jar ins Mod-Jar, sonst fehlt
-	// sie im Spiel. Gson bringt Minecraft schon mit, darum ohne transitive Abhaengigkeiten.
-	implementation("io.cryptolens:cryptolens:${project.cryptolens_version}") { transitive = false }
-	include("io.cryptolens:cryptolens:${project.cryptolens_version}") { transitive = false }
-
-	// Der Maschinencode der Bibliothek liest Hardware-Merkmale und braucht dafuer oshi.
-	implementation "com.github.oshi:oshi-core:${project.oshi_version}"
-	include "com.github.oshi:oshi-core:${project.oshi_version}"
-
 	testImplementation "org.junit.jupiter:junit-jupiter:5.11.3"
 	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
 }
@@ -41,20 +42,11 @@ test {
 	useJUnitPlatform()
 }
 
-// Der Access Token gehoert nicht ins Repo. Er kommt aus einer lokalen Gradle-Eigenschaft
-// (~/.gradle/gradle.properties) oder aus der Umgebung und wird beim Bauen in die Resource
-// geschrieben. Fehlt er, bleibt das Feld leer - der Client sagt das dann verstaendlich.
-def cryptolensToken = project.findProperty('cryptolens_token') ?: System.getenv('CRYPTOLENS_TOKEN') ?: ''
-
 processResources {
 	inputs.property "version", project.version
-	inputs.property "cryptolens_token", cryptolensToken
 
 	filesMatching("fabric.mod.json") {
 		expand "version": project.version
-	}
-	filesMatching("coconut-license.properties") {
-		expand "cryptolens_token": cryptolensToken
 	}
 }
 
@@ -67,4 +59,241 @@ tasks.withType(JavaCompile).configureEach {
 java {
 	sourceCompatibility = JavaVersion.VERSION_21
 	targetCompatibility = JavaVersion.VERSION_21
+}
+
+// ===========================================================================
+// RELEASE-SCHUTZ: yGuard (Namens-Obfuskation) + eigener String-Verschluesselungs-Pass.
+// ---------------------------------------------------------------------------
+// Standardmaessig AUS, damit der Dev-Build (./gradlew build, runClient) unveraendert und
+// gut debuggbar bleibt. Fuer den geschuetzten Release:
+//
+//     ./gradlew build -Pobfuscate=true
+//
+// Beides laeuft NACH dem Kompilieren auf dem Dev-Jar (noch mit Yarn-Namen) und VOR Looms
+// remapJar. Dadurch kennt yGuard ueber den compileClasspath die echten Minecraft-Klassen und
+// laesst alle Methoden, die MC-Methoden ueberschreiben (render/tick/init/onInitializeClient
+// ...), automatisch in Ruhe. Mixins, Duck-Interfaces, der Entrypoint und @EventHandler werden
+// ausdruecklich behalten; Enum-Konstanten (Namen) ebenfalls, weil die Config sie per name()
+// speichert - diese Liste wird dynamisch aus dem Jar ermittelt (kein veraltender Handpflege).
+// ===========================================================================
+def obfEnabled = (project.findProperty('obfuscate') ?: 'false').toString().toBoolean()
+def strEncEnabled = obfEnabled && (project.findProperty('stringEnc') ?: 'true').toString().toBoolean()
+
+def obfJar = layout.buildDirectory.file("obf/${base.archivesName.get()}-${project.version}-dev-obf.jar")
+def obfLog = layout.buildDirectory.file("obf/yguard-renamelog.xml")
+def strEncJar = layout.buildDirectory.file("obf/${base.archivesName.get()}-${project.version}-dev-strenc.jar")
+
+configurations {
+	yguard
+}
+
+dependencies {
+	yguard 'com.yworks:yguard:4.1.1'
+}
+
+// Alle Enum-Klassen (dotted) unter coconut/ aus einem Jar sammeln - ueber die ASM-Superklasse,
+// damit die Keep-Liste nie veraltet, egal welche Enums dazukommen oder wegfallen.
+def collectEnums = { java.io.File jarFile ->
+	def ClassReader = Class.forName('org.objectweb.asm.ClassReader')
+	def result = [] as List
+	def zin = new java.util.zip.ZipInputStream(new FileInputStream(jarFile))
+	def entry
+	while ((entry = zin.nextEntry) != null) {
+		def name = entry.name
+		if (name.endsWith('.class') && name.startsWith('coconut/')) {
+			def bos = new ByteArrayOutputStream()
+			byte[] buf = new byte[8192]; int n
+			while ((n = zin.read(buf)) != -1) bos.write(buf, 0, n)
+			def cr = ClassReader.getConstructor([byte[]] as Class[]).newInstance([bos.toByteArray()] as Object[])
+			if (cr.getSuperName() == 'java/lang/Enum') {
+				result << name.substring(0, name.length() - 6).replace('/', '.')
+			}
+		}
+	}
+	zin.close()
+	return result
+}
+
+// ---------------------------------------------------------------------------
+// stringEncrypt - eng begrenzter ASM-Pass VOR yGuard. yGuard kann keine Strings. Dieser Pass
+// ersetzt in NICHT-kritischen Klassen jede String-Konstante (LDC im Methodenrumpf) durch eine
+// verschluesselte Fassung + Aufruf von coconut.rt.S.d(String,int). Ausgeschlossen bleiben:
+// Mixins, Duck-Interfaces, der Entrypoint, @EventHandler, der Decryptor selbst, alle Enums
+// (deren Konstantennamen nicht angetastet werden duerfen) und Strings, die "coconut" enthalten
+// (Klassennamen fuer Mixin/Refmap/Entrypoint). Symmetrisches XOR - Schluessel passt zu S.d.
+// ---------------------------------------------------------------------------
+tasks.register('stringEncrypt') {
+	group = 'build'
+	description = 'Verschluesselt String-Konstanten (ASM) vor der yGuard-Obfuskation.'
+	dependsOn tasks.jar
+	onlyIf { strEncEnabled }
+
+	def inJar = tasks.jar.archiveFile
+	inputs.file inJar
+	outputs.file strEncJar
+
+	doLast {
+		def ClassReader = Class.forName('org.objectweb.asm.ClassReader')
+		def ClassWriter = Class.forName('org.objectweb.asm.ClassWriter')
+		def ClassNode   = Class.forName('org.objectweb.asm.tree.ClassNode')
+		def LdcInsnNode = Class.forName('org.objectweb.asm.tree.LdcInsnNode')
+		def MethodInsnNode = Class.forName('org.objectweb.asm.tree.MethodInsnNode')
+		int INVOKESTATIC = Class.forName('org.objectweb.asm.Opcodes').INVOKESTATIC
+		def rnd = new Random(0xC0C0_1211L)  // deterministisch fuer reproduzierbare Builds
+		int touched = 0, classesTouched = 0
+
+		def excluded = { String internal ->
+			internal.startsWith('coconut/mixin/') || internal.startsWith('coconut/iface/') ||
+			internal == 'coconut/Coconut' || internal == 'coconut/event/EventHandler' ||
+			internal == 'coconut/rt/S'
+		}
+		def enc = { String s, int k ->
+			char[] c = s.toCharArray()
+			for (int i = 0; i < c.length; i++) c[i] = (char) (((int) c[i]) ^ ((k * 31 + i * 7) & 0xFFFF))
+			new String(c)
+		}
+
+		def src = inJar.get().asFile
+		def dst = strEncJar.get().asFile
+		dst.parentFile.mkdirs()
+
+		def zin = new java.util.zip.ZipInputStream(new FileInputStream(src))
+		def zout = new java.util.zip.ZipOutputStream(new FileOutputStream(dst))
+		byte[] buf = new byte[8192]
+		def entry
+		while ((entry = zin.nextEntry) != null) {
+			def bos = new ByteArrayOutputStream()
+			int n
+			while ((n = zin.read(buf)) != -1) bos.write(buf, 0, n)
+			byte[] data = bos.toByteArray()
+			def name = entry.name
+			if (name.endsWith('.class')) {
+				def internal = name.substring(0, name.length() - 6)
+				if (internal.startsWith('coconut/') && !excluded(internal)) {
+					def cn = ClassNode.getDeclaredConstructor().newInstance()
+					def cr = ClassReader.getConstructor([byte[]] as Class[]).newInstance([data] as Object[])
+					cr.accept(cn, 0)
+					// Enums nie anfassen: ihre Konstantennamen braucht die Config.
+					if (cn.superName != 'java/lang/Enum') {
+						int perClass = 0
+						for (mn in cn.methods) {
+							def insns = mn.instructions
+							def node = insns.getFirst()
+							while (node != null) {
+								def next = node.getNext()
+								if (LdcInsnNode.isInstance(node) && node.cst instanceof String && !((String) node.cst).isEmpty()
+										&& !((String) node.cst).contains('coconut')) {
+									String plain = (String) node.cst
+									int k = 1 + rnd.nextInt(0xFFFE)
+									def encLdc = LdcInsnNode.getConstructor([Object] as Class[]).newInstance([enc(plain, k)] as Object[])
+									def kLdc = LdcInsnNode.getConstructor([Object] as Class[]).newInstance([Integer.valueOf(k)] as Object[])
+									def call = MethodInsnNode.getConstructor([int, String, String, String, boolean] as Class[])
+											.newInstance([INVOKESTATIC, 'coconut/rt/S', 'd', '(Ljava/lang/String;I)Ljava/lang/String;', false] as Object[])
+									insns.insertBefore(node, encLdc)
+									insns.insertBefore(node, kLdc)
+									insns.insertBefore(node, call)
+									insns.remove(node)
+									perClass++
+								}
+								node = next
+							}
+						}
+						if (perClass > 0) {
+							def cw = ClassWriter.getConstructor([int] as Class[]).newInstance([1] as Object[]) // COMPUTE_MAXS
+							cn.accept(cw)
+							data = cw.toByteArray()
+							touched += perClass
+							classesTouched++
+						}
+					}
+				}
+			}
+			zout.putNextEntry(new java.util.zip.ZipEntry(name))
+			zout.write(data)
+			zout.closeEntry()
+		}
+		zin.close(); zout.close()
+		logger.lifecycle("stringEncrypt: ${touched} Strings in ${classesTouched} Klassen verschluesselt -> ${dst}")
+	}
+}
+
+tasks.register('yguardObfuscate') {
+	group = 'build'
+	description = 'Obfuskiert das Dev-Jar mit yGuard (vor remapJar).'
+	dependsOn(strEncEnabled ? tasks.stringEncrypt : tasks.jar)
+	onlyIf { obfEnabled }
+
+	def inJar = strEncEnabled ? strEncJar : tasks.jar.archiveFile
+	inputs.file inJar
+	inputs.files configurations.compileClasspath
+	outputs.file obfJar
+
+	doLast {
+		def out = obfJar.get().asFile
+		out.parentFile.mkdirs()
+
+		// Enum-Keep-Liste dynamisch aus dem Eingabe-Jar ziehen.
+		def enumClasses = collectEnums(inJar.get().asFile)
+		logger.lifecycle("yGuard: ${enumClasses.size()} Enum-Klassen werden (nur Konstanten) behalten.")
+
+		ant.taskdef(name: 'yguard',
+				classname: 'com.yworks.yguard.YGuardTask',
+				classpath: configurations.yguard.asPath)
+
+		ant.yguard {
+			inoutpair(in: inJar.get().asFile, out: out)
+
+			// Minecraft + Fabric + Libs als "extern": yGuard benennt nichts davon um und
+			// erkennt so, welche Methoden MC-Methoden ueberschreiben.
+			externalclasses {
+				configurations.compileClasspath.files.each { f ->
+					pathelement(location: f)
+				}
+			}
+
+			rename(logfile: obfLog.get().asFile, mainclass: '', replaceClassNameStrings: 'true') {
+				property(name: 'error-checking', value: 'lenient')
+				property(name: 'naming-scheme', value: 'small')
+				property(name: 'language-conformity', value: 'illegal')
+				property(name: 'overload-enabled', value: 'true')
+
+				keep {
+					// Fabric-Einstiegspunkt: Klassenname steht in fabric.mod.json; die
+					// Init-Methode ruft der Loader ueber das Interface per Name auf.
+					'class'(name: 'coconut.Coconut', classes: 'private', methods: 'none', fields: 'none')
+					method(name: 'void onInitializeClient()', class: 'coconut.Coconut')
+
+					// Mixins: Mixin loest Handler/@Shadow/@Accessor zur Laufzeit ueber Namen
+					// auf (via Refmap). Paket komplett unangetastet lassen.
+					'class'(classes: 'private', methods: 'private', fields: 'private') {
+						patternset { include(name: 'coconut.mixin.**') }
+					}
+
+					// Duck-Interfaces: werden auf MC-Objekte gecastet und per Name aufgerufen.
+					'class'(classes: 'private', methods: 'private', fields: 'private') {
+						patternset { include(name: 'coconut.iface.**') }
+					}
+
+					// @EventHandler wird reflektiv gelesen (isAnnotationPresent + .priority()).
+					'class'(name: 'coconut.event.EventHandler',
+							classes: 'private', methods: 'private', fields: 'private')
+
+					// Nur Enum-Konstanten behalten (Feldnamen je Enum-Klasse), Rest obfuskiert.
+					enumClasses.each { ec ->
+						'class'(name: ec, classes: 'none', methods: 'none', fields: 'private')
+					}
+				}
+			}
+		}
+		logger.lifecycle("yGuard: obfuskiertes Dev-Jar -> ${out}")
+	}
+}
+
+// remapJar soll das obfuskierte Jar remappen (Yarn -> Intermediary), nicht das Roh-Jar.
+// Nur wenn -Pobfuscate=true; sonst bleibt die normale Loom-Kette unberuehrt.
+tasks.matching { it.name == 'remapJar' }.configureEach {
+	if (obfEnabled) {
+		dependsOn tasks.yguardObfuscate
+		inputFile.set(obfJar)
+	}
 }

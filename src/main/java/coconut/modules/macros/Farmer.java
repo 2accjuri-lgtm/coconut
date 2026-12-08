@@ -17,6 +17,10 @@ import coconut.module.Categories;
 import coconut.module.Module;
 import coconut.module.Modules;
 import coconut.modules.combat.AutoTotem;
+import coconut.modules.player.DurabilityGuard;
+import coconut.modules.render.AncientSpotFinder;
+import coconut.util.entity.EntityUtils;
+import coconut.util.player.AreaPickaxe;
 import coconut.setting.BoolSetting;
 import coconut.setting.EnumSetting;
 import coconut.setting.IntSetting;
@@ -107,29 +111,83 @@ import net.minecraft.world.Heightmap;
  */
 public class Farmer extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sgDiagnostics = settings.createGroup("Diagnose", false);
 
-    /** Was gefarmt wird. Holz = Eiche, Fichte und Schwarzeiche zusammen; Debris = Ancient Debris im Nether. */
-    public enum Crop { Sand, Holz, Debris }
+    private final Setting<Boolean> diagnosticsEnabled = sgDiagnostics.add(new BoolSetting.Builder()
+        .name("diagnose-aufnahme")
+        .description("Schreibt einen lokalen Ancient-Farmer-Lauf nach coconut/diagnostics.")
+        .defaultValue(false).visible(this::isAncient).build());
+
+    private final Setting<Boolean> diagnosticsMovement = sgDiagnostics.add(new BoolSetting.Builder()
+        .name("diagnose-bewegung-und-blick")
+        .description("Erfasst Bewegungsabsicht, tatsächliche Bewegung, Blickrichtung und Festhänger.")
+        .defaultValue(true).visible(() -> isAncient() && diagnosticsEnabled.get()).build());
+
+    private final Setting<Boolean> diagnosticsCoordinates = sgDiagnostics.add(new BoolSetting.Builder()
+        .name("diagnose-koordinaten")
+        .description("Fügt die eigenen Stand- und Zielkoordinaten zur Diagnose hinzu.")
+        .defaultValue(false).visible(() -> isAncient() && diagnosticsEnabled.get()).build());
+
+    /** Was gefarmt wird. Holz = Eiche, Fichte und Schwarzeiche zusammen. */
+    public enum Crop { Sand, Holz }
+
+    public enum PickaxeMode {
+        Auto, Normal, Area;
+        @Override public String toString() { return this == Area ? "3×3" : name(); }
+    }
+
+    private final boolean ancient;
+    private long startedFarmingAt;
+    private final AncientHarvestRate ancientHarvestRate = new AncientHarvestRate();
+
+    private boolean isAncient() { return ancient; }
 
     private final Setting<Crop> crop = sgGeneral.add(new EnumSetting.Builder<Crop>()
         .name("farm")
-        .description("Was gefarmt wird: Sand (Schaufel), Holz - Eiche, Fichte, Schwarzeiche (Axt) - oder Ancient Debris im Nether (Spitzhacke, Tunnel).")
+        .description("Sand oder Holz (Eiche, Fichte und Schwarzeiche).")
+        .visible(() -> !isAncient())
         .defaultValue(Crop.Sand)
         .build());
 
     private final Setting<Integer> debrisY = sgGeneral.add(new IntSetting.Builder()
         .name("debris-y")
-        .description("Debris: auf dieser Hoehe (Fuesse) wird der Tunnel gegraben - zu sehen ist Debris bis 2 Bloecke um den Tunnel.")
-        .defaultValue(18)
-        .range(8, 30)
-        .sliderRange(8, 30)
-        .visible(() -> crop.get() == Crop.Debris)
+        .description("Fußhöhe für die parallelen Abbaustreifen im Nether.")
+        .defaultValue(15)
+        .range(AncientRockSearch.PREFERRED_MIN_Y, AncientRockSearch.PREFERRED_MAX_Y)
+        .sliderRange(AncientRockSearch.PREFERRED_MIN_Y, AncientRockSearch.PREFERRED_MAX_Y)
+        .visible(this::isAncient)
         .build());
+
+    private final Setting<PickaxeMode> pickaxeMode = sgGeneral.add(new EnumSetting.Builder<PickaxeMode>()
+        .name("pickaxe-mode").description("Auto wählt nach Tempo. 3×3 nutzt eine normale Ersatzhacke, wenn die Fläche riskant ist.")
+        .defaultValue(PickaxeMode.Auto).visible(this::isAncient).build());
+
+    private final Setting<String> areaMarker = sgGeneral.add(new StringSetting.Builder()
+        .name("3x3-marker").description("Zusätzlicher Text im Itemnamen oder in der Beschreibung. 3×3 wird automatisch erkannt.")
+        .defaultValue("").visible(this::isAncient).build());
+
+    private final Setting<Integer> debrisRadius = sgGeneral.add(new IntSetting.Builder()
+        .name("debris-radius").description("Suchradius für aufgedecktes Ancient Debris in alle Richtungen.")
+        .defaultValue(DebrisTunnel.MAX_ORE_RADIUS).range(8, DebrisTunnel.MAX_ORE_RADIUS)
+        .sliderRange(8, DebrisTunnel.MAX_ORE_RADIUS).visible(this::isAncient).build());
+
+    private final Setting<Integer> spotDetour = sgGeneral.add(new IntSetting.Builder()
+        .name("spot-detour").description("Wie weit der Farmer direkt zu einem Finder-Kasten geht. Graben kostet mehr als Laufen. 0 = aus.")
+        .defaultValue(64).range(0, 120).sliderRange(0, 120).visible(this::isAncient).build());
+
+    private final Setting<Integer> minimumNearbySpots = sgGeneral.add(new IntSetting.Builder()
+        .name("min-nearby-spots").description("Wie viele Finder-Kästen auf Y14–16 im Umkreis von 48 Blöcken eine neue Gegend braucht. 0 = aus.")
+        .defaultValue(AncientSpotSurvey.DEFAULT_MINIMUM).range(0, 12).sliderRange(0, 12).visible(() -> isAncient() && spotBudget() > 0).build());
+
+    private final Setting<Integer> ancientSellAt = sgGeneral.add(new IntSetting.Builder()
+        .name("sell-debris-at").description("Ab dieser Menge per /order liefern. 0 = erst bei vollem Inventar.")
+        .defaultValue(0).range(0, 256).sliderRange(0, 128).visible(this::isAncient).build());
 
     private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
         .name("radius")
         .description("So weit (Bloecke) sucht er Sand und laeuft fuer den Abbau - auch auf Duenen und Haengen ueber oder unter ihm.")
         .defaultValue(64)
+        .visible(() -> !isAncient())
         .range(8, 64)
         .sliderRange(8, 64)
         .build());
@@ -140,7 +198,7 @@ public class Farmer extends Module {
         .defaultValue(1000)
         .range(1, Integer.MAX_VALUE)
         .sliderRange(1, 1000)
-        .visible(() -> crop.get() != Crop.Debris)
+        .visible(() -> !isAncient())
         .build());
 
     private final Setting<Integer> spotMin = sgGeneral.add(new IntSetting.Builder()
@@ -149,12 +207,12 @@ public class Farmer extends Module {
         .defaultValue(64)
         .range(0, Integer.MAX_VALUE)
         .sliderRange(0, 640)
-        .visible(() -> crop.get() != Crop.Debris)
+        .visible(() -> !isAncient())
         .build());
 
     private final Setting<Integer> repairAt = sgGeneral.add(new IntSetting.Builder()
         .name("repair-at")
-        .description("Schaufel mit Reparatur-Verzauberung reparieren (Erfahrungsflaschen), wenn nur noch so viel Prozent Haltbarkeit uebrig sind.")
+        .description("Werkzeug mit Reparatur-Verzauberung bei dieser verbleibenden Haltbarkeit in Prozent reparieren.")
         .defaultValue(20)
         .range(1, 90)
         .sliderRange(1, 90)
@@ -162,9 +220,19 @@ public class Farmer extends Module {
 
     private final Setting<Boolean> buyInShop = sgGeneral.add(new BoolSetting.Builder()
         .name("buy-in-shop")
-        .description("Im /shop nachkaufen, wenn es fehlt: Essen und Erfahrungsflaschen (je 64) und eine Schaufel, falls keine mehr da ist.")
+        .description("Fehlende Vorräte im /shop nachkaufen. Ancient Farmer hat eine eigene Einstellung für Erfahrungsflaschen.")
         .defaultValue(true)
         .build());
+
+    private final Setting<Boolean> buyRepairXp = sgGeneral.add(new BoolSetting.Builder()
+        .name("buy-xp-for-repair")
+        .description("Bei einer reparaturbedürftigen Spitzhacke mit Reparatur-Verzauberung fehlende Erfahrungsflaschen im /shop kaufen.")
+        .defaultValue(true).visible(this::isAncient).build());
+
+    private final Setting<Boolean> buyTotems = sgGeneral.add(new BoolSetting.Builder()
+        .name("buy-totems")
+        .description("Fehlende Totems unabhängig vom Einkauf anderer Vorräte nachkaufen.")
+        .defaultValue(true).visible(this::isAncient).build());
 
     private final Setting<Boolean> flee = sgGeneral.add(new BoolSetting.Builder()
         .name("flee")
@@ -248,17 +316,13 @@ public class Farmer extends Module {
     private static final int TOTEM_STOCK = 3;
     /** Debris: mindestens so viele Totems im Inventar (Nether - Lava, Piglins, Stuerze); fehlen welche, nachkaufen. */
     private static final int DEBRIS_TOTEMS = 15;
-    /** Debris: ab so vielen Stueck an die hoechste Order liefern. */
-    private static final int DEBRIS_DELIVER = 10;
     /** Debris: Block ESP nur bis so weit (Bloecke). */
     private static final int DEBRIS_ESP = 20;
     /** So viele Totems in so kurzer Zeit: weg hier (/rtp), bevor das letzte faellt. */
     private static final int POP_LIMIT = 3;
     private static final long POP_WINDOW_MS = 20_000;
-    /** Debris: spaetestens nach so langer Zeit ohne /rtp woanders hin (30 min). */
-    private static final long DEBRIS_RTP_MS = 30 * 60_000L;
     /** Debris-Drops liegen noch: so lange (Ticks) wird ein /rtp aufgeschoben, um sie aufzuheben. */
-    private static final int PICKUP_DELAY = 1200;
+    private static final int PICKUP_DELAY = 100;
     private static final double TOTEM_MAX_PRICE = 1000;
     private static final int MAX_STEP_DOWN = 3;
     /** Abbauen erst, wenn der Blick so genau auf dem Block ist (Grad) - oder das Fadenkreuz ihn trifft. */
@@ -304,14 +368,15 @@ public class Farmer extends Module {
     private static final int MAX_RTP_WAIT = 2400;
     // Reparieren und Nachkauf
     private static final int REPAIR_TIMEOUT = 400;
+    private static final int REPAIR_RETRY = 100;
     private static final int ORB_WAIT = 120;
     private static final int SHOP_AMOUNT = 64;
     private static final double FOOD_MAX_PRICE = 500;
     private static final double XP_MAX_PRICE = 500;
-    private static final double SHOVEL_MAX_PRICE = 5000;
     private static final int SHOP_CLICK_DELAY = 4;
     /** Nachkauf fehlgeschlagen: diese Ware erst nach 2 min wieder; zwischen zwei Shop-Gaengen mindestens 5 s. */
     private static final int SHOP_RETRY = 2400;
+    private static final int TOTEM_RETRY = 600;
     private static final int SHOP_GAP = 100;
     /** Keine Schaufel: so oft (Ticks) neu im /ah suchen, bis eine da ist. */
     private static final int SHOVEL_RETRY = 600;
@@ -356,15 +421,34 @@ public class Farmer extends Module {
     /** Schneller als beim Auto Miner: beim Sand kommt es auf jeden Tick an. */
     private final SmoothLook head = new SmoothLook(0.045, 900);
     /** Debris: Tunnel im Nether - Abbau, Wege und Lava-Schutz unter Tage. */
-    private final DebrisTunnel debris = new DebrisTunnel(head, new DebrisTunnel.Host() {
+    private final AncientFarmerTrace diagnostics = new AncientFarmerTrace();
+    private final AncientFarmerMotion diagnosticMotion = new AncientFarmerMotion();
+    private final DebrisTunnel debris = new DebrisTunnel(head, diagnostics, new DebrisTunnel.Host() {
         @Override
-        public boolean selectTool() {
-            return selectShovel();
+        public boolean selectTool(BlockPos target, boolean allowArea) {
+            return equipPickaxe(bestAncientTool(mc.world.getBlockState(target), allowArea));
+        }
+
+        @Override public int buildSlot() { return pillarSlot(); }
+
+        @Override public boolean areaEnabled() { return pickaxeMode.get() != PickaxeMode.Normal; }
+
+        @Override public boolean isAreaTool(ItemStack stack) { return isAreaPickaxe(stack); }
+
+        @Override public int spotDetour() { return spotBudget(); }
+
+        @Override public int minimumNearbySpots() { return minimumNearbySpots.get(); }
+
+        @Override
+        public boolean spotSurveyReady() {
+            AncientSpotFinder finder = Modules.get(AncientSpotFinder.class);
+            return finder != null && finder.surveyReady(mc.world, mc.player.getChunkPos());
         }
 
         @Override
-        public int buildSlot() {
-            return pillarSlot();
+        public List<Box> spots() {
+            AncientSpotFinder finder = Modules.get(AncientSpotFinder.class);
+            return finder == null ? List.of() : finder.spots(mc.world);
         }
 
         @Override
@@ -420,7 +504,6 @@ public class Farmer extends Module {
     private boolean autoTotemByUs;
     /** Eigene Totem-Pops (Zeitpunkte, Paket-Thread schreibt); wann zuletzt per /rtp angekommen; Aufschub fuers Einsammeln. */
     private final java.util.concurrent.ConcurrentLinkedDeque<Long> pops = new java.util.concurrent.ConcurrentLinkedDeque<>();
-    private long lastRtpAt;
     private int pickupDelay;
     private int closeGuard;
 
@@ -490,6 +573,13 @@ public class Farmer extends Module {
     // Reparieren (Schaufel in der Nebenhand, Flaschen werfen) und Nachkauf im /shop
     private int repairSwapSlot = -1;
     private int swapStage;
+    private int repairSelectedSlot = -1;
+    private ItemStack repairTool = ItemStack.EMPTY;
+    private ItemStack repairPreviousOffhand = ItemStack.EMPTY;
+    private boolean repairConfirmed;
+    private boolean repairFinishing;
+    private int repairCooldown;
+    private Phase repairReturn = Phase.FARM;
     /** Totem gerade in die Nebenhand getauscht: so lange warten. */
     private int totemWait;
     private int orbWait;
@@ -521,13 +611,36 @@ public class Farmer extends Module {
     private long earned;
 
     public Farmer() {
-        super(Categories.Macros, "farmer", "Farmt Sand, Holz (Eiche, Fichte, Schwarzeiche) oder Ancient Debris (Nether, Tunnel): /rtp, abbauen, voll per /order liefern.",
-            "farm", "sand", "auto farm", "holz", "logs", "wood", "debris", "netherite");
+        this(false, "farmer", "Farmt Sand und Holz: /rtp, abbauen und liefern.", "farm", "sand", "auto farm", "holz", "logs", "wood");
+    }
+
+    protected Farmer(boolean ancient, String name, String description, String... aliases) {
+        super(Categories.Macros, name, description, aliases);
+        this.ancient = ancient;
+    }
+
+    public static Farmer activeFarmer() {
+        Farmer ancient = Modules.get(AncientFarmer.class);
+        if (ancient != null && ancient.isActive()) return ancient;
+        Farmer regular = Modules.get(Farmer.class);
+        return regular != null && regular.isActive() ? regular : null;
+    }
+
+    protected int spotBudget() { return spotDetour.get(); }
+
+    protected int harvestedItems() { return harvested; }
+
+    protected AncientHarvestRate.Rates ancientRates(long now) {
+        return ancientHarvestRate.rates(now, now - startedFarmingAt, harvested);
     }
 
     /** Von Hand aus- bzw. eingeschaltet - dann wird nach einem Server-Wechsel nichts fortgesetzt. */
     @Override
     public void toggle() {
+        if (!isActive()) {
+            Farmer other = activeFarmer();
+            if (other != null) other.disable();
+        }
         manualOff = isActive();
         resume = false;
         super.toggle();
@@ -540,6 +653,8 @@ public class Farmer extends Module {
             toggle();
             return;
         }
+        diagnosticMotion.reset();
+        if (diagnostics.recording()) diagnostics.event("world_joined", Map.of());
         head.reset();
         resetFarm();
         // Server-Wechsel beim /rtp oder Reconnect: das Modul blieb an - weitermachen
@@ -561,12 +676,13 @@ public class Farmer extends Module {
         watchTicks = 0;
         orderCooldown = 0;
         harvested = 0;
+        startedFarmingAt = System.nanoTime();
+        ancientHarvestRate.reset();
         spotTicks = 0;
         spotHarvest = 0;
         earned = 0;
         skipOrders.clear();
         pops.clear();
-        lastRtpAt = System.currentTimeMillis();
         pickupDelay = 0;
         waitAtSpawn = false;
         eatReturn = Phase.FARM;
@@ -579,12 +695,20 @@ public class Farmer extends Module {
         dropAim = 0;
         repairSwapSlot = -1;
         swapStage = 0;
+        repairReturn = Phase.FARM;
+        repairCooldown = 0;
         phase = Phase.START;
         info("Farme " + kind().unit() + " - schaue zuerst hier, sonst /rtp.");
     }
 
     @Override
     public void onDeactivate() {
+        diagnosticMotion.reset();
+        if (manualOff && phase == Phase.REPAIR) restoreRepairTool();
+        if (diagnostics.started()) {
+            if (manualOff) diagnostics.stop("module_disabled", diagnosticSnapshot());
+            else diagnostics.event("world_left", Map.of());
+        }
         // Auto Totem wieder aus, wenn der Farmer es eingeschaltet hat - nur beim echten Ausschalten
         if (manualOff && autoTotemByUs) {
             AutoTotem at = Modules.get(AutoTotem.class);
@@ -603,6 +727,7 @@ public class Farmer extends Module {
     }
 
     private void resetFarm() {
+        if (diagnostics.recording()) diagnostics.event("farm_reset", Map.of("phase", phase.name()));
         debris.reset();
         desertGoal = null;
         desertWalk = false;
@@ -688,7 +813,93 @@ public class Farmer extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
-        if (mc.player == null || mc.world == null || mc.interactionManager == null || mc.getNetworkHandler() == null) return;
+        if (!ancient) {
+            tickFarmer();
+            return;
+        }
+
+        syncDiagnostics();
+        long startedAt = diagnostics.beginTick();
+        if (startedAt == 0) {
+            tickFarmer();
+            return;
+        }
+        try {
+            tickFarmer();
+        } catch (RuntimeException error) {
+            diagnostics.failure(error);
+            diagnostics.stop("exception", Map.of("phase", phase.name(), "harvested", harvested));
+            throw error;
+        } finally {
+            diagnostics.finishTick(startedAt, phase.name(), this::diagnosticSnapshot);
+            if (diagnostics.recording() && diagnosticsMovement.get()) {
+                diagnosticMotion.capture(mc, head, diagnostics, phase.name(), debris::addDiagnosticMotion);
+            } else diagnosticMotion.reset();
+        }
+    }
+
+    private void syncDiagnostics() {
+        if (!diagnosticsEnabled.get()) {
+            if (diagnostics.started()) diagnostics.stop("recording_disabled", diagnosticSnapshot());
+            diagnosticMotion.reset();
+            return;
+        }
+
+        if (diagnostics.started()) {
+            diagnostics.coordinates(diagnosticsCoordinates.get());
+            return;
+        }
+        if (mc.player == null || mc.world == null) return;
+
+        var path = diagnostics.start(Coconut.FOLDER.resolve("diagnostics"), diagnosticsCoordinates.get(), Map.of(
+            "source", "farmer", "client_version", Coconut.VERSION, "pickaxe_mode", pickaxeMode.get().toString(),
+            "tunnel_y", debrisY.get(), "search_radius", debrisRadius.get(), "spot_detour", spotBudget(),
+            "harvested_at_start", harvested, "flee_enabled", flee.get(), "auto_buy", buyInShop.get(),
+            "movement_enabled", diagnosticsMovement.get()),
+            error -> Coconut.LOG.warn("Ancient-Farmer-Diagnose fehlgeschlagen ({})", error.getClass().getSimpleName()));
+        diagnostics.event("coverage_baseline", Map.of(
+            "coverage_metric", AncientCoverage.METRIC,
+            "revealed_rock", debris.revealedRock(), "revealed_rock_in_spot", debris.revealedRockInSpot(),
+            "revealed_by_work", debris.diagnosticCoverage()));
+        info("Diagnose läuft: coconut/diagnostics/%s", path.getFileName());
+    }
+
+    private Map<String, Object> diagnosticSnapshot() {
+        debris.settleExposure();
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("phase", phase.name());
+        fields.put("harvested", harvested);
+        fields.put("rtp_fails", rtpFails);
+        fields.put("spot_detour", spotBudget());
+        fields.put("pickaxe_mode", pickaxeMode.get().toString());
+        if (mc.player != null && mc.world != null) {
+            ItemStack hand = mc.player.getMainHandStack();
+            fields.put("held_item", Registries.ITEM.getId(hand.getItem()).toString());
+            fields.put("held_durability", hand.isDamageable() ? usesLeft(hand) : -1);
+            fields.put("health", mc.player.getHealth());
+            fields.put("food", mc.player.getHungerManager().getFoodLevel());
+            fields.put("ping_ms", EntityUtils.getPing(mc.player));
+            fields.put("in_world", true);
+            fields.put("xp_bottles", countItem(Items.EXPERIENCE_BOTTLE)
+                + (mc.player.getOffHandStack().isOf(Items.EXPERIENCE_BOTTLE) ? mc.player.getOffHandStack().getCount() : 0));
+            fields.put("held_mending", hasMending(hand));
+            fields.put("repair_candidate", mendingLowShovel() >= 0);
+            fields.put("buy_repair_xp", purchaseRepairXp());
+            diagnostics.position(fields, "feet", mc.player.getBlockPos());
+            debris.addDiagnosticState(fields);
+        } else fields.put("in_world", false);
+        return fields;
+    }
+
+    protected final void shutdownDiagnosticLog() {
+        diagnostics.shutdown();
+    }
+
+    private void tickFarmer() {
+        if (mc.player == null || mc.world == null || mc.interactionManager == null || mc.getNetworkHandler() == null) {
+            diagnostics.work("waiting_world");
+            return;
+        }
         // Im Nether (Treppe, Tunnel) ruhiger drehen - beim Sand kommt es auf jeden Tick an
         if (kind().nether()) head.tempo(0.07, 540);
         else head.tempo(0.045, 900);
@@ -711,6 +922,7 @@ public class Farmer extends Module {
         }
         if (shopCooldown > 0) shopCooldown--;
         needCooldown.replaceAll((k, v) -> Math.max(0, v - 1));
+        if (repairCooldown > 0) repairCooldown--;
         // Nach dem Liefern oeffnet der Server die Order-Liste nochmal - zumachen
         if (closeGuard > 0) {
             closeGuard--;
@@ -718,6 +930,8 @@ public class Farmer extends Module {
         }
         // Gestorben: wiederbeleben - danach steht er am Spawn (viele Spieler) und macht per /rtp weiter
         if (mc.currentScreen instanceof net.minecraft.client.gui.screen.DeathScreen) {
+            diagnostics.work("death_screen");
+            if (deathTicks == 0 && diagnostics.recording()) diagnostics.event("death_screen", Map.of());
             releaseKeys();
             if (++deathTicks == DEATH_RESPAWN) {
                 warning("Gestorben - wiederbeleben, dann per /rtp weiter.");
@@ -745,22 +959,25 @@ public class Farmer extends Module {
             info("Auto Totem eingeschaltet.");
         }
         // Auto Totem auf "always" - Totem dauerhaft in der Nebenhand, nicht erst bei wenig Leben
-        if (autoTotem != null) {
+        if (autoTotem != null && !ancient) {
             @SuppressWarnings("unchecked")
             Setting<Boolean> always = (Setting<Boolean>) autoTotem.settings.get("always");
             if (always != null && !always.get()) always.set(true);
         }
-        // 3 Totems in 20 s: hier stirbt er gleich - weg (nicht am Spawn, nicht schon unterwegs)
+        // Beim Ancient Farmer darf Auto Totem aus dem Vorrat weiter nachlegen.
         long nowMs = System.currentTimeMillis();
         while (!pops.isEmpty() && nowMs - pops.peekFirst() > POP_WINDOW_MS) pops.pollFirst();
-        // (in Lava erst 10 s selbst rausschwimmen - erst dann per /rtp weg)
-        if (pops.size() >= POP_LIMIT && (!mc.player.isInLava() || debris.lavaTicks() > 200) && phase != Phase.RTP && phase != Phase.RTP_MENU && phase != Phase.RTP_WAIT && !atSpawn()) {
+        if (pops.size() >= POP_LIMIT && (!ancient || totems() == 0 && !mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING))
+            && (!mc.player.isInLava() || debris.lavaTicks() > 200)
+            && phase != Phase.RTP && phase != Phase.RTP_MENU && phase != Phase.RTP_WAIT && !atSpawn()) {
             pops.clear();
+            if (diagnostics.recording()) diagnostics.event("rtp_trigger", Map.of("cause", "totem_pressure"));
             startRtp(POP_LIMIT + " Totems in 20 s");
             return;
         }
         // Immer ein Totem in der Nebenhand - in jeder Phase, nur beim Reparieren nicht
-        if (phase != Phase.REPAIR && MacroScreens.passive(mc.currentScreen) && equipTotem()) {
+        if ((!ancient || autoTotem == null) && phase != Phase.REPAIR && MacroScreens.passive(mc.currentScreen) && equipTotem()) {
+            diagnostics.work("equip_totem");
             releaseKeys();
             return;
         }
@@ -771,13 +988,20 @@ public class Farmer extends Module {
             return;
         }
         // Waechter: haengt er irgendwo fest (keine Bewegung, keine neue Phase, nichts im Inventar), alles zuruecksetzen
-        if (watchdog()) return;
+        if (watchdog()) {
+            diagnostics.work("watchdog");
+            return;
+        }
         // Im Block steckend (Sand drauf gerutscht): erst freigraben - alles andere wartet
-        if (phase != Phase.START && digFree()) return;
+        if (phase != Phase.START && digFree()) {
+            diagnostics.work("digging_free");
+            return;
+        }
         // Spieler in der Naehe: weg hier
         if (flee.get() && (phase == Phase.FARM || phase == Phase.SCAN || phase == Phase.EAT)) {
             String threat = threat();
             if (threat != null) {
+                if (diagnostics.recording()) diagnostics.event("rtp_trigger", Map.of("cause", "nearby_player"));
                 if (kind().nether()) startRtp(threat); // Debris: Spieler gesehen = sofort woanders hin
                 else startSpawn(threat);
                 return;
@@ -815,11 +1039,8 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ Sorte
 
     private Kind kind() {
-        return switch (crop.get()) {
-            case Holz -> LOGS;
-            case Debris -> DEBRIS;
-            default -> SAND;
-        };
+        if (ancient) return DEBRIS;
+        return crop.get() == Crop.Holz ? LOGS : SAND;
     }
 
     private boolean farmBlock(BlockState st) {
@@ -1029,6 +1250,7 @@ public class Farmer extends Module {
         }
         if (++watchTicks < STUCK_TICKS) return false;
         watchTicks = 0;
+        if (phase == Phase.REPAIR) restoreRepairTool();
         warning("Haengt seit %d s fest (%s) - setze zurueck und mache hier weiter.", STUCK_TICKS / 20, phase.name().toLowerCase());
         shopRun.abort(mc, "Farmer hing fest");
         if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
@@ -1081,6 +1303,7 @@ public class Farmer extends Module {
 
     /** /spawn schicken und stillhalten (Bewegung bricht den Teleport ab), dann per /rtp woanders weiter. */
     private void startSpawn(String why) {
+        if (phase == Phase.REPAIR) restoreRepairTool();
         mc.interactionManager.cancelBlockBreaking();
         mc.options.useKey.setPressed(false);
         releaseKeys();
@@ -1115,12 +1338,19 @@ public class Farmer extends Module {
             return;
         }
         // Vor dem /rtp alles kaufen, was fehlt (nach dem Tod: Schaufel, Steak, Totem) - nie ohne Schaufel los
-        if (shopCooldown == 0 && (buyInShop.get() && shopNeeded() || kind().nether() && due("shovel", shopShovelNeeded()))) {
+        if (tryUrgentTotemRefill(Phase.SPAWN)) return;
+        if (tryRepair(Phase.SPAWN)) return;
+        if (shopCooldown == 0 && shopNeeded()) {
             shopReturn = Phase.SPAWN;
-            startShopping();
+            startShopping(false);
             return;
         }
-        if (bestShovel() < 0 && (!kind().nether() || anyPickaxe() < 0)) {
+        if (waitForTotem()) return;
+        if (bestShovel() < 0) {
+            if (ancient && pickaxeMode.get() == PickaxeMode.Area) {
+                stop("Keine brauchbare 3×3-Spitzhacke. Prüfe den 3×3-Marker oder wähle Auto.");
+                return;
+            }
             if (!buyInShop.get() && !kind().nether()) {
                 stop("Keine " + kind().toolName() + " im Inventar.");
                 return;
@@ -1151,6 +1381,8 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ /rtp
 
     private void startRtp(String why) {
+        if (phase == Phase.REPAIR) restoreRepairTool();
+        if (diagnostics.recording()) diagnostics.event("rtp_requested", Map.of("phase", phase.name(), "has_trigger", why != null));
         releaseKeys();
         mc.interactionManager.cancelBlockBreaking();
         target = null;
@@ -1186,6 +1418,7 @@ public class Farmer extends Module {
         stable = 0;
         rtpSentAt = System.currentTimeMillis();
         mc.getNetworkHandler().sendChatCommand("rtp");
+        if (diagnostics.recording()) diagnostics.event("rtp_sent", Map.of("attempt", rtpFails + 1));
         phase = Phase.RTP_MENU;
         timer = MENU_TIMEOUT;
     }
@@ -1301,7 +1534,6 @@ public class Farmer extends Module {
         if (!mc.player.isOnGround() && !mc.player.isTouchingWater()) return;
         if (--timer > 0) return;
         rtpFails = 0;
-        lastRtpAt = System.currentTimeMillis();
         resetFarm();
         phase = Phase.SCAN;
     }
@@ -1321,7 +1553,7 @@ public class Farmer extends Module {
         // Debris: nichts zu zaehlen (versteckt) - gleich den Tunnel anfangen
         if (kind().nether()) {
             BlockPos p = mc.player.getBlockPos();
-            info("Im Nether bei %d %d %d - grabe auf Hoehe %d nach Debris.", p.getX(), p.getY(), p.getZ(), debrisY.get());
+            info("Im Nether bei %d %d %d. Suche auf Y14–16 nach Debris (Zielhöhe %d).", p.getX(), p.getY(), p.getZ(), debrisY.get());
             resetFarm();
             lastSandCount = countFarm();
             phase = Phase.FARM;
@@ -1555,6 +1787,7 @@ public class Farmer extends Module {
 
     private void farmTick() {
         if (!MacroScreens.passive(mc.currentScreen)) {
+            diagnostics.work("waiting_screen");
             releaseKeys();
             return;
         }
@@ -1581,20 +1814,30 @@ public class Farmer extends Module {
             return;
         }
         // In Lava: nur rausschwimmen - kein Shop, kein Essen, kein Liefern (ein Menue in der Lava waere der Tod)
-        if (kind().nether() && mc.player.isInLava()) {
-            debris.tick(debrisY.get(), radius.get());
+        if (kind().nether() && (mc.player.isInLava() || debris.lavaTicks() > 0)) {
+            tickAncientTunnel();
             return;
         }
         // Drops zaehlen als Fortschritt
         int sand = countFarm();
         if (sand > lastSandCount) {
-            harvested += sand - lastSandCount;
+            int amount = sand - lastSandCount;
+            harvested += amount;
+            if (kind().nether()) {
+                ancientHarvestRate.collected(System.nanoTime(), amount);
+                debris.acknowledgePickup(amount);
+            }
+            if (diagnostics.recording()) diagnostics.event("inventory_gain", Map.of("items", amount, "harvested", harvested));
             sandAt = System.currentTimeMillis(); // nur die 30-s-/rtp-Uhr - der Zielwechsel zaehlt den Abbau
             desertWalk = false; // angekommen: es gibt Sand
             avoidedHere = 0;
         }
         lastSandCount = sand;
         desertProgress();
+
+        boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
+        if (standing && tryUrgentTotemRefill(Phase.FARM)) return;
+        if (standing && tryRepair(Phase.FARM)) return;
 
         // Debris: Inventar voll mit Muell - erst wegwerfen (Platz fuers Debris), nicht gleich liefern
         if (kind().nether() && inventoryFull() && trashSlots() > 0 && mc.player.isOnGround() && !atSpawn()) {
@@ -1617,7 +1860,6 @@ public class Farmer extends Module {
             startOrder();
             return;
         }
-        boolean standing = mc.player.isOnGround() && !mc.player.isTouchingWater();
         // 3 Plaetze Muell: wegwerfen (hinter sich und schraeg hoch - nicht dahin, wo er weiter abbaut)
         // Debris: nur wegwerfen, wenn Platz gebraucht wird (Debris, Totem-Nachkauf) - sonst bleibt alles drin
         boolean wantDrop = kind().nether() ? trashSlots() > 0 && needRoom() : trashSlots() >= TRASH_SLOTS || extraTotems();
@@ -1633,21 +1875,18 @@ public class Farmer extends Module {
         }
         // Essen, Flaschen oder Schaufel fehlen: im /shop nachkaufen - braucht Platz, sonst erst den Sand liefern
         if (standing && shopCooldown == 0 && shopNeeded()) {
-            if (freeSlots() < SHOP_ROOM && countFarm() > 0) {
+            if (freeSlots() < SHOP_ROOM && countFarm() > 0 && !due("totem", shopTotemNeeded())) {
                 if (orderCooldown == 0) {
                     info("Zu wenig Platz fuer den Nachkauf - liefere erst den " + kind().unit() + ".");
                     startOrder();
                     return;
                 }
             } else {
-                startShopping();
+                startShopping(false);
                 return;
             }
         }
-        if (standing && needsRepair()) {
-            startRepair();
-            return;
-        }
+        if (waitForTotem()) return;
         if (mc.player.getHungerManager().getFoodLevel() <= EAT_AT && mc.player.isOnGround()) {
             if (findFood() >= 0) {
                 startEating();
@@ -1660,7 +1899,7 @@ public class Farmer extends Module {
         }
 
         // Keine Schaufel: nicht farmen (auch kein /rtp) - stehen bleiben, bis der Kauf im /ah klappt
-        if (buyInShop.get() && bestShovel() < 0 && !mc.player.isTouchingWater()) {
+        if ((buyInShop.get() || ancient) && bestShovel() < 0 && !mc.player.isTouchingWater()) {
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             target = null;
@@ -1693,32 +1932,14 @@ public class Farmer extends Module {
 
         // Debris: Tunnel im Nether - eigene Logik (Anti-ESP, Lava, gesprengte Gegend)
         if (kind().nether()) {
-            // Ab 10 Debris an die hoechste Order liefern
-            if (countFarm() >= DEBRIS_DELIVER && orderCooldown == 0 && standing) {
+            if (ancientSellAt.get() > 0 && countFarm() >= ancientSellAt.get() && orderCooldown == 0 && standing) {
                 mc.interactionManager.cancelBlockBreaking();
                 releaseKeys();
                 info("%d Debris dabei - liefere an die hoechste Order.", countFarm());
                 startOrder();
                 return;
             }
-            // 30 min ohne /rtp: woanders weiter
-            if (System.currentTimeMillis() - lastRtpAt > DEBRIS_RTP_MS) {
-                startRtp("30 min ohne /rtp");
-                return;
-            }
-            String why = debris.tick(debrisY.get(), radius.get());
-            if (why != null) {
-                // Erst liegende Debris-Drops aufheben, dann woanders hin
-                if (debris.looseDebris() && ++pickupDelay < PICKUP_DELAY) {
-                    if (pickupDelay == 1) info("%s - hebe erst das Debris auf.", why);
-                    debris.collectOnly();
-                    return;
-                }
-                pickupDelay = 0;
-                startRtp(why);
-            } else {
-                pickupDelay = 0;
-            }
+            tickAncientTunnel();
             return;
         }
 
@@ -1844,6 +2065,27 @@ public class Farmer extends Module {
      * Seit 10 s kein Sand ins Inventar: aktuelles Ziel und Weg aufgeben (und meiden), neue Bahn in eine
      * andere Richtung - die Suche nimmt dann den naechsten Sand.
      */
+    private void tickAncientTunnel() {
+        String reason = debris.tick(debrisY.get(), debrisRadius.get());
+        if (reason == null) {
+            pickupDelay = 0;
+            return;
+        }
+        boolean lavaStalled = reason.startsWith("Lava");
+        if (diagnostics.recording() && pickupDelay == 0) diagnostics.event("tunnel_exit", Map.of(
+            "cause", lavaStalled ? "lava_stalled" : reason.startsWith("Komme") ? "depth_unreachable"
+                : reason.startsWith("Nur ") ? "sparse_spot_survey" : reason.startsWith("Kein sicher erreichbarer, ergiebiger Finder")
+                    ? "spot_cluster_exhausted" : reason.contains("geschuetzt") ? "blocked_breaks" : "no_tunnel_route"));
+        if (!lavaStalled && debris.looseDebris() && ++pickupDelay < PICKUP_DELAY) {
+            if (pickupDelay == 1) info("%s - hebe erst das Debris auf.", reason);
+            diagnostics.work("pickup_before_rtp");
+            debris.collectOnly();
+            return;
+        }
+        pickupDelay = 0;
+        startRtp(reason);
+    }
+
     private void switchTarget() {
         progress();
         mc.interactionManager.cancelBlockBreaking();
@@ -2317,8 +2559,8 @@ public class Farmer extends Module {
      */
     private boolean trash(PlayerInventory inv, int i) {
         ItemStack s = inv.getStack(i);
-        // Notloesungs-Spitzhacke (keine Effi V da) nie wegwerfen
-        if (kind().nether() && s.isIn(ItemTags.PICKAXES) && bestShovel() < 0 && i == anyPickaxe()) return false;
+        // Auch die normale Ersatzhacke fuer riskante 3×3-Flaechen behalten.
+        if (ancient && s.isIn(ItemTags.PICKAXES)) return false;
         // Debris: Platz gebraucht und sonst nichts zu werfen - auch doppelte Vorraete (nie stehen bleiben)
         if (kind().nether() && spare(inv, i) && needRoom()) return true;
         if (s.isEmpty() || farmItem(s) || isTool(s) || goodFood(s)) return false;
@@ -2393,8 +2635,9 @@ public class Farmer extends Module {
      */
     private boolean needRoom() {
         if (inventoryFull()) return true;
-        int missing = totemStock() - totems();
-        return buyInShop.get() && missing > 0 && freeSlots() < missing + 1;
+        if (freeSlots() == 0 && due("xp", shopXpNeeded())) return true;
+        return due("totem", totemRestockEnabled() && totems() < totemRefillThreshold())
+            && freeSlots() <= totemStock() - totems();
     }
 
     private int trashSlots() {
@@ -2914,10 +3157,66 @@ public class Farmer extends Module {
 
     // ------------------------------------------------------------------ Schaufel, Essen, Inventar
 
-    private boolean isTool(ItemStack s) {
-        // Debris: nur Diamant/Netherite mit Effizienz V - langsamere Spitzhacken zaehlen nicht (dann wird eine gekauft)
-        if (kind() == DEBRIS) return (s.isOf(Items.DIAMOND_PICKAXE) || s.isOf(Items.NETHERITE_PICKAXE)) && efficiency(s) >= 5;
-        return !s.isEmpty() && s.isIn(kind().tool());
+    private boolean isTool(ItemStack stack) {
+        if (!ancient) return !stack.isEmpty() && stack.isIn(kind().tool());
+        if (!isAncientPickaxe(stack)) return false;
+        return switch (pickaxeMode.get()) {
+            case Auto -> true;
+            case Normal -> !isAreaPickaxe(stack);
+            case Area -> isAreaPickaxe(stack);
+        };
+    }
+
+    private boolean isAncientPickaxe(ItemStack stack) {
+        return stack.isIn(ItemTags.PICKAXES) && stack.isSuitableFor(Blocks.ANCIENT_DEBRIS.getDefaultState());
+    }
+
+    private boolean isAreaPickaxe(ItemStack stack) {
+        return AreaPickaxe.matches(stack, areaMarker.get());
+    }
+
+    private int bestAncientTool(BlockState block, boolean allowArea) {
+        PlayerInventory inventory = mc.player.getInventory();
+        int best = -1;
+        double bestScore = -1;
+        for (int slot = 0; slot < 36; slot++) {
+            ItemStack stack = inventory.getStack(slot);
+            if (!isAncientPickaxe(stack) || DurabilityGuard.blocks(stack)) continue;
+            boolean area = isAreaPickaxe(stack);
+            if (area && (!allowArea || pickaxeMode.get() == PickaxeMode.Normal)) continue;
+            if (!area && allowArea && pickaxeMode.get() == PickaxeMode.Area) continue;
+            if (usesLeft(stack) <= (area ? 9 : 2)) continue;
+
+            double speed = stack.getMiningSpeedMultiplier(block);
+            int efficiency = efficiency(stack);
+            if (speed > 1 && efficiency > 0) speed += efficiency * efficiency + 1;
+            double score = speed * (area ? 2 : 1);
+            if (slot == inventory.getSelectedSlot()) score += 0.1;
+            if (slot >= 9) score -= 0.25;
+            if (score > bestScore) {
+                best = slot;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    private boolean equipPickaxe(int slot) {
+        if (slot < 0) return false;
+        PlayerInventory inventory = mc.player.getInventory();
+        if (diagnostics.recording() && slot != inventory.getSelectedSlot()) {
+            ItemStack next = inventory.getStack(slot);
+            diagnostics.event("tool_changed", Map.of("item", Registries.ITEM.getId(next.getItem()).toString(),
+                "durability", next.isDamageable() ? usesLeft(next) : -1, "area", isAreaPickaxe(next),
+                "from_inventory", slot >= 9, "efficiency", efficiency(next)));
+        }
+        if (slot >= 9) {
+            int hotbar = inventory.getSelectedSlot();
+            InvUtils.move().from(slot).toHotbar(hotbar);
+            slot = hotbar;
+        }
+        if (inventory.getSelectedSlot() != slot) inventory.setSelectedSlot(slot);
+        return true;
     }
 
     /** Stufe der Effizienz-Verzauberung (0 = keine). */
@@ -2938,6 +3237,7 @@ public class Farmer extends Module {
 
     /** Beste Schaufel im Inventar: erst die ueber repair-at, sonst jede, die nicht gleich kaputt geht. -1 = keine. */
     private int bestShovel() {
+        if (ancient) return bestAncientTool(Blocks.NETHERRACK.getDefaultState(), true);
         PlayerInventory inv = mc.player.getInventory();
         int best = -1;
         double bestScore = -1;
@@ -2953,23 +3253,6 @@ public class Farmer extends Module {
         return best;
     }
 
-    /** Irgendeine Spitzhacke, die noch haelt (Notloesung): die schnellste. -1 = keine. */
-    private int anyPickaxe() {
-        PlayerInventory inv = mc.player.getInventory();
-        int best = -1;
-        float bestSpeed = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack s = inv.getStack(i);
-            if (!s.isIn(ItemTags.PICKAXES) || usesLeft(s) <= 2) continue;
-            float speed = s.getMiningSpeedMultiplier(Blocks.NETHERRACK.getDefaultState()) + efficiency(s) * efficiency(s);
-            if (speed > bestSpeed) {
-                bestSpeed = speed;
-                best = i;
-            }
-        }
-        return best;
-    }
-
     /** Je hoeher, desto lieber: ueber repair-at, Netherite (baut schneller ab), dann die meisten Nutzungen. */
     private double toolScore(ItemStack s) {
         return (durability(s) >= repairAt.get() / 100.0 ? 2_000_000 : 0) + (s.isOf(Items.NETHERITE_PICKAXE) ? 1_000_000 : 0)
@@ -2979,13 +3262,9 @@ public class Farmer extends Module {
     private boolean selectShovel() {
         PlayerInventory inv = mc.player.getInventory();
         int best = bestShovel();
-        // Debris: keine Effi-V-Spitzhacke - mit der besten anderen weiter (nie stehen bleiben)
-        if (best < 0 && kind().nether()) {
-            best = anyPickaxe();
-            if (best >= 0 && !noShovelTold) {
-                noShovelTold = true;
-                info("Keine heile Effi-V-Spitzhacke - grabe mit %s weiter.", inv.getStack(best).getName().getString());
-            }
+        if (best < 0 && ancient && pickaxeMode.get() == PickaxeMode.Area) {
+            stop("Keine brauchbare 3×3-Spitzhacke. Prüfe den 3×3-Marker oder wähle Auto.");
+            return false;
         }
         if (best < 0) {
             releaseKeys();
@@ -2995,7 +3274,13 @@ public class Farmer extends Module {
                 // Ohne Schaufel wird nicht gefarmt - kaufen, bis eine da ist
                 if (!noShovelTold) {
                     noShovelTold = true;
-                    info("Keine brauchbare " + kind().toolName() + " - kein Farmen ohne, kaufe eine (Versuch alle %d s).", SHOVEL_RETRY / 20);
+                    int repairable = mendingLowShovel();
+                    if (repairable >= 0) {
+                        info(purchaseRepairXp() ? "Werkzeug braucht Reparatur. Warte auf Erfahrungsflaschen oder den nächsten XP-Kauf."
+                            : "Werkzeug braucht Reparatur. Lege Erfahrungsflaschen ins Inventar oder aktiviere den XP-Nachkauf.");
+                    } else {
+                        info("Keine brauchbare %s mit Reparatur-Verzauberung. Suche ein Ersatzwerkzeug.", kind().toolName());
+                    }
                 }
                 freshSand();
                 return false;
@@ -3019,19 +3304,31 @@ public class Farmer extends Module {
     private boolean goodShovel() {
         for (int i = 0; i < 36; i++) {
             ItemStack s = mc.player.getInventory().getStack(i);
-            if (isTool(s) && durability(s) >= repairAt.get() / 100.0) return true;
+            if (isTool(s) && !repairDue(s)) return true;
         }
         return false;
     }
 
-    /** Die Schaufel zum Reparieren: Reparatur-Verzauberung, unter repair-at, keine andere gute da. -1 = keine. */
+    private boolean repairDue(ItemStack tool) {
+        return FarmerRepairPlan.due(durability(tool), repairAt.get(), ancient && (DurabilityGuard.blocks(tool)
+            || usesLeft(tool) <= (isAreaPickaxe(tool) ? 9 : 2)));
+    }
+
+    private boolean repairCandidate(ItemStack stack) {
+        return isTool(stack) && stack.isDamaged() && hasMending(stack) && repairDue(stack);
+    }
+
+    /** Bevorzugt das verwendete Werkzeug; sonst eine defekte Alternative, wenn kein Ersatz bereitsteht. */
     private int mendingLowShovel() {
+        var inv = mc.player.getInventory();
+        if (ancient && repairCandidate(mc.player.getMainHandStack())) return inv.getSelectedSlot();
+        if (ancient && repairCandidate(mc.player.getOffHandStack())) return KitEntry.OFFHAND;
         if (goodShovel()) return -1;
         int best = -1;
         double lowest = 2;
         for (int i = 0; i <= KitEntry.OFFHAND; i++) {
-            ItemStack s = mc.player.getInventory().getStack(i);
-            if (!isTool(s) || durability(s) >= repairAt.get() / 100.0 || !hasMending(s)) continue;
+            ItemStack s = inv.getStack(i);
+            if (!repairCandidate(s)) continue;
             if (durability(s) < lowest) {
                 lowest = durability(s);
                 best = i;
@@ -3046,11 +3343,17 @@ public class Farmer extends Module {
 
     private int findXp() {
         for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isOf(Items.EXPERIENCE_BOTTLE)) return i;
-        return -1;
+        return mc.player.getOffHandStack().isOf(Items.EXPERIENCE_BOTTLE) ? KitEntry.OFFHAND : -1;
     }
 
-    private boolean needsRepair() {
-        return mendingLowShovel() >= 0 && findXp() >= 0;
+    private boolean tryRepair(Phase resumePhase) {
+        int tool = mendingLowShovel();
+        if (tool < 0 || repairCooldown > 0) return false;
+        if (findXp() >= 0) return startRepair(tool, resumePhase);
+        if (!FarmerRepairPlan.canBuyXp(due("xp", purchaseRepairXp()), shopCooldown, freeSlots())) return false;
+        shopReturn = resumePhase;
+        startShopping(true);
+        return true;
     }
 
     /**
@@ -3087,31 +3390,58 @@ public class Farmer extends Module {
         mc.getNetworkHandler().sendPacket(new PlayerActionC2SPacket(PlayerActionC2SPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ORIGIN, Direction.DOWN));
     }
 
-    private void startRepair() {
+    private boolean startRepair(int tool, Phase resumePhase) {
+        if (!canSwapRepairSlot()) return false;
         mc.interactionManager.cancelBlockBreaking();
         target = null;
         path.clear();
         releaseKeys();
-        info("Repariere die " + kind().toolName() + " mit Erfahrungsflaschen (" + kind().toolName() + " in der Nebenhand).");
+        var inv = mc.player.getInventory();
+        repairTool = inv.getStack(tool).copy();
+        repairPreviousOffhand = mc.player.getOffHandStack().copy();
+        repairSelectedSlot = inv.getSelectedSlot();
+        repairConfirmed = false;
+        repairFinishing = false;
+        repairReturn = resumePhase;
+        info("Repariere %s mit Erfahrungsflaschen.", kind().toolName());
         phase = Phase.REPAIR;
         timer = REPAIR_TIMEOUT;
         repairSwapSlot = -1;
         swapStage = 0;
         orbWait = 0;
         xpEmptyTold = false;
-        // Schaufel in die Nebenhand: dann bleiben die Flaschen in der Hand, die Erfahrung repariert sie trotzdem
-        int shovel = mendingLowShovel();
-        if (shovel >= 0 && shovel != KitEntry.OFFHAND) {
-            if (shovel >= 9) {
-                int spare = mc.player.getInventory().getSelectedSlot() == 8 ? 7 : 8;
-                InvUtils.move().from(shovel).toHotbar(spare);
-                shovel = spare;
-            }
-            mc.player.getInventory().setSelectedSlot(shovel);
-            swapHands();
-            repairSwapSlot = shovel;
-            swapStage = 4; // kurz warten, bis der Server getauscht hat
+        if (tool != KitEntry.OFFHAND) {
+            repairSwapSlot = tool;
+            swapRepairSlot(tool);
+            swapStage = 4;
         }
+        if (diagnostics.recording()) diagnostics.event("repair_started", Map.of("durability", usesLeft(repairTool),
+            "tool", Registries.ITEM.getId(repairTool.getItem()).toString()));
+        return true;
+    }
+
+    private boolean canSwapRepairSlot() {
+        return mc.player != null && mc.interactionManager != null
+            && mc.player.currentScreenHandler == mc.player.playerScreenHandler
+            && mc.player.currentScreenHandler.getCursorStack().isEmpty();
+    }
+
+    private void swapRepairSlot(int slot) {
+        mc.interactionManager.clickSlot(mc.player.currentScreenHandler.syncId, SlotUtils.indexToId(slot),
+            SlotUtils.OFFHAND, SlotActionType.SWAP, mc.player);
+    }
+
+    private void restoreRepairTool() {
+        if (repairSwapSlot >= 0 && canSwapRepairSlot()) {
+            ItemStack offhand = mc.player.getOffHandStack();
+            ItemStack previous = mc.player.getInventory().getStack(repairSwapSlot);
+            boolean reservedSlot = ItemStack.areItemsAndComponentsEqual(previous, repairPreviousOffhand)
+                || previous.isEmpty() && repairPreviousOffhand.isOf(Items.EXPERIENCE_BOTTLE);
+            if (offhand.isOf(repairTool.getItem()) && hasMending(offhand) && reservedSlot) swapRepairSlot(repairSwapSlot);
+        }
+        repairSwapSlot = -1;
+        if (mc.player != null && repairSelectedSlot >= 0) mc.player.getInventory().setSelectedSlot(repairSelectedSlot);
+        repairSelectedSlot = -1;
     }
 
     /** Nach unten schauen und Flaschen werfen, bis die Schaufel (fast) heil ist; danach zurueck in die Hand. */
@@ -3122,10 +3452,26 @@ public class Farmer extends Module {
             swapStage--;
             return;
         }
-        boolean inOffhand = isTool(mc.player.getOffHandStack());
-        ItemStack shovel = inOffhand ? mc.player.getOffHandStack() : mc.player.getMainHandStack();
+        if (repairFinishing) {
+            freshSand();
+            phase = repairReturn;
+            return;
+        }
+        ItemStack tool = mc.player.getOffHandStack();
+        if (!repairConfirmed) {
+            if (!ItemStack.areItemsAndComponentsEqual(tool, repairTool)) {
+                warning("Das Reparaturwerkzeug konnte nicht in die Nebenhand gewechselt werden.");
+                finishRepair("offhand_swap_failed", tool);
+                return;
+            }
+            repairConfirmed = true;
+        }
+        if (!tool.isOf(repairTool.getItem()) || !hasMending(tool)) {
+            finishRepair("offhand_tool_changed", tool);
+            return;
+        }
         int xp = findXp();
-        if (!isTool(shovel) || durability(shovel) >= 0.97 || --timer <= 0 || xp < 0) {
+        if (durability(tool) >= 0.97 || --timer <= 0 || xp < 0) {
             if (xp < 0 && !xpEmptyTold) {
                 xpEmptyTold = true;
                 info("Keine Erfahrungsflaschen mehr.");
@@ -3133,31 +3479,32 @@ public class Farmer extends Module {
             // Erst weiter, wenn alle Erfahrung eingesammelt ist
             if (xpFlying() && ++orbWait < ORB_WAIT) return;
             orbWait = 0;
-            if (repairSwapSlot >= 0) {
-                mc.player.getInventory().setSelectedSlot(repairSwapSlot);
-                swapHands();
-                repairSwapSlot = -1;
-                swapStage = 4;
-                return;
-            }
-            freshSand();
-            phase = Phase.FARM;
+            finishRepair(durability(tool) >= 0.97 ? "repaired" : xp < 0 ? "xp_empty" : "timeout", tool);
             return;
         }
-        int keep = inOffhand ? repairSwapSlot : mc.player.getInventory().getSelectedSlot();
         if (xp >= 9) {
             int spare = 8;
-            while (spare == keep || spare == mc.player.getInventory().getSelectedSlot() && !inOffhand) spare--;
+            if (spare == repairSwapSlot) spare--;
             InvUtils.move().from(xp).toHotbar(spare);
             xp = spare;
+            if (!mc.player.getInventory().getStack(xp).isOf(Items.EXPERIENCE_BOTTLE)) return;
         }
         head.pitch(90);
         if (mc.player.getPitch() >= 80 && timer % 2 == 0) {
-            int before = mc.player.getInventory().getSelectedSlot();
             mc.player.getInventory().setSelectedSlot(xp);
             mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
-            if (!inOffhand) mc.player.getInventory().setSelectedSlot(before);
         }
+    }
+
+    private void finishRepair(String reason, ItemStack tool) {
+        if (diagnostics.recording()) diagnostics.event("repair_finished", Map.of("reason", reason,
+            "durability", tool.isDamageable() ? usesLeft(tool) : -1));
+        restoreRepairTool();
+        if (reason.equals("offhand_swap_failed") || reason.equals("offhand_tool_changed") || reason.equals("timeout")) {
+            repairCooldown = REPAIR_RETRY;
+        }
+        repairFinishing = true;
+        swapStage = 4;
     }
 
     /** Fliegen noch Flaschen oder liegen Erfahrungskugeln in der Naehe? */
@@ -3169,7 +3516,7 @@ public class Farmer extends Module {
 
     /** Fuer Auto Totem: die Nebenhand gehoert gerade dem Reparieren - nichts hineinlegen. */
     public boolean holdsOffhand() {
-        return isActive() && phase == Phase.REPAIR && (repairSwapSlot >= 0 || swapStage > 0);
+        return isActive() && phase == Phase.REPAIR;
     }
 
     // ------------------------------------------------------------------ Nachkauf im /shop
@@ -3181,14 +3528,18 @@ public class Farmer extends Module {
 
     /** Schaufel mit Reparatur muss repariert werden, aber keine Flaschen dabei? */
     private boolean shopXpNeeded() {
-        return buyInShop.get() && findXp() < 0 && mendingLowShovel() >= 0;
+        return purchaseRepairXp() && findXp() < 0 && mendingLowShovel() >= 0;
+    }
+
+    private boolean purchaseRepairXp() {
+        return ancient ? buyRepairXp.get() : buyInShop.get();
     }
 
     /** Keine brauchbare Schaufel mehr - und keine, die sich reparieren liesse? */
     private boolean shopShovelNeeded() {
         if (bestShovel() >= 0 || mendingLowShovel() >= 0) return false;
-        // Debris ohne buy-in-shop: nur kaufen, wenn gar keine Spitzhacke mehr da ist
-        return buyInShop.get() || kind().nether() && anyPickaxe() < 0;
+        if (ancient && pickaxeMode.get() == PickaxeMode.Area) return false;
+        return buyInShop.get() || ancient;
     }
 
     private boolean due(String ware, boolean needed) {
@@ -3196,12 +3547,35 @@ public class Farmer extends Module {
     }
 
     private boolean shopNeeded() {
-        return due("food", shopFoodNeeded()) || due("xp", shopXpNeeded()) || due("shovel", shopShovelNeeded()) || due("totem", shopTotemNeeded());
+        return due("food", shopFoodNeeded()) || due("shovel", shopShovelNeeded()) || due("totem", shopTotemNeeded());
     }
 
-    /** Kein Totem im Inventar und nicht in der Nebenhand? */
     private boolean shopTotemNeeded() {
-        return buyInShop.get() && totems() < totemStock();
+        return totemRestockEnabled() && freeSlots() > 0 && totems() < totemRefillThreshold();
+    }
+
+    private boolean totemRestockEnabled() {
+        return ancient ? buyTotems.get() : buyInShop.get();
+    }
+
+    private int totemRefillThreshold() {
+        return ancient ? Math.max(TOTEM_STOCK, totemStock() / 2) : totemStock();
+    }
+
+    private boolean tryUrgentTotemRefill(Phase returnTo) {
+        if (!ancient || totems() > 0 || !due("totem", shopTotemNeeded())) return false;
+        shopReturn = returnTo;
+        startShopping(false);
+        return true;
+    }
+
+    private boolean waitForTotem() {
+        if (!ancient || !buyTotems.get() || mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)
+            || totems() > 0) return false;
+        releaseKeys();
+        mc.interactionManager.cancelBlockBreaking();
+        diagnostics.work("waiting_totem");
+        return true;
     }
 
     /** So viele Totems gehoeren ins Inventar: beim Debris mindestens 15, sonst 3. */
@@ -3211,8 +3585,7 @@ public class Farmer extends Module {
 
     /** Fuer Block ESP: Debris-Farmer an - dann nur bis so weit zeichnen (0 = keine Grenze). */
     public static int espLimit() {
-        Farmer f = Modules.get(Farmer.class);
-        return f != null && f.isActive() && f.crop.get() == Crop.Debris ? DEBRIS_ESP : 0;
+        return Modules.isActive(AncientFarmer.class) ? DEBRIS_ESP : 0;
     }
 
     /** Totems im Inventar (ohne das in der Nebenhand - das kommt dazu). */
@@ -3225,12 +3598,12 @@ public class Farmer extends Module {
         return n;
     }
 
-    private void startShopping() {
-        boolean food = due("food", shopFoodNeeded()), xp = due("xp", shopXpNeeded()), shovel = due("shovel", shopShovelNeeded()),
-            totem = due("totem", shopTotemNeeded());
+    private void startShopping(boolean xp) {
+        boolean food = !xp && due("food", shopFoodNeeded()), shovel = !xp && due("shovel", shopShovelNeeded()),
+            totem = !xp && due("totem", shopTotemNeeded());
         MacroScreens.closePassive(mc); // der Einkauf braucht ein freies Fenster
         // Schaufel gibt es im /shop nicht (HugoSMP) - zuerst im Auktionshaus die billigste gute kaufen, der Rest danach
-        if (shovel) {
+        if (shovel && !(ancient && totem)) {
             startAhShovel();
             return;
         }
@@ -3243,7 +3616,6 @@ public class Farmer extends Module {
         path.clear();
         releaseKeys();
         List<KitEntry> kit = new ArrayList<>();
-        List<KitRun.AnyOf> any = new ArrayList<>();
         List<String> names = new ArrayList<>();
         if (food) {
             kit.add(new KitEntry(-1, "minecraft:cooked_beef", SHOP_AMOUNT, FOOD_MAX_PRICE));
@@ -3252,22 +3624,21 @@ public class Farmer extends Module {
         if (xp) {
             kit.add(new KitEntry(-1, "minecraft:experience_bottle", SHOP_AMOUNT, XP_MAX_PRICE));
             names.add("Erfahrungsflaschen");
-        }
-        if (shovel) {
-            any.add(new KitRun.AnyOf("Schaufel", Farmer::shopShovel, Farmer::shovelWorth, 1, SHOVEL_MAX_PRICE));
-            names.add("Schaufel");
+            if (diagnostics.recording()) diagnostics.event("repair_xp_shop_started", Map.of("target", SHOP_AMOUNT, "max_price_per_bottle", XP_MAX_PRICE));
         }
         if (totem) {
             // Totems stapeln nicht: hoechstens so viele, wie Platz ist (einer bleibt frei)
             // Der Einkauf will die Gesamtmenge (er zaehlt, was schon da ist - auch die Nebenhand): vorhanden + was fehlt
             int have = totems() + (mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) ? 1 : 0);
-            int buy = Math.max(1, Math.min(totemStock() - totems(), freeSlots() - 1));
-            kit.add(new KitEntry(-1, "minecraft:totem_of_undying", have + buy, TOTEM_MAX_PRICE));
+            int buy = Math.min(totemStock() - totems(), Math.max(1, freeSlots() - 1));
+            kit.addFirst(new KitEntry(-1, "minecraft:totem_of_undying", have + buy, TOTEM_MAX_PRICE));
             names.add("Totem");
+            if (diagnostics.recording()) diagnostics.event("totem_shop_started", Map.of(
+                "on_hand", have, "requested", buy, "max_price_per_totem", TOTEM_MAX_PRICE));
         }
         info("Es fehlt: %s - kaufe im /shop nach.", String.join(", ", names));
         phase = Phase.SHOP;
-        shopRun.start(mc, new KitRun.Plan(kit, any, true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), true));
+        shopRun.start(mc, new KitRun.Plan(kit, List.of(), true, false, 0, SHOP_CLICK_DELAY, mc.player.getGameProfile().name(), true));
         if (!shopRun.running()) finishShopping();
     }
 
@@ -3298,11 +3669,21 @@ public class Farmer extends Module {
         List<String> failed = new ArrayList<>();
         // Nur was bei diesem Einkauf dran war (der Schaufel-Kauf im /ah kauft z. B. kein Totem)
         if (shopWares.contains("food") && due("food", shopFoodNeeded())) failed.add("food");
-        if (shopWares.contains("xp") && due("xp", shopXpNeeded())) failed.add("xp");
+        if (shopWares.contains("xp")) {
+            boolean bought = findXp() >= 0;
+            if (diagnostics.recording()) diagnostics.event("repair_xp_shop_finished", Map.of("bottles", countItem(Items.EXPERIENCE_BOTTLE), "bought", bought));
+            if (!bought) failed.add("xp");
+        }
         if (shopWares.contains("shovel") && due("shovel", shopShovelNeeded())) failed.add("shovel");
-        if (shopWares.contains("totem") && due("totem", shopTotemNeeded())) failed.add("totem");
-        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : SHOP_RETRY);
+        if (shopWares.contains("totem")) {
+            int reserve = totems();
+            if (diagnostics.recording()) diagnostics.event("totem_shop_finished", Map.of(
+                "reserve", reserve, "offhand", mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)));
+            if (reserve < totemRefillThreshold()) failed.add("totem");
+        }
+        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : w.equals("totem") && ancient ? TOTEM_RETRY : SHOP_RETRY);
         if (failed.contains("shovel")) info("Keine passende " + kind().toolName() + " gekauft - neuer Versuch in %d s.", SHOVEL_RETRY / 20);
+        else if (failed.contains("totem") && ancient) info("Totem-Vorrat noch zu niedrig - neuer Versuch in %d s.", TOTEM_RETRY / 20);
         else if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         lastSandCount = countFarm();
         freshSand();
@@ -3329,17 +3710,6 @@ public class Farmer extends Module {
         Item item = itemOf(key);
         var food = item == null ? null : item.getComponents().get(DataComponentTypes.FOOD);
         return food == null ? 0 : food.nutrition() + food.saturation();
-    }
-
-    private static boolean shopShovel(String key) {
-        Item item = itemOf(key);
-        return item != null && new ItemStack(item).isIn(ItemTags.SHOVELS);
-    }
-
-    /** Was eine Schaufel taugt: Haltbarkeit (schnell genug fuer Sand ist jede). */
-    private static double shovelWorth(String key) {
-        Item item = itemOf(key);
-        return item == null ? 0 : Math.max(1, new ItemStack(item).getMaxDamage());
     }
 
     private int freeSlots() {
@@ -3685,6 +4055,8 @@ public class Farmer extends Module {
     }
 
     private void stop(String why) {
+        if (diagnostics.recording()) diagnostics.event("module_stop", Map.of("phase", phase.name(),
+            "cause", why.startsWith("Keine") ? "missing_tool" : "automation_stopped"));
         warning("Gestoppt: %s", why);
         releaseKeys();
         if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
@@ -3701,7 +4073,12 @@ public class Farmer extends Module {
             case DROP -> "drop";
             case SHOP -> "shop";
             case REPAIR -> "repariert";
-            default -> harvested + " " + kind().unit();
+            default -> {
+                long seconds = (System.nanoTime() - startedFarmingAt) / 1_000_000_000L;
+                String count = harvested + " " + kind().unit();
+                yield ancient && isActive() && seconds >= 60
+                    ? count + " · " + Math.round(3600.0 * harvested / seconds) + "/h" : count;
+            }
         };
     }
 }

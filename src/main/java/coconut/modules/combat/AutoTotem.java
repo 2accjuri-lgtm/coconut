@@ -5,6 +5,8 @@ import coconut.event.events.packet.PacketEvent;
 import coconut.event.events.world.TickEvent;
 import coconut.module.Categories;
 import coconut.module.Module;
+import coconut.modules.macros.AncientFarmer;
+import coconut.modules.macros.Farmer;
 import coconut.setting.BoolSetting;
 import coconut.setting.DoubleSetting;
 import coconut.setting.EnumSetting;
@@ -180,44 +182,46 @@ public class AutoTotem extends Module {
             }
         }
 
-        if (!canClick()) return;
+        Farmer farmer = Farmer.activeFarmer();
+        boolean ancientFarming = farmer instanceof AncientFarmer;
+        if (!canClick(ancientFarming)) return;
 
         // Auto Miner/Farmer reparieren gerade mit dem Werkzeug in der Nebenhand - nicht dazwischenfunken
         coconut.modules.macros.AutoMiner miner = coconut.module.Modules.get(coconut.modules.macros.AutoMiner.class);
         if (miner != null && miner.holdsOffhand()) return;
-        coconut.modules.macros.Farmer farmer = coconut.module.Modules.get(coconut.modules.macros.Farmer.class);
         if (farmer != null && farmer.holdsOffhand()) return;
 
         // Nach einem Klick erst die Antwort des Servers abwarten
         if (++ticks < Math.max(SETTLE_TICKS, delay.get())) return;
 
         // Eine Aktion pro Durchgang - die Nebenhand zuerst, sie rettet das Leben
-        if (fillOffhand() || fillHotbarSlot()) ticks = 0;
+        if (fillOffhand(ancientFarming) || fillHotbarSlot()) ticks = 0;
     }
 
     /**
      * Geklickt wird nur im eigenen Inventar - bei fremden Kisten stimmen die Slotnummern
      * nicht. Im Modus {@code Inventar} passiert ausserdem gar nichts, solange es zu ist.
      */
-    private boolean canClick() {
+    private boolean canClick(boolean ancientFarming) {
         if (mc.currentScreen instanceof InventoryScreen) return true;
 
-        return mc.currentScreen == null && when.get() == When.Immer;
+        return mc.currentScreen == null && (ancientFarming || when.get() == When.Immer);
     }
 
     /** @return ob geklickt wurde */
-    private boolean fillOffhand() {
+    private boolean fillOffhand(boolean ancientFarming) {
         if (mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) {
             warned = false;
             return false;
         }
 
-        if (!always.get() && mc.player.getHealth() + mc.player.getAbsorptionAmount() > health.get()) return false;
+        if (!ancientFarming && !always.get() && mc.player.getHealth() + mc.player.getAbsorptionAmount() > health.get()) return false;
 
         // Nie aus dem Slot, der gerade in der Hand liegt - sonst wechselt unter der Hand das Item
         int held = mc.player.getInventory().getSelectedSlot();
         int slot = findTotem(reservedSlot(), held, true);
         if (slot == -1) slot = findTotem(-1, held, true);   // notfalls auch aus dem festen Platz
+        if (slot == -1 && ancientFarming && isTotemSource(held, -1, -1)) slot = held;
 
         if (slot == -1) {
             if (chatInfo.get() && !warned) {

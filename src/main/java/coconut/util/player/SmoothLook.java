@@ -56,6 +56,14 @@ public final class SmoothLook {
         look((float) Math.toDegrees(Math.atan2(-d.x, d.z)), (float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
     }
 
+    public Float targetYaw() {
+        return yaw;
+    }
+
+    public Float targetPitch() {
+        return pitch;
+    }
+
     /** Ziel vergessen - der Kopf bleibt, wo er ist. */
     public void reset() {
         yaw = null;

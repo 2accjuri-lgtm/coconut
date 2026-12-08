@@ -7,6 +7,8 @@ import coconut.event.events.game.GameLeftEvent;
 import coconut.event.events.game.OpenScreenEvent;
 import coconut.event.events.input.KeyEvent;
 import coconut.event.events.input.MouseClickEvent;
+import coconut.modules.macros.AncientFarmer;
+import coconut.modules.macros.AncientSearchRecording;
 import coconut.util.misc.input.Input;
 import coconut.util.misc.input.KeyAction;
 import net.minecraft.nbt.NbtCompound;
@@ -44,6 +46,7 @@ public class Modules {
 
         // --- Render
         register(new coconut.modules.render.blockesp.BlockESP(), "Esp");
+        register(new coconut.modules.render.AncientSpotFinder(), "Esp");
         register(new coconut.modules.render.EntityESP(), "Esp");
         register(new coconut.modules.render.PlayerESP(), "Esp");
         register(new coconut.modules.render.CustomESP(), "Esp");
@@ -80,6 +83,7 @@ public class Modules {
         register(new coconut.modules.combat.FastXp());
         register(new coconut.modules.player.FastPlace());
         register(new coconut.modules.player.AutoTool());
+        register(new coconut.modules.player.DurabilityGuard());
         register(new coconut.modules.player.GuiWalk());
         register(new coconut.modules.player.HotbarRefill());
         register(new coconut.modules.player.AutoTrident());
@@ -95,6 +99,8 @@ public class Modules {
         register(new coconut.modules.macros.KitBuyer());
         register(new coconut.modules.macros.AutoMiner());
         register(new coconut.modules.macros.Farmer());
+        register(new AncientFarmer());
+        register(new AncientSearchRecording());
 
         // --- Fun
         register(new coconut.modules.fun.SwingSpeed());
@@ -303,9 +309,19 @@ public class Modules {
     }
 
     public static void fromTag(NbtCompound tag) {
-        for (NbtElement element : tag.getListOrEmpty("modules")) {
+        NbtList saved = tag.getListOrEmpty("modules");
+        boolean hasAncientFarmer = saved.stream().anyMatch(element -> element instanceof NbtCompound moduleTag
+            && moduleTag.getString("name", "").equals("ancient-farmer"));
+        for (NbtElement element : saved) {
             if (!(element instanceof NbtCompound moduleTag)) continue;
 
+            if (AncientFarmer.wasAncientFarmer(moduleTag)) {
+                if (!hasAncientFarmer) {
+                    Module ancient = get(AncientFarmer.class);
+                    if (ancient != null) ancient.fromTag(moduleTag);
+                }
+                continue;
+            }
             Module module = get(moduleTag.getString("name", ""));
             if (module != null) module.fromTag(moduleTag);
         }

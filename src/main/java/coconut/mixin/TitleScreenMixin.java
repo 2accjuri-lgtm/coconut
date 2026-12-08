@@ -2,15 +2,12 @@ package coconut.mixin;
 
 import coconut.Coconut;
 import coconut.gui.ClickGuiScreen;
-import coconut.license.LicenseManager;
-import coconut.license.LicenseScreen;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.ClickableWidget;
 import net.minecraft.text.Text;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -35,13 +32,6 @@ public abstract class TitleScreenMixin extends Screen {
 
     protected TitleScreenMixin(Text title) {
         super(title);
-    }
-
-    /** Ohne Lizenz fuehrt der Knopf zur Aktivierung, mit Lizenz in die GUI. */
-    @Unique
-    private void open() {
-        if (LicenseManager.unlocked()) this.client.setScreen(new ClickGuiScreen(this));
-        else this.client.setScreen(new LicenseScreen(this, Coconut::startFeatures));
     }
 
     /** Steht das Widget in der mittleren Spalte des Menues? */
@@ -93,10 +83,8 @@ public abstract class TitleScreenMixin extends Screen {
             }
         }
 
-        boolean unlocked = LicenseManager.unlocked();
-        Text label = Text.literal(unlocked ? Coconut.NAME : Coconut.NAME + " aktivieren");
-
-        this.addDrawableChild(ButtonWidget.builder(label, button -> open())
+        this.addDrawableChild(ButtonWidget.builder(Text.literal(Coconut.NAME),
+                button -> this.client.setScreen(new ClickGuiScreen(this)))
             .dimensions(x, y, rowWidth, 20)
             .build());
 

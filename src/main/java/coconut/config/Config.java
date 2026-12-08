@@ -3,6 +3,7 @@ package coconut.config;
 import coconut.Coconut;
 import coconut.render.Fonts;
 import coconut.render.text.FontFace;
+import coconut.setting.BlockListSetting;
 import coconut.setting.BoolSetting;
 import coconut.setting.ColorSetting;
 import coconut.setting.DoubleSetting;
@@ -13,9 +14,13 @@ import coconut.setting.Setting;
 import coconut.setting.SettingGroup;
 import coconut.setting.Settings;
 import coconut.setting.StringSetting;
+import coconut.stats.Statistics;
 import coconut.util.misc.ISerializable;
 import coconut.util.render.color.SettingColor;
+import net.minecraft.block.Block;
 import net.minecraft.nbt.NbtCompound;
+
+import java.util.List;
 
 /**
  * Globale Einstellungen des Clients - alles, was kein einzelnes Modul betrifft.
@@ -146,6 +151,54 @@ public class Config implements ISerializable<Config> {
         .description("Teamfarbe der Spieler fuer ESP und Tracer benutzen.")
         .defaultValue(true)
         .build());
+
+    public final SettingGroup statisticsSettings = settings.createGroup("Statistik");
+
+    public final Setting<Statistics.Period> statsPeriod = statisticsSettings.add(new EnumSetting.Builder<Statistics.Period>()
+        .name("zeitspanne").description("Zeitraum für den Verlauf und die Summen.")
+        .defaultValue(Statistics.Period.SESSION).build());
+
+    public final Setting<Boolean> statsMoney = statisticsSettings.add(new BoolSetting.Builder()
+        .name("geld-tracken").description("Kontostand und Veränderungen aus der Server-Sidebar erfassen.")
+        .defaultValue(true).build());
+
+    public final Setting<String> statsMoneyLabels = statisticsSettings.add(new StringSetting.Builder()
+        .name("geld-zeile").description("Beschriftungen in der Sidebar, durch Kommas getrennt. Änderungen starten den Geldverlauf neu.")
+        .defaultValue("Geld, Money, Balance, Kontostand, Cash, Saldo, Coins, Münzen")
+        .visible(statsMoney::get).build());
+
+    public final Setting<Boolean> statsBlocks = statisticsSettings.add(new BoolSetting.Builder()
+        .name("blöcke-tracken").description("Deine abgebauten Blöcke nach Blocktyp zählen.")
+        .defaultValue(true).build());
+
+    public final Setting<List<Block>> statsBlockFilter = statisticsSettings.add(new BlockListSetting.Builder()
+        .name("blockfilter").description("Nur diese Blöcke anzeigen. Eine leere Auswahl zeigt alle an.")
+        .visible(statsBlocks::get).build());
+
+    public final Setting<Boolean> statsCreative = statisticsSettings.add(new BoolSetting.Builder()
+        .name("kreativmodus-zählen").description("Auch im Kreativmodus abgebaute Blöcke zählen.")
+        .defaultValue(false).visible(statsBlocks::get).build());
+
+    public final Setting<Statistics.AreaMining> statsAreaMining = statisticsSettings.add(new EnumSetting.Builder<Statistics.AreaMining>()
+        .name("flächenabbau-3x3")
+        .description("Automatisch erkennt 3×3-Werkzeuge und Gruppen von Nachbarblöcken. Immer zählt auch einzelne Nachbarn mit Werkzeugen ohne 3×3-Kennung.")
+        .defaultValue(Statistics.AreaMining.AUTO).visible(statsBlocks::get).build());
+
+    public final Setting<Boolean> statsDeaths = statisticsSettings.add(new BoolSetting.Builder()
+        .name("tode-tracken").description("Eigene Tode zählen.")
+        .defaultValue(true).build());
+
+    public final Setting<Boolean> statsRanking = statisticsSettings.add(new BoolSetting.Builder()
+        .name("block-rangliste").description("Zeigt die drei häufigsten Blocktypen im gewählten Zeitraum.")
+        .defaultValue(true).visible(statsBlocks::get).build());
+
+    public final Setting<SettingColor> statsMoneyColor = statisticsSettings.add(new ColorSetting.Builder()
+        .name("geld-farbe").description("Farbe der Linie für den Kontostand.")
+        .defaultValue(new SettingColor(62, 186, 128, 255)).visible(statsMoney::get).build());
+
+    public final Setting<SettingColor> statsBlockColor = statisticsSettings.add(new ColorSetting.Builder()
+        .name("block-farbe").description("Farbe der Balken für den Abbau und die Rangliste.")
+        .defaultValue(new SettingColor(74, 155, 237, 255)).visible(statsBlocks::get).build());
 
     private Config() {}
 

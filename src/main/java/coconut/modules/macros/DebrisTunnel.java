@@ -1,12 +1,17 @@
 package coconut.modules.macros;
 
+import coconut.modules.player.DurabilityGuard;
+import coconut.util.entity.EntityUtils;
 import coconut.util.player.MacroScreens;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import coconut.util.player.SmoothLook;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -17,9 +22,12 @@ import net.minecraft.block.Blocks;
 import net.minecraft.block.FallingBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.entity.ItemEntity;
+import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
+import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
@@ -28,6 +36,7 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
+import net.minecraft.world.chunk.ChunkStatus;
 
 /**
  * Farmer, Sorte Debris: graebt im Nether einen 1x2-Tunnel auf fester Hoehe und baut jedes Ancient Debris ab,
@@ -46,18 +55,21 @@ final class DebrisTunnel {
     /** Was der Tunnel vom Farmer braucht. */
     interface Host {
         /** Spitzhacke in die Hand - false = keine da (dann nicht abbauen). */
-        boolean selectTool();
-        /** Block zum Bruecken in der Schnellleiste, -1 = keiner. */
+        boolean selectTool(BlockPos target, boolean allowArea);
+        boolean areaEnabled();
+        boolean isAreaTool(ItemStack stack);
+        int spotDetour();
+        int minimumNearbySpots();
+        boolean spotSurveyReady();
+        List<Box> spots();
         int buildSlot();
         void info(String msg);
     }
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
-    /** So weit (Chunks) schickt der Server echte Bloecke; Debris weiter weg zaehlt nicht. */
-    private static final int TRUST_CHUNKS = 2;
-    /** Debris-Suche: so weit hoch/runter vom Standort, so oft (Ticks). */
-    private static final int SCAN_DY = 20;
-    private static final int SCAN_EVERY = 10;
+    static final int MAX_ORE_RADIUS = 10;
+    private static final int SCAN_EVERY = 6;
+    private static final long EXPOSURE_CONFIRM_NANOS = 500_000_000L;
     /** Wegsuche: hoechstens so viele Felder je Ziel, so viele Ziele je Tick; ein Block, der weg muss, kostet so viel mehr. */
     private static final int ROUTE_NODES = 12000;
     private static final int ROUTES_PER_TICK = 2;
@@ -199,8 +211,33 @@ final class DebrisTunnel {
     private Vec3d aimAt;
     private int aimAge;
 
-    DebrisTunnel(SmoothLook head, Host host) {
+    private final AncientFarmerTrace diagnostics;
+    private final AncientSpotSurvey spotSurvey = new AncientSpotSurvey();
+    private final Set<Box> enteredSpots = new HashSet<>();
+    private final Map<Box, Long> spotRetryAfter = new HashMap<>();
+    private Box workingSpot;
+    private Box approachSpot;
+    private int nextTerrainSurvey;
+    private BlockPos lastDebrisBreak;
+    private Direction.Axis attemptedAreaAxis;
+    private long waitForAreaUntil;
+    private BlockPos exposureTarget;
+    private String targetBlockId = "unknown";
+    private Map<BlockPos, LongOpenHashSet> targetExposure = Map.of();
+    private final BlockPos.Mutable exposurePos = new BlockPos.Mutable();
+    private final BlockPos.Mutable openingPos = new BlockPos.Mutable();
+    private final LongOpenHashSet countedExposure = new LongOpenHashSet();
+    private enum MiningWork { MAIN, SIDE, ACCESS, SPOT_ACCESS, HEIGHT, ORE }
+    private record PendingExposure(Map<BlockPos, LongOpenHashSet> openings, Box spot,
+                                   MiningWork work, long confirmAfter) {}
+    private final ArrayDeque<PendingExposure> pendingExposure = new ArrayDeque<>();
+    private final Map<MiningWork, Long> coverageByWork = new EnumMap<>(MiningWork.class);
+    private long rockRevealed;
+    private long rockRevealedInSpot;
+
+    DebrisTunnel(SmoothLook head, AncientFarmerTrace diagnostics, Host host) {
         this.head = head;
+        this.diagnostics = diagnostics;
         this.host = host;
     }
 
@@ -238,6 +275,24 @@ final class DebrisTunnel {
         bestY = Integer.MAX_VALUE;
         downTicks = 0;
         downNext = 0;
+        lavaTicks = 0;
+        lastSafe = null;
+        escapeTo = null;
+        collectUntil = 0;
+        lastDebrisBreak = null;
+        workingSpot = null;
+        approachSpot = null;
+        spotSurvey.reset();
+        enteredSpots.clear();
+        spotRetryAfter.clear();
+        nextTerrainSurvey = 0;
+        waitForAreaUntil = 0;
+        clearExposureSnapshot();
+        pendingExposure.clear();
+        countedExposure.clear();
+        coverageByWork.clear();
+        rockRevealed = 0;
+        rockRevealedInSpot = 0;
     }
 
     /** Liegt noch Debris auf dem Boden, das er aufheben koennte? */
@@ -273,7 +328,24 @@ final class DebrisTunnel {
      */
     String tick(int tunnelY, int radius) {
         BlockPos feet = mc.player.getBlockPos();
-        if (lavaEscape(feet)) return null;
+        if (workingSpot != null && !AncientMiningPlan.containsStand(workingSpot, feet)) workingSpot = null;
+        if (approachSpot != null && AncientMiningPlan.containsStand(approachSpot, feet)) {
+            workingSpot = approachSpot;
+            enteredSpots.add(workingSpot);
+            approachSpot = null;
+        } else if (path.isEmpty()) approachSpot = null;
+        surveyTerrain(feet);
+        if (lavaEscape(feet)) {
+            diagnostics.work("lava_escape");
+            return lavaTicks > 240 ? "Lava-Flucht ohne sicheren Fortschritt" : null;
+        }
+        settleExposure();
+        if (System.nanoTime() < waitForAreaUntil) {
+            diagnostics.work("area_settle");
+            releaseMovement();
+            return null;
+        }
+        if (pathFor != null && !inOreRange(feet, pathFor, radius)) dropPath();
         if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
         // Kommt nicht voran (plant und verwirft immer wieder dasselbe): diese Richtung lassen, andere nehmen
         if (mc.player.isOnGround() && !feet.equals(stillAt)) {
@@ -317,8 +389,8 @@ final class DebrisTunnel {
             scanAge = 0;
             // Debris-Drops gehen immer vor
             if (mc.player.isOnGround() && planToItem(feet)) return null;
-            seen = scanDebris(feet, Math.min(radius, TRUST_CHUNKS * 16 + 8));
-            if (!seen.isEmpty() && mc.player.isOnGround() && target == null && bridge == null && planToDebris(feet)) return null;
+            seen = scanDebris(feet, Math.min(radius, MAX_ORE_RADIUS));
+            if (!seen.isEmpty() && mc.player.isOnGround() && target == null && bridge == null && planToDebris(feet, radius)) return null;
         }
         if (!path.isEmpty()) {
             if (pathFor != null && !isDebris(pathFor) || pathItem != null && !pathItem.isAlive()) {
@@ -342,13 +414,64 @@ final class DebrisTunnel {
         }
         if (++scanAge >= SCAN_EVERY) {
             scanAge = 0;
-            seen = scanDebris(feet, Math.min(radius, TRUST_CHUNKS * 16 + 8));
+            seen = scanDebris(feet, Math.min(radius, MAX_ORE_RADIUS));
         }
         if (planToItem(feet)) return null;
         // Drop des eben abgebauten Debris faellt noch / liegt gleich da: warten statt weggraben
         if (System.currentTimeMillis() < collectUntil && looseDebris()) return null;
-        if (planToDebris(feet)) return null;
+        if (planToDebris(feet, radius)) return null;
+        if (feet.getY() == tunnelY && host.spotDetour() > 0) {
+            String surveyResult = chooseFinderSpot(feet, tunnelY);
+            if (surveyResult != null) return surveyResult.isEmpty() ? null : surveyResult;
+        }
+        diagnostics.work("legacy_tunnel");
         return tunnelStep(feet, tunnelY);
+    }
+
+    private String chooseFinderSpot(BlockPos feet, int tunnelY) {
+        List<Box> boxes = host.spots();
+        int minimum = host.minimumNearbySpots();
+        if (minimum > 0 && !spotSurvey.accepted()) {
+            var decision = spotSurvey.assess(mc.player.age, host.spotSurveyReady(),
+                AncientSpotSurvey.nearby(feet, boxes), minimum);
+            if (decision == AncientSpotSurvey.Decision.RELOCATE) return "Nur wenige Finder-Kästen in dieser Gegend";
+            if (decision == AncientSpotSurvey.Decision.WAIT) {
+                stillTicks = 0;
+                diagnostics.work("spot_survey");
+                return "";
+            }
+        }
+        if (workingSpot != null && AncientMiningPlan.containsStand(workingSpot, feet)) return null;
+        workingSpot = null;
+        long now = System.currentTimeMillis();
+        int budget = host.spotDetour();
+        var candidates = boxes.stream().filter(box -> !enteredSpots.contains(box))
+            .filter(box -> spotRetryAfter.getOrDefault(box, 0L) <= now)
+            .filter(box -> AncientMiningPlan.distanceScore(box, feet) <= AncientFinderApproach.travelLimit(budget) / 3.0)
+            .sorted(Comparator.comparingDouble(box -> AncientMiningPlan.distanceScore(box, feet)))
+            .limit(3).toList();
+        for (Box box : candidates) {
+            var plan = AncientFinderApproach.find(feet, tunnelY, box, budget,
+                (from, to) -> {
+                    int digs = edge(from, to, true);
+                    return digs < 0 ? -1 : 1 + digs * DIG_COST;
+                }, this::openAt, this::hiddenRock, cell -> !walked.contains(cell) || cell.equals(feet), cell -> 0);
+            if (plan == null) {
+                spotRetryAfter.put(box, now + 3000);
+                continue;
+            }
+            if (!plan.steps().isEmpty()) {
+                setPath(plan.steps());
+                approachSpot = box;
+                spotRetryAfter.put(box, now + 3000);
+                diagnosticAt("spot_access", plan.entrance(), Map.of("steps", plan.steps().size()));
+                return "";
+            }
+            workingSpot = box;
+            enteredSpots.add(box);
+            break;
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------ Lava
@@ -432,30 +555,84 @@ final class DebrisTunnel {
         return mc.world.getBlockState(b).isOf(Blocks.ANCIENT_DEBRIS);
     }
 
-    /**
-     * Alles Debris im Umkreis (hoechstens 2 Chunks weg) - das naechste zuerst. Der Anti-Xray zeigt falsche Bloecke
-     * im Gestein, aber nie falsches Debris: jedes sichtbare ist echt, auch tief im Stein.
-     */
+    static boolean inOreRange(BlockPos feet, BlockPos ore, int radius) {
+        int limit = Math.min(radius, MAX_ORE_RADIUS);
+        return ore.getSquaredDistance(feet) <= limit * limit;
+    }
+
+    /** Sucht nur in geladenen Chunks, im räumlichen Radius um den Spieler. */
     private List<BlockPos> scanDebris(BlockPos feet, int r) {
+        long startedAt = diagnostics.recording() ? System.nanoTime() : 0;
+        int sections = 0;
+        int candidateSections = 0;
+        int outside = 0, covered = 0, blocked = 0, exposed = 0;
         List<BlockPos> out = new ArrayList<>();
-        int pcx = feet.getX() >> 4, pcz = feet.getZ() >> 4;
-        int minY = Math.max(mc.world.getBottomY(), feet.getY() - SCAN_DY);
-        int maxY = Math.min(mc.world.getTopYInclusive(), feet.getY() + SCAN_DY);
+        int minY = Math.max(mc.world.getBottomY(), feet.getY() - r);
+        int maxY = Math.min(mc.world.getTopYInclusive(), feet.getY() + r);
         BlockPos.Mutable m = new BlockPos.Mutable();
-        for (int x = feet.getX() - r; x <= feet.getX() + r; x++) {
-            if (Math.abs((x >> 4) - pcx) > TRUST_CHUNKS) continue;
-            for (int z = feet.getZ() - r; z <= feet.getZ() + r; z++) {
-                if (Math.abs((z >> 4) - pcz) > TRUST_CHUNKS) continue;
-                if (!mc.world.getChunkManager().isChunkLoaded(x >> 4, z >> 4)) continue;
-                for (int y = minY; y <= maxY; y++) {
-                    m.set(x, y, z);
-                    if (!mc.world.getBlockState(m).isOf(Blocks.ANCIENT_DEBRIS) || avoid.contains(m) || later(debrisLater, m)) continue;
-                    out.add(m.toImmutable());
+        int minX = feet.getX() - r, maxX = feet.getX() + r;
+        int minZ = feet.getZ() - r, maxZ = feet.getZ() + r;
+        for (int cx = minX >> 4; cx <= maxX >> 4; cx++) {
+            for (int cz = minZ >> 4; cz <= maxZ >> 4; cz++) {
+                var chunk = mc.world.getChunkManager().getChunk(cx, cz, ChunkStatus.FULL, false);
+                if (chunk == null) continue;
+                for (int sy = minY >> 4; sy <= maxY >> 4; sy++) {
+                    var section = chunk.getSection(mc.world.sectionCoordToIndex(sy));
+                    sections++;
+                    if (!section.hasAny(state -> state.isOf(Blocks.ANCIENT_DEBRIS))) continue;
+                    candidateSections++;
+                    for (int x = Math.max(minX, cx << 4); x <= Math.min(maxX, (cx << 4) + 15); x++) {
+                        for (int z = Math.max(minZ, cz << 4); z <= Math.min(maxZ, (cz << 4) + 15); z++) {
+                            for (int y = Math.max(minY, sy << 4); y <= Math.min(maxY, (sy << 4) + 15); y++) {
+                                if (!section.getBlockState(x & 15, y & 15, z & 15).isOf(Blocks.ANCIENT_DEBRIS)) continue;
+                                m.set(x, y, z);
+                                if (!inOreRange(feet, m, r)) outside++;
+                                else if (avoid.contains(m)) blocked++;
+                                else if (visibleWithOneBlockCover(m)) {
+                                    exposed++;
+                                    out.add(m.toImmutable());
+                                } else if (rayCanHit(m)) out.add(m.toImmutable());
+                                else covered++;
+                            }
+                        }
+                    }
                 }
             }
         }
         out.sort(Comparator.comparingDouble(b -> b.getSquaredDistance(feet)));
+        if (startedAt != 0) diagnostics.event("ore_scan", Map.ofEntries(
+            Map.entry("duration_us", (System.nanoTime() - startedAt) / 1000), Map.entry("sections", sections),
+            Map.entry("candidate_sections", candidateSections), Map.entry("ores", out.size()), Map.entry("radius", r),
+            Map.entry("in_spot", workingSpot != null), Map.entry("outside_radius", outside), Map.entry("no_open_face", covered),
+            Map.entry("avoided", blocked), Map.entry("visible_or_one_cover", exposed), Map.entry("direct_line_only", out.size() - exposed)));
         return out;
+    }
+
+    private void surveyTerrain(BlockPos feet) {
+        if (!diagnostics.recording() || mc.player.age < nextTerrainSurvey) return;
+        nextTerrainSurvey = mc.player.age + 25;
+        long start = System.nanoTime();
+        var sample = new LinkedHashMap<>(AncientTerrainSurvey.sample(feet, this::terrainCell, this::standable));
+        sample.put("y", feet.getY());
+        sample.put("in_spot", workingSpot != null);
+        sample.put("duration_us", (System.nanoTime() - start) / 1000);
+        diagnosticAt("terrain_scan", feet, sample);
+    }
+
+    private AncientTerrainSurvey.Cell terrainCell(BlockPos cell) {
+        if (!mc.world.getChunkManager().isChunkLoaded(cell.getX() >> 4, cell.getZ() >> 4)) return AncientTerrainSurvey.Cell.UNLOADED;
+        BlockState state = mc.world.getBlockState(cell);
+        var fluid = state.getFluidState();
+        if (fluid.isIn(FluidTags.LAVA)) return AncientTerrainSurvey.Cell.LAVA;
+        if (!fluid.isEmpty()) return AncientTerrainSurvey.Cell.FLUID;
+        if (state.getCollisionShape(mc.world, cell).isEmpty()) return AncientTerrainSurvey.Cell.OPEN;
+        return useful(cell) ? AncientTerrainSurvey.Cell.ROCK : AncientTerrainSurvey.Cell.SOLID;
+    }
+
+    private boolean rayCanHit(BlockPos ore) {
+        double reach = mc.player.getBlockInteractionRange() + 0.8;
+        return mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(ore)) <= reach * reach
+            && sees(aimPoint(ore), ore);
     }
 
     private boolean seeThrough(BlockPos p) {
@@ -476,10 +653,10 @@ final class DebrisTunnel {
         return out;
     }
 
-    private boolean planToDebris(BlockPos feet) {
+    private boolean planToDebris(BlockPos feet, int radius) {
         int routes = 0;
         for (BlockPos d : seen) {
-            if (avoid.contains(d) || later(debrisLater, d) || !isDebris(d)) continue;
+            if (!inOreRange(feet, d, radius) || avoid.contains(d) || later(debrisLater, d) || !isDebris(d)) continue;
             // Wuerde an Lava/Wasser aufmachen: liegen lassen
             if (!digSafe(d, null)) {
                 // Lava daneben, Kies darueber: spaeter nochmal (vielleicht war es ein falscher Block) - nach 5x lassen
@@ -1419,7 +1596,9 @@ final class DebrisTunnel {
             return;
         }
         target = b.toImmutable();
+        clearExposureSnapshot();
         targetDebris = isDebris(target);
+        diagnosticAt("block_target", target, Map.of("debris", targetDebris));
         walking = false;
         targetTicks = 0;
         blockedTicks = 0;
@@ -1451,7 +1630,6 @@ final class DebrisTunnel {
             target = null;
             return;
         }
-        if (!betterHotbarTool(target) && !host.selectTool()) return;
         head.lookAt(mc.player, aimPoint(target));
         BlockHitResult hit = MacroScreens.look(mc);
         if (hit == null || !hit.getBlockPos().equals(target)) {
@@ -1464,6 +1642,8 @@ final class DebrisTunnel {
             // Schaut schon auf einen Block, der ohnehin weg muss: den zuerst (kein Warten aufs genaue Zielen)
             if (in != null && !open(in) && plannedDig(in) && digSafe(in, feet)) {
                 target = in;
+                targetDebris = isDebris(in);
+                clearExposureSnapshot();
                 targetTicks = 0;
                 aimTicks = 1; // liegt schon im Fadenkreuz
                 return;
@@ -1474,6 +1654,8 @@ final class DebrisTunnel {
                 && digSafe(in, feet) && !pathFloor(in, feet)) {
                 retargeted = true;
                 target = in;
+                targetDebris = isDebris(in);
+                clearExposureSnapshot();
                 targetTicks = 0;
                 aimTicks = 1;
                 return;
@@ -1491,6 +1673,16 @@ final class DebrisTunnel {
         boolean serverHas = sent != null && sent.getBlockPos().equals(target);
         if (++aimTicks < 2 && !serverHas) return;
         if (serverHas) hit = sent;
+        boolean allowArea = host.areaEnabled() && safeArea(target, feet, hit.getSide().getAxis());
+        if (!betterHotbarTool(target) && !host.selectTool(target, allowArea)) {
+            diagnostics.work("missing_usable_tool");
+            mc.interactionManager.cancelBlockBreaking();
+            unreachable(target);
+            return;
+        }
+        Direction.Axis axis = allowArea && host.isAreaTool(mc.player.getMainHandStack()) ? hit.getSide().getAxis() : null;
+        if (!target.equals(exposureTarget) || axis != attemptedAreaAxis) captureExposure(axis);
+        diagnostics.work(targetDebris ? "ore" : "mining");
         BlockState st = mc.world.getBlockState(target);
         float delta = st.calcBlockBreakingDelta(mc.player, mc.world, target);
         int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 600;
@@ -1506,6 +1698,27 @@ final class DebrisTunnel {
         if (open(target)) brokeTarget(mc.player.getBlockPos());
     }
 
+    /** Prüft die volle 3×3-Fläche, bevor der Farmer eine Flächenhacke auswählt. */
+    private boolean safeArea(BlockPos center, BlockPos feet, Direction.Axis axis) {
+        boolean shaft = axis == Direction.Axis.Y && center.equals(shaftDig);
+        return AncientMiningPlan.safeArea(center, axis, block -> {
+            if (!mc.world.getChunkManager().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4)) return rejectArea("unloaded", block);
+            if (hurts(block)) return rejectArea("hazard", block);
+            if (block.getY() < feet.getY()) {
+                if (!shaft || (!block.equals(center) && !floorSolid(block))) return rejectArea("below_feet", block);
+            }
+            if (open(block)) return true;
+            boolean plannedShaft = shaft && block.equals(center);
+            if (!plannedShaft && pathFloor(block, feet)) return rejectArea("path_floor", block);
+            return digSafe(block, shaft ? null : feet) || rejectArea("unsafe_neighbor", block);
+        });
+    }
+
+    private boolean rejectArea(String reason, BlockPos block) {
+        diagnosticAt("area_rejected", block, Map.of("reason", reason));
+        return false;
+    }
+
     /**
      * Seelensand, Kies & Co. gehen mit der Spitzhacke sehr langsam: liegt eine Schaufel (o. ae.) in der Schnellleiste,
      * die den Block deutlich schneller abbaut, die nehmen. true = genommen.
@@ -1518,7 +1731,8 @@ final class DebrisTunnel {
         float bestSpeed = 1.5f; // Spitzhacke/Hand: 1 - erst deutlich schneller lohnt der Wechsel
         for (int i = 0; i < 9; i++) {
             var stack = inv.getStack(i);
-            if (stack.isEmpty() || stack.isDamageable() && stack.getMaxDamage() - stack.getDamage() <= 2) continue;
+            if (stack.isEmpty() || stack.isIn(ItemTags.PICKAXES) || host.isAreaTool(stack)
+                || DurabilityGuard.blocks(stack) || stack.isDamageable() && stack.getMaxDamage() - stack.getDamage() <= 2) continue;
             float speed = stack.getMiningSpeedMultiplier(st);
             if (speed > bestSpeed) {
                 bestSpeed = speed;
@@ -1598,8 +1812,21 @@ final class DebrisTunnel {
         if (target.equals(shaftDig)) shaftDig = null;
         mined.add(target);
         revealAround(target);
+        boolean area = attemptedAreaAxis != null;
+        if (!targetExposure.isEmpty()) {
+            MiningWork work = targetDebris ? MiningWork.ORE : target.getY() < feet.getY() ? MiningWork.HEIGHT
+                : approachSpot != null ? MiningWork.SPOT_ACCESS : frontier != null ? MiningWork.ACCESS
+                : shiftLeft > 0 ? MiningWork.SIDE : MiningWork.MAIN;
+            pendingExposure.addLast(new PendingExposure(targetExposure, workingSpot != null ? workingSpot : approachSpot,
+                work, System.nanoTime() + EXPOSURE_CONFIRM_NANOS));
+        }
+        if (area) waitForAreaUntil = System.nanoTime() + AncientMiningPlan.areaWaitNanos(EntityUtils.getPing(mc.player));
+        diagnosticAt("block_finished", target, Map.of("block", targetBlockId, "debris", targetDebris, "area", area,
+            "wall_branch", shiftLeft > 0, "mining_ticks", targetTicks, "aim_ticks", aimTicks));
+        clearExposureSnapshot();
         if (targetDebris) {
             // Debris weg: zuerst den Drop holen (faellt er runter, hinterher) - nicht weitergraben
+            lastDebrisBreak = target;
             collectUntil = System.currentTimeMillis() + 4000;
             target = null;
             walking = false;
@@ -1610,7 +1837,7 @@ final class DebrisTunnel {
         }
         target = null;
         walking = false;
-        if (!path.isEmpty()) {
+        if (!area && !path.isEmpty()) {
             followPath(feet);
             if (target != null) head.lookAt(mc.player, aimPoint(target));
         }
@@ -1728,6 +1955,126 @@ final class DebrisTunnel {
         BlockState st = mc.world.getBlockState(p);
         if (!hurts(st)) return false;
         return !st.isOf(Blocks.MAGMA_BLOCK) || exposed(p);
+    }
+
+    private void clearExposureSnapshot() {
+        exposureTarget = null;
+        targetExposure = Map.of();
+        attemptedAreaAxis = null;
+    }
+
+    private void captureExposure(Direction.Axis axis) {
+        exposureTarget = target;
+        attemptedAreaAxis = axis;
+        targetBlockId = Registries.BLOCK.getId(mc.world.getBlockState(target).getBlock()).toString();
+        var openings = new LinkedHashMap<BlockPos, LongOpenHashSet>();
+        java.util.function.Predicate<BlockPos> capture = block -> {
+            var hidden = AncientCoverage.hiddenBefore(block, this::openAt, this::hiddenRock);
+            if (!hidden.isEmpty()) openings.put(block, hidden);
+            return true;
+        };
+        if (axis == null) capture.test(target);
+        else AncientMiningPlan.safeArea(target, axis, capture);
+        targetExposure = openings;
+    }
+
+    private boolean hiddenRock(long key) {
+        BlockPos block = exposurePos.set(BlockPos.unpackLongX(key), BlockPos.unpackLongY(key), BlockPos.unpackLongZ(key));
+        return !countedExposure.contains(key) && mc.world.getChunkManager().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4)
+            && AncientCoverage.useful(mc.world, block) && !AncientCoverage.visibleFrom(block, this::openAt);
+    }
+
+    void settleExposure() {
+        if (mc.world == null) return;
+        long now = System.nanoTime();
+        while (!pendingExposure.isEmpty() && pendingExposure.peekFirst().confirmAfter() <= now) {
+            var shot = pendingExposure.removeFirst();
+            int added = 0;
+            for (var entry : shot.openings().entrySet()) {
+                added += AncientCoverage.confirmExposure(entry.getKey(), entry.getValue(), this::openAt,
+                    key -> AncientCoverage.useful(mc.world,
+                        exposurePos.set(BlockPos.unpackLongX(key), BlockPos.unpackLongY(key), BlockPos.unpackLongZ(key))),
+                    key -> {
+                        if (!countedExposure.add(key)) return false;
+                        if (shot.spot() != null && AncientMiningPlan.containsBlock(shot.spot(), exposurePos)) rockRevealedInSpot++;
+                        return true;
+                    });
+            }
+            rockRevealed += added;
+            if (added > 0) coverageByWork.merge(shot.work(), (long) added, Long::sum);
+        }
+    }
+
+    void acknowledgePickup(int amount) {
+        if (lastDebrisBreak != null) {
+            diagnosticAt("ore_pickup_confirmed", lastDebrisBreak, Map.of("items", amount));
+            lastDebrisBreak = null;
+            collectUntil = 0;
+        }
+    }
+
+    private boolean visibleWithOneBlockCover(BlockPos ore) {
+        return AncientCoverage.visibleFrom(ore, this::openAt);
+    }
+
+    private boolean openAt(long position) {
+        openingPos.set(BlockPos.unpackLongX(position), BlockPos.unpackLongY(position), BlockPos.unpackLongZ(position));
+        return mc.world.getChunkManager().isChunkLoaded(openingPos.getX() >> 4, openingPos.getZ() >> 4) && open(openingPos);
+    }
+
+    long revealedRock() {
+        return rockRevealed;
+    }
+
+    long revealedRockInSpot() {
+        return rockRevealedInSpot;
+    }
+
+    void addDiagnosticState(Map<String, Object> fields) {
+        fields.put("path_steps", path.size());
+        fields.put("ore_candidates", seen.size());
+        fields.put("revealed_rock", rockRevealed);
+        fields.put("revealed_rock_in_spot", rockRevealedInSpot);
+        if (diagnostics.recording()) fields.put("revealed_by_work", diagnosticCoverage());
+        fields.put("in_spot", workingSpot != null);
+        fields.put("heading_to_spot", approachSpot != null);
+        fields.put("target_age", targetTicks);
+        fields.put("still_ticks", stillTicks);
+        fields.put("lava_ticks", lavaTicks);
+        if (target != null) fields.put("target_is_debris", targetDebris);
+        diagnostics.position(fields, "target", target);
+    }
+
+    void addDiagnosticMotion(Map<String, Object> fields) {
+        fields.put("walk_stuck_ticks", walkStuck);
+        fields.put("aim_blocked_ticks", blockedTicks);
+        fields.put("mining_target_active", target != null);
+        BlockPos waypoint = path.peekFirst();
+        if (waypoint != null) {
+            Vec3d delta = Vec3d.ofBottomCenter(waypoint).subtract(mc.player.getEntityPos());
+            fields.put("waypoint_distance", AncientFarmerMotion.rounded(delta.length()));
+            fields.put("waypoint_height_delta", AncientFarmerMotion.rounded(delta.y));
+            if (delta.horizontalLengthSquared() > 0.0001) {
+                double heading = Math.toDegrees(Math.atan2(-delta.x, delta.z));
+                fields.put("waypoint_yaw", AncientFarmerMotion.rounded(heading));
+                fields.put("waypoint_yaw_error",
+                    AncientFarmerMotion.rounded(AncientFarmerMotion.angleDelta(heading, mc.player.getYaw())));
+            }
+            diagnostics.position(fields, "waypoint", waypoint);
+        }
+    }
+
+    Map<String, Long> diagnosticCoverage() {
+        var breakdown = new LinkedHashMap<String, Long>();
+        for (var entry : coverageByWork.entrySet()) breakdown.put(entry.getKey().name(), entry.getValue());
+        return breakdown;
+    }
+
+    private void diagnosticAt(String event, BlockPos point, Map<String, ?> values) {
+        if (!diagnostics.recording()) return;
+        Map<String, Object> fields = new LinkedHashMap<>(values);
+        diagnostics.position(fields, "position", point);
+        diagnostics.event(event, fields);
     }
 
     private void releaseMovement() {

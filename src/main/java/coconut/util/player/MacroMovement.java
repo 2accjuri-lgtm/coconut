@@ -22,7 +22,7 @@ public final class MacroMovement {
     private MacroMovement() {}
 
     public static boolean active() {
-        return Modules.isActive(AutoMiner.class) || Modules.isActive(Farmer.class);
+        return Modules.isActive(AutoMiner.class) || Farmer.activeFarmer() != null;
     }
 
     public static void apply(Input input, GameOptions o) {

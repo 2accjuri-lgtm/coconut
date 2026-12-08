@@ -7,6 +7,7 @@ import coconut.iface.IGameRenderer;
 import coconut.module.Modules;
 import coconut.modules.render.FakeScoreboard;
 import coconut.modules.render.Freecam;
+import coconut.modules.render.HideScoreboard;
 import coconut.util.Utils;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.hud.InGameHud;
@@ -33,11 +34,11 @@ public abstract class InGameHudMixin {
         Profilers.get().pop();
     }
 
-    /** Fake Scoreboard blendet das des Servers aus - nur die Anzeige, am Scoreboard selbst aendert sich nichts. */
+    /** Blendet nur die Anzeige aus. Die Statistik kann das Server-Scoreboard weiter lesen. */
     @Inject(method = "renderScoreboardSidebar(Lnet/minecraft/client/gui/DrawContext;Lnet/minecraft/client/render/RenderTickCounter;)V",
         at = @At("HEAD"), cancellable = true)
     private void onRenderScoreboard(DrawContext context, RenderTickCounter tickCounter, CallbackInfo ci) {
-        if (FakeScoreboard.hidesServerScoreboard()) ci.cancel();
+        if (FakeScoreboard.hidesServerScoreboard() || Modules.isActive(HideScoreboard.class)) ci.cancel();
     }
 
     @ModifyExpressionValue(method = "renderCrosshair", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/option/Perspective;isFirstPerson()Z"))

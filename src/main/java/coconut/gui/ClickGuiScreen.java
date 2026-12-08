@@ -44,8 +44,8 @@ import java.util.Locale;
  * Waehrend eine Taste belegt wird, wird nichts in die Suche getippt.
  */
 public class ClickGuiScreen extends CoconutScreen {
-    private enum View { CATEGORY, GENERAL, CONFIGS, KEYBINDS, MODULE }
-    private enum Focus { SEARCH, CONFIG_NAME }
+    private enum View { CATEGORY, GENERAL, CONFIGS, KEYBINDS, MODULE, STATISTICS, STAT_SETTINGS }
+    private enum Focus { SEARCH, CONFIG_NAME, NONE }
 
     private static final int WINDOW_W = 540;
     private static final int WINDOW_H = 330;
@@ -70,6 +70,7 @@ public class ClickGuiScreen extends CoconutScreen {
     private View view = View.CATEGORY;
     private Module openModule;
     private SettingsView settingsView;
+    private final StatisticsView statisticsView = new StatisticsView();
 
     private Focus focus = Focus.SEARCH;
     private String search = "";
@@ -162,8 +163,13 @@ public class ClickGuiScreen extends CoconutScreen {
         search = "";
         listScroll = 0;
         configMessage = "";
-        focus = v == View.CONFIGS ? Focus.CONFIG_NAME : Focus.SEARCH;
-        settingsView = v == View.GENERAL ? new SettingsView(generalSections()) : null;
+        focus = v == View.CONFIGS ? Focus.CONFIG_NAME
+            : v == View.STATISTICS || v == View.STAT_SETTINGS ? Focus.NONE : Focus.SEARCH;
+        settingsView = switch (v) {
+            case GENERAL -> new SettingsView(generalSections());
+            case STAT_SETTINGS -> new SettingsView(List.of(settingSection(Config.get().statisticsSettings)));
+            default -> null;
+        };
     }
 
     private void openModule(Module module) {
@@ -200,19 +206,29 @@ public class ClickGuiScreen extends CoconutScreen {
         List<SettingsView.Section> sections = new ArrayList<>();
 
         for (SettingGroup group : Config.get().settings) {
-            List<SettingWidget> widgets = new ArrayList<>();
-            for (Setting<?> setting : group) {
-                SettingWidget w = SettingWidgets.create(setting);
-                if (w != null) widgets.add(w);
-            }
-            if (!widgets.isEmpty()) sections.add(new SettingsView.Section(group.name, widgets, group));
+            if (group == Config.get().statisticsSettings) continue;
+            SettingsView.Section section = settingSection(group);
+            if (!section.widgets().isEmpty()) sections.add(section);
         }
-
         return sections;
     }
 
+    private static SettingsView.Section settingSection(SettingGroup group) {
+        List<SettingWidget> widgets = new ArrayList<>();
+        for (Setting<?> setting : group) {
+            SettingWidget widget = SettingWidgets.create(setting);
+            if (widget != null) widgets.add(widget);
+        }
+        return new SettingsView.Section(group.name, widgets, group);
+    }
+
+    private boolean isStatisticsView() {
+        return view == View.STATISTICS || view == View.STAT_SETTINGS;
+    }
+
     private void goBack() {
-        if (view != View.CATEGORY) showCategory(category);
+        if (view == View.STAT_SETTINGS) showView(View.STATISTICS);
+        else if (view != View.CATEGORY) showCategory(category);
     }
 
     private List<Module> listedModules() {
@@ -278,6 +294,15 @@ public class ClickGuiScreen extends CoconutScreen {
         switch (view) {
             case CONFIGS -> renderConfigs(ctx, mouseX, mouseY);
             case KEYBINDS -> renderKeybinds(ctx, mouseX, mouseY);
+            case STATISTICS -> statisticsView.render(ctx, cx, bodyY, cw, bodyH, mouseX, mouseY,
+                () -> showView(View.STAT_SETTINGS));
+            case STAT_SETTINGS -> {
+                boolean hover = Theme.hovered(mouseX, mouseY, cx, bodyY, 112, 22);
+                Theme.card(ctx, cx, bodyY, 112, 22, 6, hover ? Theme.CARD_HOVER : Theme.CARD, Theme.BORDER);
+                Theme.textCentered(ctx, "‹  Zur Übersicht", cx + 9, bodyY, 22, Theme.TEXT);
+                hits.add(new Hit(cx, bodyY, 112, 22, () -> showView(View.STATISTICS), null));
+                settingsView.render(ctx, cx, bodyY + 28, cw, bodyH - 28, mouseX, mouseY);
+            }
             default -> {
                 if (showsModuleList()) {
                     renderModuleList(ctx, mouseX, mouseY);
@@ -342,6 +367,8 @@ public class ClickGuiScreen extends CoconutScreen {
             iy += ih + 3;
         }
 
+        renderStatisticsLink(ctx, sx + 6, iy + 8, sw - 12, mouseX, mouseY);
+
         // Unten: Seitenleiste einklappen und Spieler
         int toggleY = sy + sh - 50;
         int toggleX = sx + 8;
@@ -362,6 +389,21 @@ public class ClickGuiScreen extends CoconutScreen {
         }
     }
 
+    private void renderStatisticsLink(DrawContext ctx, int x, int y, int width, int mouseX, int mouseY) {
+        boolean selected = isStatisticsView();
+        boolean hover = Theme.hovered(mouseX, mouseY, x, y, width, 20);
+        if (selected || hover) {
+            Theme.card(ctx, x, y, width, 20, 7, selected ? Theme.ACCENT_SOFT : Theme.CARD_HOVER,
+                selected ? Theme.ACCENT : Theme.BORDER_SOFT);
+        }
+        int color = selected || hover ? Theme.TEXT : Theme.TEXT_DIM;
+        Theme.rect(ctx, x + 7, y + 11, 2, 4, color);
+        Theme.rect(ctx, x + 11, y + 8, 2, 7, color);
+        Theme.rect(ctx, x + 15, y + 5, 2, 10, color);
+        if (!collapsed) Theme.textCentered(ctx, "Statistik", x + 23, y, 20, color);
+        hits.add(new Hit(x, y, width, 20, () -> showView(View.STATISTICS), collapsed ? "Statistik" : null));
+    }
+
     private void drawHead(DrawContext ctx, int x, int y, int size) {
         if (client.player != null) {
             PlayerSkinDrawer.draw(ctx, client.player.getSkin(), x, y, size);
@@ -374,30 +416,32 @@ public class ClickGuiScreen extends CoconutScreen {
         int x = cx;
         int y = cy;
 
-        // Suche rechts
-        int searchX = cx + cw - SEARCH_W;
-        boolean searching = !search.isBlank();
-        boolean searchFocus = focus == Focus.SEARCH && !Binder.isBinding();
-        Theme.card(ctx, searchX, y, SEARCH_W, TOP_H, 8, Theme.CARD, searching || searchFocus ? Theme.ACCENT : Theme.BORDER);
-        Icons.search(ctx, searchX + 13, y + TOP_H / 2f, 9, searching ? Theme.ACCENT : Theme.TEXT_DIM);
-        String shown = search.isEmpty() ? "Suchen" : Theme.tail(search, SEARCH_W - 44);
-        Theme.textCentered(ctx, shown, searchX + 26, y, TOP_H, search.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT);
-        if (searchFocus && (System.currentTimeMillis() / 500) % 2 == 0) {
-            int caret = search.isEmpty() ? searchX + 24 : searchX + 26 + Theme.textWidth(shown) + 1;
-            Theme.rect(ctx, caret, y + 7, 1, TOP_H - 14, Theme.fade(Theme.TEXT, 0.8));
-        }
-        if (searching) {
-            int clearX = searchX + SEARCH_W - 18;
-            boolean over = Theme.hovered(mouseX, mouseY, clearX - 2, y + 4, 16, 16);
-            Theme.textCentered(ctx, "×", clearX + 2, y, TOP_H, over ? Theme.TEXT : Theme.TEXT_DIM);
-            hits.add(new Hit(clearX - 2, y + 4, 16, 16, () -> { search = ""; focus = Focus.SEARCH; }, "Suche leeren"));
-        } else {
-            hits.add(new Hit(searchX, y, SEARCH_W, TOP_H, () -> focus = Focus.SEARCH, null));
+        boolean stats = isStatisticsView();
+        int searchX = cx + cw - (stats ? 0 : SEARCH_W);
+        if (!stats) {
+            boolean searching = !search.isBlank();
+            boolean searchFocus = focus == Focus.SEARCH && !Binder.isBinding();
+            Theme.card(ctx, searchX, y, SEARCH_W, TOP_H, 8, Theme.CARD, searching || searchFocus ? Theme.ACCENT : Theme.BORDER);
+            Icons.search(ctx, searchX + 13, y + TOP_H / 2f, 9, searching ? Theme.ACCENT : Theme.TEXT_DIM);
+            String shown = search.isEmpty() ? "Suchen" : Theme.tail(search, SEARCH_W - 44);
+            Theme.textCentered(ctx, shown, searchX + 26, y, TOP_H, search.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT);
+            if (searchFocus && (System.currentTimeMillis() / 500) % 2 == 0) {
+                int caret = search.isEmpty() ? searchX + 24 : searchX + 26 + Theme.textWidth(shown) + 1;
+                Theme.rect(ctx, caret, y + 7, 1, TOP_H - 14, Theme.fade(Theme.TEXT, 0.8));
+            }
+            if (searching) {
+                int clearX = searchX + SEARCH_W - 18;
+                boolean over = Theme.hovered(mouseX, mouseY, clearX - 2, y + 4, 16, 16);
+                Theme.textCentered(ctx, "×", clearX + 2, y, TOP_H, over ? Theme.TEXT : Theme.TEXT_DIM);
+                hits.add(new Hit(clearX - 2, y + 4, 16, 16, () -> { search = ""; focus = Focus.SEARCH; }, "Suche leeren"));
+            } else {
+                hits.add(new Hit(searchX, y, SEARCH_W, TOP_H, () -> focus = Focus.SEARCH, null));
+            }
         }
 
         // Drei Knoepfe links neben der Suche: Allgemein, Configs, Keybinds
         int bSize = TOP_H;
-        int bx = searchX - PAD - 3 * bSize - 2 * 6;
+        int bx = searchX - (stats ? 0 : PAD) - 3 * bSize - 2 * 6;
         iconButton(ctx, bx, y, bSize, mouseX, mouseY, view == View.GENERAL, "Allgemeine Einstellungen",
             c -> Icons.sliders(ctx, bx + bSize / 2f, y + bSize / 2f, 12, c), () -> showView(View.GENERAL));
         int bx2 = bx + bSize + 6;
@@ -458,6 +502,8 @@ public class ClickGuiScreen extends CoconutScreen {
             case GENERAL -> parts.add("Allgemein");
             case CONFIGS -> parts.add("Configs");
             case KEYBINDS -> parts.add("Keybinds");
+            case STATISTICS -> parts.add("Statistik");
+            case STAT_SETTINGS -> { parts.add("Statistik"); parts.add("Einstellungen"); }
             case MODULE -> {
                 parts.add(category.name);
                 parts.add(openModule.title);
@@ -864,7 +910,7 @@ public class ClickGuiScreen extends CoconutScreen {
     }
 
     private boolean settingsHasFocus() {
-        return (view == View.MODULE || view == View.GENERAL) && settingsView != null && settingsView.hasFocus();
+        return settingsView != null && settingsView.hasFocus();
     }
 
     // ------------------------------------------------------------------ Eingabe
@@ -888,6 +934,8 @@ public class ClickGuiScreen extends CoconutScreen {
                 }
             }
         }
+
+        if (view == View.STATISTICS) return statisticsView.click(mx, my, button);
 
         if (view == View.KEYBINDS) {
             for (RowHit row : rows) {
@@ -933,7 +981,7 @@ public class ClickGuiScreen extends CoconutScreen {
 
     @Override
     protected void onDrag(double mx, double my) {
-        if (settingsView != null && (view == View.MODULE || view == View.GENERAL)) settingsView.mouseDragged(mx, my);
+        if (settingsView != null) settingsView.mouseDragged(mx, my);
     }
 
     @Override

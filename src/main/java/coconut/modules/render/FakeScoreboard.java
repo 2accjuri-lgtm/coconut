@@ -277,7 +277,7 @@ public class FakeScoreboard extends Module {
     }
 
     /** Das Scoreboard, das der Server gerade zeigen will - wie Vanilla: erst das der Teamfarbe, dann die Sidebar. */
-    private ScoreboardObjective serverObjective(Scoreboard scoreboard) {
+    public ScoreboardObjective serverObjective(Scoreboard scoreboard) {
         ScoreboardDisplaySlot teamSlot = null;
         Team team = scoreboard.getScoreHolderTeam(mc.player.getNameForScoreboard());
         if (team != null && team.getColor() != null) teamSlot = ScoreboardDisplaySlot.fromFormatting(team.getColor());
