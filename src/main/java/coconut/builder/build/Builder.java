@@ -206,6 +206,8 @@ public final class Builder {
     private final RestockTrip restock = new RestockTrip();
     /** Abbau mit vollem Inventar: Unnoetiges per /sell verkaufen (HugoSMP) - Geld fuer XP-Flaschen & Co. */
     private final coconut.builder.mine.SellTrip sell = new coconut.builder.mine.SellTrip();
+    /** Abbau: keine XP-Flaschen mehr fuers Reparieren - im /shop nachkaufen. */
+    private final coconut.builder.mine.XpBuy xpBuy = new coconut.builder.mine.XpBuy();
     /** Leere Eimer an einer Wasserquelle fuellen (oder selbst eine Quelle bauen). */
     private final coconut.builder.restock.WaterRefill water = new coconut.builder.restock.WaterRefill();
     private long refillCooldownUntil;
@@ -517,6 +519,7 @@ public final class Builder {
         MinecraftClient.getInstance().options.jumpKey.setPressed(false);
         restock.stop();
         sell.stop(MinecraftClient.getInstance().player);
+        xpBuy.stop();
         water.stop();
         mend.stop(MinecraftClient.getInstance().player);
         route.clear();
@@ -555,6 +558,7 @@ public final class Builder {
         BlockPos[] box = mineBox();
         clear = new ClearIndex(box[0], box[1], grid3);
         sell.reset(); // /sell wieder versuchen (anderer Server?), Abgelehntes vergessen
+        xpBuy.reset();
         minedCarry = 0;
         teamKey = coconut.builder.team.Team.key();
         stuckHelpers.clear();
@@ -1005,6 +1009,12 @@ public final class Builder {
             coconut.builder.BuilderCore.LOG.info("[Builder] {} ({} von {} fertig)", info, index.confirmed(), index.total());
             return;
         }
+        // Einkauf der XP-Flaschen im /shop laeuft (Menues offen): erst zu Ende
+        if (xpBuy.isActive()) {
+            xpBuy.tick(player);
+            info = xpBuy.info();
+            return;
+        }
         // Ein Behaelter-Fenster ist offen, das nicht von der Nachschub-Tour stammt (z.B. Rechtsklick auf ein Fass):
         // schliessen - sonst laufen alle Inventar-Klicks ins Leere ("mismatching container") und er haengt.
         if (mc.currentScreen instanceof net.minecraft.client.gui.screen.ingame.HandledScreen<?>
@@ -1036,6 +1046,14 @@ public final class Builder {
             && player.isOnGround() && mend.start(player)) {
             clearCurrent();
             info = mend.info();
+            return;
+        }
+        // Abbau: Werkzeug muss repariert werden, aber keine Flaschen mehr da - im /shop nachkaufen
+        if (cfg.autoMend && mining && ticks % 20 == 0 && breakingPos == null && !walker.isActive() && !tower.active()
+            && player.isOnGround() && needsXpBuy(player) && xpBuy.start(player)) {
+            cancelBreak();
+            clearCurrent();
+            info = xpBuy.info();
             return;
         }
         // Nach dem Setzen eines Schilds oeffnet sich der Text-Editor - leer lassen und schliessen.
@@ -2527,6 +2545,12 @@ public final class Builder {
                         info = mend.info();
                         return;
                     }
+                    if (BuilderConfig.get().autoMend && needsXpBuy(player) && xpBuy.start(player)) {
+                        cancelBreak();
+                        clearCurrent();
+                        info = xpBuy.info();
+                        return;
+                    }
                     // Ohne passendes Werkzeug droppte der Block nichts (und dauerte ewig): anhalten.
                     stop();
                     info = "Angehalten – kein brauchbares Werkzeug für " + cur.getBlock().getName().getString()
@@ -3457,6 +3481,12 @@ public final class Builder {
      * Ist die 3x3-Spitzhacke so abgenutzt, dass sie nicht mehr benutzt wird? Dann erst reparieren (Mending + XP-Flaschen)
      * - oder anhalten und melden, statt mit der normalen Spitzhacke weiterzumachen. true = jetzt nicht abbauen.
      */
+    /** Abbau: ein Werkzeug mit Mending muss repariert werden, aber es sind keine XP-Flaschen da. */
+    private boolean needsXpBuy(ClientPlayerEntity player) {
+        return mining && coconut.builder.mine.AutoMend.bottles(player) == 0
+            && coconut.builder.mine.AutoMend.damagedMendingTool(player) >= 0;
+    }
+
     private boolean hold3x3ForMend(ClientPlayerEntity player, BlockState cur) {
         if (!cur.isIn(net.minecraft.registry.tag.BlockTags.PICKAXE_MINEABLE) || cur.isIn(net.minecraft.registry.tag.BlockTags.SHOVEL_MINEABLE)) return false;
         net.minecraft.entity.player.PlayerInventory inv = player.getInventory();
@@ -3472,8 +3502,13 @@ public final class Builder {
             logIdle(player);
             return true;
         }
+        // Keine Flaschen: im /shop nachkaufen
+        if (canMend && mining && xpBuy.start(player)) {
+            info = xpBuy.info();
+            return true;
+        }
         stop();
-        info = "Angehalten – die " + name + " ist fast kaputt" + (canMend ? " und es sind keine XP-Flaschen da" : " (ohne Reparatur)")
+        info = "Angehalten – die " + name + " ist fast kaputt" + (canMend ? " und es sind keine XP-Flaschen da (Nachkauf im /shop klappte nicht)" : " (ohne Reparatur)")
             + ". Mit der normalen Spitzhacke geht der 3x3-Abbau nicht.";
         MinecraftClient.getInstance().player.sendMessage(net.minecraft.text.Text.literal("§6[Area Miner] §f" + info), false);
         return true;

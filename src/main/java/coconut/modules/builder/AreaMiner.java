@@ -47,7 +47,7 @@ public class AreaMiner extends Module {
 
     final Setting<Boolean> autoMend = sgGeneral.add(new BoolSetting.Builder()
         .name("auto-mend")
-        .description("Werkzeug vor dem Kaputtgehen mit XP-Flaschen reparieren (Mending).")
+        .description("Werkzeug vor dem Kaputtgehen mit XP-Flaschen reparieren (Mending). Sind keine Flaschen mehr da, kauft er 64 im /shop nach.")
         .defaultValue(true)
         .build());
 
