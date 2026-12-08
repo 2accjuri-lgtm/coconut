@@ -534,14 +534,25 @@ public class BuilderView {
         Ui.card(ctx, x, y, w, h, Ui.RADIUS, Ui.CARD, Ui.BORDER_SOFT);
         if (mining) {
             ClearIndexView v = mineProgress();
-            Ui.textTrimmed(ctx, b.info(), x + INSET, y + 7, w - INSET * 2, Ui.TEXT_BRIGHT);
+            Ui.textTrimmed(ctx, coconut.builder.hud.Hud.clean(b.info()), x + INSET, y + 7, w - INSET * 2, Ui.TEXT_BRIGHT);
             String time = b.eta().text();
             Ui.text(ctx, v.done + " abgebaut  ·  noch " + v.left + (time.isEmpty() ? "" : "  ·  " + time), x + INSET, y + 20, Ui.TEXT_DIM);
         } else {
             Ui.text(ctx, "Baut einen Bereich komplett ab – von oben nach unten.", x + INSET, y + 7, Ui.TEXT_BRIGHT);
             Ui.text(ctx, "Zwei gegenüberliegende Ecken setzen, dann starten.", x + INSET, y + 20, Ui.TEXT_DIM);
         }
-        y += h + GAP + 2;
+        y += h + GAP;
+
+        boolean ready = MineSelection.complete();
+        if (mining) {
+            button(ctx, x, y, w, ROW_H + 2, "Abbau stoppen", Style.DANGER, mx, my, b::stop, null);
+        } else {
+            button(ctx, x, y, w, ROW_H + 2, "Abbau starten", ready ? Style.ACCENT : Style.DISABLED, mx, my, () -> {
+                String err = b.startMining();
+                if (err != null) say(err, true);
+            }, ready ? "Isst und repariert zwischendurch selbst; über Höhlen baut er sich einen Weg" : "Erst beide Ecken setzen");
+        }
+        y += ROW_H + 2 + GAP;
 
         y = section(ctx, "Bereich", x, y, w);
         y = cornerCard(ctx, x, y, w, "Ecke 1", MineSelection.pos1(), mx, my, MineSelection::setPos1, true);
@@ -591,16 +602,6 @@ public class BuilderView {
             "Was /sell nicht nimmt (oder ohne /sell): Bruchstein, Erde, Kies & Co. fliegen raus, ein Stapel bleibt. Markierte Kisten gehen vor.",
             c.dropJunk, mx, my, v -> { c.dropJunk = v; c.save(); });
 
-        boolean ready = MineSelection.complete();
-        if (mining) {
-            button(ctx, x, y, w, ROW_H + 2, "Abbau stoppen", Style.DANGER, mx, my, b::stop, null);
-        } else {
-            button(ctx, x, y, w, ROW_H + 2, "Abbau starten", ready ? Style.ACCENT : Style.DISABLED, mx, my, () -> {
-                String err = b.startMining();
-                if (err != null) say(err, true);
-            }, ready ? "Isst und repariert zwischendurch selbst; über Höhlen baut er sich einen Weg" : "Erst beide Ecken setzen");
-        }
-        y += ROW_H + 2 + GAP;
         if (MineSelection.pos1() != null || MineSelection.pos2() != null) {
             smallButton(ctx, x, y, "Ecken zurücksetzen", mx, my, MineSelection::clear, null);
             y += 18;
@@ -715,15 +716,15 @@ public class BuilderView {
         return y + SECTION_H;
     }
 
-    /** Karte mit Titel, Erklaerung darunter und Platz fuer ein Bedienelement rechts. */
+    /** Karte: eine Zeile mit Titel links und Bedienelement rechts; die Erklaerung kommt beim Drueberfahren. */
+    private static final int CARD_H = 24;
+
     private int cardHeight(String desc, int w, int reserved) {
-        return 22 + Ui.wrap(desc, w - INSET * 2 - reserved).size() * 10;
+        return CARD_H;
     }
 
     private void drawCardText(DrawContext ctx, int x, int y, int w, String title, String desc, int reserved) {
-        Ui.textTrimmed(ctx, title, x + INSET, y + 7, w - INSET * 2 - reserved, Ui.TEXT_BRIGHT);
-        List<String> lines = Ui.wrap(desc, w - INSET * 2 - reserved);
-        for (int i = 0; i < lines.size(); i++) Ui.text(ctx, lines.get(i), x + INSET, y + 19 + i * 10, Ui.TEXT_DIM);
+        Ui.textCentered(ctx, Ui.trim(title, w - INSET * 2 - reserved), x + INSET, y, CARD_H, Ui.TEXT);
     }
 
     private int toggleCard(DrawContext ctx, int x, int y, int w, String title, String desc, boolean value,
@@ -734,7 +735,7 @@ public class BuilderView {
         Ui.card(ctx, x, y, w, h, Ui.RADIUS, hover ? Ui.CARD_HOVER : Ui.CARD, value ? Ui.fade(Ui.ACCENT, 0.5) : Ui.BORDER_SOFT);
         drawCardText(ctx, x, y, w, title, desc, reserved);
         Ui.toggle(ctx, value, x + w - INSET, y + h / 2);
-        hit(x, y, w, h, () -> set.accept(!value), null);
+        hit(x, y, w, h, () -> set.accept(!value), desc);
         return y + h + GAP;
     }
 
@@ -746,7 +747,7 @@ public class BuilderView {
         Ui.card(ctx, x, y, w, h, Ui.RADIUS, hover ? Ui.CARD_HOVER : Ui.CARD, Ui.BORDER_SOFT);
         drawCardText(ctx, x, y, w, title, desc, reserved);
         Ui.pill(ctx, value + "  ›", x + w - INSET, y + h / 2, Ui.ACCENT, Ui.ACCENT_SOFT);
-        hit(x, y, w, h, next, "Anklicken zum Wechseln");
+        hit(x, y, w, h, next, desc + "  (Klick: wechseln)");
         return y + h + GAP;
     }
 
@@ -754,12 +755,13 @@ public class BuilderView {
                            String unit, int mx, int my, IntConsumer set) {
         String shown = value + unit;
         int reserved = Ui.width(shown) + 16;
-        int h = cardHeight(desc, w, reserved) + 12;
+        int h = cardHeight(desc, w, reserved) + 10;
         boolean hover = visible(y, h) && Ui.hovered(mx, my, x, y, w, h);
         Ui.card(ctx, x, y, w, h, Ui.RADIUS, hover ? Ui.CARD_HOVER : Ui.CARD, Ui.BORDER_SOFT);
         drawCardText(ctx, x, y, w, title, desc, reserved);
-        Ui.pill(ctx, shown, x + w - INSET, y + 10, Ui.TEXT_BRIGHT, Ui.CARD_HOVER);
-        int tx = x + INSET + 2, tw = w - INSET * 2 - 4, ty = y + h - 10;
+        Ui.pill(ctx, shown, x + w - INSET, y + CARD_H / 2, Ui.TEXT_BRIGHT, Ui.CARD_HOVER);
+        hit(x, y, w, CARD_H, () -> {}, desc);
+        int tx = x + INSET + 2, tw = w - INSET * 2 - 4, ty = y + h - 9;
         Ui.track(ctx, tx, ty, tw, (double) (value - min) / (max - min));
         if (visible(y, h)) sliders.add(new SliderHit(tx - 4, ty - 6, tw + 8, 16, min, max, set));
         return y + h + GAP;
