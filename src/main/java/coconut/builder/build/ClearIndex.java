@@ -346,6 +346,27 @@ public final class ClearIndex {
         droppedSet.add(p);
     }
 
+    /**
+     * Aufgegebene Bloecke wieder auf die Liste (Durchgang am Ende). Unzerstoerbares bleibt aufgegeben, schon Leeres
+     * wird vergessen. Liefert, wie viele wieder dran sind.
+     */
+    public int retryDropped(World world) {
+        int n = 0;
+        for (var it = droppedSet.iterator(); it.hasNext(); ) {
+            BlockPos p = it.next();
+            if (!world.isPosLoaded(p)) continue;
+            BlockState s = world.getBlockState(p);
+            if (isClear(s)) { it.remove(); continue; }
+            if (s.getHardness(world, p) < 0 || protectedSet.contains(p)) continue;
+            it.remove();
+            deferCount.remove(p);
+            add(p);
+            n++;
+        }
+        if (n > 0) cleanAtDone = -1;
+        return n;
+    }
+
     /** Unerreichbar: eine Weile zurueckstellen, nach mehreren Versuchen aufgeben. */
     public void defer(BlockPos p, int ticks, long now) {
         int n = deferCount.merge(p, 1, Integer::sum);

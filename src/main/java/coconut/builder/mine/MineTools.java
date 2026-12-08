@@ -81,6 +81,23 @@ public final class MineTools {
     }
 
     /**
+     * Die 3x3-Spitzhacke, auch wenn sie gerade zu abgenutzt ist: eine, die sich so nennt, sonst die schnellste
+     * Spitzhacke. -1 = keine.
+     */
+    public static int find3x3Any(PlayerInventory inv, BlockState state) {
+        int best = -1;
+        float bestSpeed = 0;
+        for (int i = 0; i < inv.getMainStacks().size(); i++) {
+            ItemStack s = inv.getStack(i);
+            if (!s.isIn(ItemTags.PICKAXES)) continue;
+            if (looks3x3(s)) return i;
+            float sp = s.getMiningSpeedMultiplier(state);
+            if (sp > bestSpeed) { bestSpeed = sp; best = i; }
+        }
+        return best;
+    }
+
+    /**
      * Mit welchem Slot {@code state} abgebaut wird (-1 = mit der Hand/egal):
      * <ul>
      *   <li>Erde, Sand, Kies & Co.: Schaufel, wenn eine da ist (die 3x3-Spitzhacke nimmt die nicht mit).</li>

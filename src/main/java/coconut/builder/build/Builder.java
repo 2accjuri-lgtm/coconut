@@ -340,6 +340,9 @@ public final class Builder {
     /** Stand von confirmed beim letzten Durchgang fuer Aufgegebenes (-1 = noch keiner). */
     private int retryMark = -1;
     private int retryPasses;
+    /** Abbau: Durchgaenge fuer aufgegebene Bloecke - nur, solange seit dem letzten etwas abging. */
+    private int clearRetryPasses;
+    private int clearRetryMark = -1;
     /** Leerlauf: Zurueckgestelltes hoechstens so oft vorzeitig freigeben. */
     private long lastEarlyRelease;
     private static final int EARLY_RELEASE = 10;
@@ -478,6 +481,8 @@ public final class Builder {
         lastConfirmTick = ticks;
         retryMark = -1;
         retryPasses = 0;
+        clearRetryMark = -1;
+        clearRetryPasses = 0;
         materialWaitSince = -1;
         removalAnchor = null;
         stuckRetried = false;
@@ -557,6 +562,8 @@ public final class Builder {
         lastConfirmTick = ticks;
         retryMark = -1;
         retryPasses = 0;
+        clearRetryMark = -1;
+        clearRetryPasses = 0;
         materialWaitSince = -1;
         removalAnchor = null;
         stuckRetried = false;
@@ -1705,6 +1712,7 @@ public final class Builder {
             // Vor dem Schluss: Aufgegebenes nochmal - so lange, wie ein Durchgang etwas bringt.
             boolean allDone = index.isEmpty() && (clear == null || clear.isDone());
             if ((allDone || index.hasMaterialDeferred()) && !regularHelpersPending() && retryPass(world)) return false;
+            if (allDone && !regularHelpersPending() && retryClearPass(world)) return false;
             // Hilfsbloecke, die nicht abgingen, bekommen vor der Endmeldung einen zweiten Durchgang - auch, wenn nur noch
             // Material fehlt (eine stehengebliebene Hilfsschiene haelt womoeglich genau das: Bambus-Modul "es fehlt 2x Rail").
             boolean onlyMaterial = !allDone && index.hasMaterialDeferred() && !regularHelpersPending();
@@ -2496,6 +2504,14 @@ public final class Builder {
                     cancelBreak();
                     clearCurrent();
                     info = mend.info();
+                    return;
+                }
+                // 3x3-Spitzhacke zu abgenutzt: reparieren statt auf die normale auszuweichen (Nutzer 2026-12-08: "anstatt
+                // seine 3x3 pickaxe zu reparieren die normale genutzt obwohl das da nicht ging")
+                if (clear.grid3() && cleanClick && hold3x3ForMend(player, cur)) {
+                    PlacementEngine.releaseAttack();
+                    cancelBreak();
+                    clearCurrent();
                     return;
                 }
                 // Abbau: 3x3-Spitzhacke fuer die Rasterfelder, Schaufel fuer Erde/Sand/Kies, sonst das beste
@@ -3406,6 +3422,55 @@ public final class Builder {
      * dem letzten Durchgang Bloecke fertig geworden sind - so baut er, solange es vorangeht,
      * und hoert auf, wenn wirklich nichts mehr geht.
      */
+    /**
+     * Abbau: Bloecke, die er unterwegs aufgab (gerade nicht erreichbar, verdeckt, zu oft zurueckgestellt), am Ende
+     * nochmal - inzwischen ist ringsum ausgehoben und er kommt oft von anderswo heran. Vorher blieben sie einfach
+     * stehen (Nutzer 2026-12-08: "laesst manchmal ohne Grund Bloecke aus").
+     */
+    /**
+     * Ist die 3x3-Spitzhacke so abgenutzt, dass sie nicht mehr benutzt wird? Dann erst reparieren (Mending + XP-Flaschen)
+     * - oder anhalten und melden, statt mit der normalen Spitzhacke weiterzumachen. true = jetzt nicht abbauen.
+     */
+    private boolean hold3x3ForMend(ClientPlayerEntity player, BlockState cur) {
+        if (!cur.isIn(net.minecraft.registry.tag.BlockTags.PICKAXE_MINEABLE) || cur.isIn(net.minecraft.registry.tag.BlockTags.SHOVEL_MINEABLE)) return false;
+        net.minecraft.entity.player.PlayerInventory inv = player.getInventory();
+        int t = coconut.builder.mine.MineTools.find3x3Any(inv, cur);
+        if (t < 0) return false;
+        net.minecraft.item.ItemStack pick = inv.getStack(t);
+        if (coconut.builder.mine.MineTools.usable(pick)) return false;
+        String name = pick.getName().getString();
+        boolean canMend = BuilderConfig.get().autoMend && coconut.builder.mine.AutoMend.hasMending(pick);
+        if (canMend && coconut.builder.mine.AutoMend.bottles(player) > 0) {
+            if (mend.start(player)) { info = mend.info(); return true; }
+            info = "Wartet, um die " + name + " gleich nochmal zu reparieren";
+            logIdle(player);
+            return true;
+        }
+        stop();
+        info = "Angehalten – die " + name + " ist fast kaputt" + (canMend ? " und es sind keine XP-Flaschen da" : " (ohne Reparatur)")
+            + ". Mit der normalen Spitzhacke geht der 3x3-Abbau nicht.";
+        MinecraftClient.getInstance().player.sendMessage(net.minecraft.text.Text.literal("§6[Area Miner] §f" + info), false);
+        return true;
+    }
+
+    private boolean retryClearPass(ClientWorld world) {
+        if (clear == null || clearRetryPasses >= MAX_RETRY_PASSES || clear.done() <= clearRetryMark) return false;
+        clearRetryPasses++;
+        clearRetryMark = clear.done();
+        int again = clear.retryDropped(world);
+        if (again == 0) return false;
+        touches.clear();
+        cleanViewTried.clear();
+        scaffoldBad.clear();
+        stepBad.clear();
+        walkFrom.clear();
+        walkVain.clear();
+        routeTries.clear();
+        routeBadNodes.clear();
+        coconut.builder.BuilderCore.LOG.info("[Builder] Abbau: neuer Durchgang fuer {} aufgegebene Bloecke", again);
+        return true;
+    }
+
     private boolean retryPass(ClientWorld world) {
         if (index.confirmed() <= retryMark || retryPasses >= MAX_RETRY_PASSES) return false;
         retryPasses++;
@@ -6046,7 +6111,11 @@ public final class Builder {
         helperGoneAt.remove(h);
         helperReadyAt.remove(h);
         helperAttempts.remove(h);
-        if (clear != null) clear.unprotect(h);
+        if (clear != null) {
+            clear.unprotect(h);
+            // Abbau: ein eigener Weg-/Stufenblock im Bereich, der nicht abging, gehoert zum Aushub - sonst bliebe er stehen
+            if (mining && !ClearIndex.isClear(MinecraftClient.getInstance().world.getBlockState(h))) clear.track(h);
+        }
     }
 
     /**
