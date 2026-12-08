@@ -417,15 +417,46 @@ public final class ClearIndex {
      */
     public Optional<BuildPlanner.Candidate> next(World world, PlayerEntity player, double reach) {
         while (!layers.isEmpty()) {
-            int layer = layers.lastKey();
+            int layer = workLayer(player);
             int slab = slabOf(layer);
             Optional<BuildPlanner.Candidate> c = placed == null && tunnelSlab(slab)
                 ? searchTunnel(world, player, reach, slab)
                 : searchLayer(world, player, reach, layer);
             if (c.isPresent()) return c;
-            if (layers.containsKey(layer) && layers.lastKey() == layer) return Optional.empty();
+            if (layers.containsKey(layer) && workLayer(player) == layer) return Optional.empty();
         }
         return Optional.empty();
+    }
+
+    /** So wenige Bloecke in einer Ebene gelten als Rest (Rand, den ein frueherer Lauf nicht erreichte). */
+    private static final int LEFTOVER_MAX = 64;
+    /** Ebene, an der gerade gearbeitet wird (fuer {@link #workFloor}); MIN_VALUE = noch keine. */
+    private int lastWorkLayer = Integer.MIN_VALUE;
+
+    /**
+     * Oberste Ebene, an der jetzt gearbeitet wird: normalerweise die oberste offene. Liegen ganz oben nur noch ein paar
+     * Restbloecke hoch ueber ihm (Neustart in der halb abgebauten Grube: der Rand oben, den er schon einmal nicht
+     * erreichte), dann zuerst darunter weiter - die Reste kommen zum Schluss. Sonst baute er sich nach dem Start erst
+     * lange Wege zu den Ecken oben, statt einfach anzufangen (Nutzer 2026-12-08).
+     */
+    private int workLayer(PlayerEntity player) {
+        int feet = player == null ? Integer.MAX_VALUE : player.getBlockY();
+        Integer layer = layers.lastKey();
+        while (layer != null && layer >= feet + 3 && layerSize(layer) <= LEFTOVER_MAX) {
+            Integer lower = layers.lowerKey(layer);
+            if (lower == null) break;
+            layer = lower;
+        }
+        lastWorkLayer = layer;
+        return layer;
+    }
+
+    private int layerSize(int y) {
+        Map<Long, Set<BlockPos>> layer = layers.get(y);
+        if (layer == null) return 0;
+        int n = 0;
+        for (Set<BlockPos> cell : layer.values()) n += cell.size();
+        return n;
     }
 
     /**
@@ -434,7 +465,7 @@ public final class ClearIndex {
      */
     public int workFloor() {
         if (placed != null || layers.isEmpty()) return Integer.MAX_VALUE;
-        int layer = layers.lastKey();
+        int layer = lastWorkLayer != Integer.MIN_VALUE && layers.containsKey(lastWorkLayer) ? lastWorkLayer : layers.lastKey();
         int s = slabOf(layer);
         return tunnelSlab(s) ? slabBottom(s) : layer;
     }
