@@ -135,7 +135,11 @@ public final class GhostRenderer {
             }
         }
 
-        if (cfg.onlyCurrentLayer && lowestOpen != Integer.MAX_VALUE) {
+        if (cfg.singleLayer && !Builder.INSTANCE.isMining() && placed != null && !placed.isEmpty()) {
+            // Nur eine Ebene bauen: auch nur die zeigen.
+            final int layer = placed.minY() + Math.max(1, cfg.layerNumber) - 1;
+            out.removeIf(g -> g.pos().getY() != layer);
+        } else if (cfg.onlyCurrentLayer && lowestOpen != Integer.MAX_VALUE) {
             final int layer = lowestOpen;
             out.removeIf(g -> g.pos().getY() != layer);
         }

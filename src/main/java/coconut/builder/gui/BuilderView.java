@@ -446,6 +446,16 @@ public class BuilderView {
                     ? BuilderConfig.BuildMode.SEMI_AUTO : BuilderConfig.BuildMode.FULL_AUTO;
                 c.save();
             });
+        y = toggleCard(ctx, x, y, w, "Nur eine Ebene bauen",
+            "Baut nur die eingestellte Ebene und hört danach auf.", c.singleLayer, mx, my,
+            v -> { c.singleLayer = v; c.save(); });
+        if (c.singleLayer) {
+            coconut.builder.schematic.Schematic sch = Builder.INSTANCE.schematic();
+            int layers = sch == null || sch.isEmpty() ? 64 : Math.max(2, sch.height());
+            y = sliderCard(ctx, x, y, w, "Ebene", "Welche Ebene gebaut wird – 1 ist die unterste der Schematic.",
+                Math.min(Math.max(1, c.layerNumber), layers), 1, layers, "", mx, my,
+                v -> { c.layerNumber = v; c.save(); });
+        }
         y = toggleCard(ctx, x, y, w, "Falsche Blöcke ersetzen",
             "Steht irgendwo der falsche Block, baut er ihn ab und setzt den richtigen.", c.replaceWrong, mx, my,
             v -> { c.replaceWrong = v; c.save(); });

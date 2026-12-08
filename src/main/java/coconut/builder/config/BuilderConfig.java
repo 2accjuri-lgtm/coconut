@@ -49,6 +49,10 @@ public final class BuilderConfig {
     public boolean replaceWrong = true;
     /** Vor dem Bauen alles im Bereich abbauen, was dort nicht hingehoert. */
     public boolean mineOut = false;
+    /** Nur eine Ebene bauen (die mit der Nummer {@link #layerNumber}) und dann aufhoeren. */
+    public boolean singleLayer = false;
+    /** Welche Ebene bei {@link #singleLayer}: 1 = unterste Ebene der Schematic. */
+    public int layerNumber = 1;
 
     // ------------------------------------------------------------------ Abbau (Area-Miner)
     public enum MineMode {

@@ -449,7 +449,29 @@ public final class Builder {
 
     // ------------------------------------------------------------------ Steuerung
 
+    /**
+     * Neuer Auto Builder (Ebenen und Flaechen, {@link coconut.builder.layer.LayerBuilder}). Der alte Ablauf bleibt nur fuer
+     * den Abbau zustaendig; zum Vergleich laesst er sich mit {@code AB_OLD_BUILDER=1} noch zum Bauen nutzen.
+     */
+    private static final boolean OLD_BUILD = "1".equals(System.getenv("AB_OLD_BUILDER"));
+    private final coconut.builder.layer.LayerBuilder layered = new coconut.builder.layer.LayerBuilder();
+    /** Baut gerade (bzw. zuletzt) der neue Ablauf? Dann kommen Anzeige und Fortschritt von dort. */
+    private boolean layerMode;
+    private long layeredTicks;
+
     public void start() {
+        if (!OLD_BUILD && !mining) {
+            if (source == null) { info = "Erst eine Schematic auswählen"; return; }
+            if (placed == null) { info = "Erst die Schematic platzieren"; return; }
+            MinecraftClient mc = MinecraftClient.getInstance();
+            if (mc.player == null || mc.world == null) return;
+            layerMode = true;
+            teamKey = coconut.builder.team.Team.key();
+            String err = layered.start(coconut.builder.team.Team.partOf(placed), placed.minY(), mc.world, mc.player);
+            running = layered.isRunning();
+            if (err != null) info = err;
+            return;
+        }
         stuckHelpers.clear();
         lastProgress = ticks;
         lastConfirmTick = ticks;
@@ -479,6 +501,7 @@ public final class Builder {
     }
 
     public void stop() {
+        layered.stop();
         running = false;
         stopNudge();
         walker.stop();
@@ -512,6 +535,7 @@ public final class Builder {
     public String startMining() {
         if (!coconut.builder.mine.MineSelection.complete()) return "Erst beide Ecken des Abbaubereichs setzen";
         if (running) stop();
+        layerMode = false;
         savedPlacement = new SavedPlacement(source, origin, rotation, mirror, worldAnchored);
         BuilderConfig cfg = BuilderConfig.get();
         source = new Schematic("Abbau");
@@ -711,11 +735,14 @@ public final class Builder {
     /** Index neu aufbauen lassen, z.B. nach Umschalten von Mine Out. */
     public void invalidate() {
         boolean was = running;
+        boolean lm = layerMode && !mining;
         reset();
-        running = was;
+        if (was && lm) start();
+        else running = was;
     }
 
     private void reset() {
+        layered.stop();
         running = false;
         eta.reset();
         walker.stop();
@@ -778,7 +805,7 @@ public final class Builder {
     }
 
     public boolean isRunning() { return running; }
-    public String info() { return info; }
+    public String info() { return layerMode && !mining ? layered.info() : info; }
     public Schematic schematic() { return source; }
     /** Schematic in Weltkoordinaten (null ohne Ursprung). */
     public Schematic placed() { return placed; }
@@ -799,18 +826,22 @@ public final class Builder {
     public int currentSectionRank() { return sections == null || mining ? -1 : sections.current(); }
 
     /** "Abschnitt 3 von 12" (leer ohne Plan). */
-    public String sectionText() { return sections == null || mining ? "" : sections.describe(); }
+    public String sectionText() {
+        if (layerMode && !mining) return layered.describe();
+        return sections == null || mining ? "" : sections.describe();
+    }
 
     /** Timer: Arbeitszeit und geschaetzte Restzeit. */
-    public Eta eta() { return eta; }
+    public Eta eta() { return layerMode && !mining ? layered.eta() : eta; }
     private final Eta eta = new Eta();
-    public boolean restocking() { return restock.isActive(); }
+    public boolean restocking() { return layerMode && !mining ? layered.restocking() : restock.isActive(); }
     /** Kurzprotokoll der letzten Restock-Touren (warum Kisten uebersprungen wurden). */
     public java.util.List<String> restockLog() { return restock.log(); }
 
     /** {korrekt, gesamt} - O(1) aus dem Index (der Sweep haelt es aktuell); beim Abbau: {abgebaut, gesamt}. */
     public int[] progress(ClientWorld world) {
         if (mining && clear != null) return new int[] {minedCarry + clear.done(), minedCarry + clear.done() + clear.remaining()};
+        if (layerMode && layered.progress()[1] > 0) return layered.progress();
         if (index == null) return new int[] {0, placed == null ? 0 : placed.size()};
         return new int[] {index.confirmed(), index.total()};
     }
@@ -844,6 +875,14 @@ public final class Builder {
 
     public void tick() {
         PlacementEngine.noteInput();
+        if (layerMode && !mining && layered.isRunning()) {
+            // Team: kommt jemand dazu oder geht, mit dem neuen eigenen Streifen neu beginnen (alle 5 s pruefen).
+            if (teamKey == null || (++layeredTicks % 100 == 0 && !BuilderConfig.get().team.isEmpty()
+                && !coconut.builder.team.Team.key().equals(teamKey))) { start(); return; }
+            layered.tick();
+            if (!layered.isRunning()) running = false;
+            return;
+        }
         tickInner();
         fallGuard();
         // Auf/in einem Geruest heisst Ducken hinuntersinken - nie, egal wer die Taste gedrueckt hat.

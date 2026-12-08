@@ -25,6 +25,8 @@ public final class BuilderSettings {
         BuilderConfig c = BuilderConfig.get();
         c.buildMode = ab.mode.get();
         c.replaceWrong = ab.replaceWrong.get();
+        c.singleLayer = ab.singleLayer.get();
+        c.layerNumber = ab.layerNumber.get();
         if (c.mineOut != ab.clearSite.get()) {
             c.mineOut = ab.clearSite.get();
             Builder.INSTANCE.invalidate();
@@ -55,6 +57,8 @@ public final class BuilderSettings {
         BuilderConfig c = BuilderConfig.get();
         setIfChanged(ab.mode, c.buildMode);
         setIfChanged(ab.replaceWrong, c.replaceWrong);
+        setIfChanged(ab.singleLayer, c.singleLayer);
+        setIfChanged(ab.layerNumber, c.layerNumber);
         setIfChanged(ab.clearSite, c.mineOut);
         setIfChanged(ab.team, String.join(", ", c.team));
         setIfChanged(ab.restock, c.restockWhenEmpty);
