@@ -70,6 +70,8 @@ public final class LayerBuilder {
 
     private boolean running;
     private boolean finishing;
+    /** Fehlschlaege beim Hinlaufen seit dem letzten gesetzten Block (steckt er oben auf einer Saeule fest?). */
+    private int strandFails;
     private String info = "Bereit";
     private long ticks;
     /** Aktuelle Ebene (Y), MIN_VALUE = noch keine. */
@@ -92,6 +94,8 @@ public final class LayerBuilder {
     private final Map<BlockPos, Integer> fails = new HashMap<>();
     private final Map<BlockPos, Long> cooldown = new HashMap<>();
     private final Map<BlockPos, Integer> walks = new HashMap<>();
+    /** Saeulen je Feld - nach zweien ohne Erfolg wird das Feld nicht mehr ueber eine Saeule versucht. */
+    private final Map<BlockPos, Integer> climbs = new HashMap<>();
     /** Ausgelassene Felder und warum. */
     private final Map<BlockPos, String> skipped = new LinkedHashMap<>();
     /** Items, fuer die es keinen Nachschub gibt (Kisten leer oder keine erreichbar). */
@@ -121,7 +125,7 @@ public final class LayerBuilder {
             toY = baseY + to - 1;
             if (onlyY > plan.maxY()) return "Die Schematic hat nur " + (plan.maxY() - baseY + 1) + " Ebenen";
         }
-        fails.clear(); cooldown.clear(); walks.clear(); skipped.clear(); exhausted.clear();
+        fails.clear(); cooldown.clear(); walks.clear(); climbs.clear(); skipped.clear(); exhausted.clear();
         climb.forgetHelpers();
         budget.clear();
         retryPass = 0;
@@ -205,6 +209,7 @@ public final class LayerBuilder {
         if (climb.active()) {
             boolean more = climb.tick(world, player, walker, reach, ticks);
             info = climb.info();
+            if (!more) BuilderCore.LOG.info("[LayerBuilder] Klettern/Abbau beendet: {}", info);
             if (!more && finishing) finish(world);
             return;
         }
@@ -240,18 +245,28 @@ public final class LayerBuilder {
 
     /** Aktuelle Ebene bestimmen. false = nichts mehr zu tun. */
     private boolean chooseLayer() {
+        Integer lowest = null, ahead = null;
         for (int y : plan.layers().keySet()) {
-            if (!inRange(y)) continue;
-            if (hasWork(y)) {
-                if (y != layerY) {
-                    if (layerY != Integer.MIN_VALUE) BuilderCore.LOG.info("[LayerBuilder] Ebene {} fertig, weiter mit {}",
-                        layerNo(layerY), layerNo(y));
-                    layerY = y;
-                    region = null;
-                }
-                return true;
-            }
+            if (!inRange(y) || !hasWork(y)) continue;
+            if (lowest == null) { lowest = y; if (hasReadyWork(y)) break; continue; }
+            // Unterste Ebene hat nur zurueckgestellte Felder: solange die naechste vorziehen (hoechstens eine).
+            if (hasReadyWork(y)) ahead = y;
+            break;
         }
+        if (lowest == null) return false;
+        int y = ahead != null ? ahead : lowest;
+        if (y != layerY) {
+            if (layerY != Integer.MIN_VALUE) BuilderCore.LOG.info("[LayerBuilder] Ebene {} -> {}{}", layerNo(layerY), layerNo(y),
+                ahead != null ? " (vorgezogen, Ebene " + layerNo(lowest) + " wartet)" : "");
+            layerY = y;
+            region = null;
+        }
+        return true;
+    }
+
+    /** Hat die Ebene Felder, die jetzt drankommen koennen (nicht nur zurueckgestellte)? */
+    private boolean hasReadyWork(int y) {
+        for (LayerPlan.Region r : plan.regions(y)) if (!r.open.isEmpty() && !budget.starved(r) && hasReady(r)) return true;
         return false;
     }
 
@@ -294,7 +309,14 @@ public final class LayerBuilder {
         boolean semi = semi();
         if (region == null || region.y != layerY || region.open.isEmpty() || budget.starved(region) || !hasReady(region)) {
             region = nextRegion(world, player);
-            if (region == null) { info = "Ebene " + layerNo(layerY) + ": wartet auf Felder, die gerade nicht gehen"; return false; }
+            if (region == null) {
+                info = "Ebene " + layerNo(layerY) + ": wartet auf Felder, die gerade nicht gehen";
+                // Wartet er oben auf einer Saeule, kommt er von dort meist nirgends hin: erst herunter.
+                if (climb.onHelper(world, player) && climb.startDescend(world, player)) {
+                    BuilderCore.LOG.info("[LayerBuilder] Wartet auf der Säule – steigt herunter");
+                }
+                return false;
+            }
             if (region.order == null) region.orderFrom(player.getX(), player.getZ());
             BuilderCore.LOG.info("[LayerBuilder] Fläche: {} ({} Felder, {} offen) in Ebene {}",
                 region.label(), region.size(), region.open.size(), layerNo(layerY));
@@ -311,9 +333,16 @@ public final class LayerBuilder {
         double r2 = (reach - 0.2) * (reach - 0.2);
         int checks = 0;
         BlockPos underMe = null;
-        List<LayerPlan.Region> scan = semi ? plan.regions(layerY) : List.of(region);
+        // Erst die eigene Flaeche; geht dort von hier nichts mehr, nebenbei andere Flaechen der Ebene in Reichweite
+        // (Fenster in der Wand, Kanten) - statt wegzulaufen und spaeter dafuer zurueckzukommen.
+        List<LayerPlan.Region> scan = new ArrayList<>();
+        scan.add(region);
+        for (LayerPlan.Region r : plan.regions(layerY)) if (r != region && !r.open.isEmpty()) scan.add(r);
+        int tried = 0;
         for (LayerPlan.Region rg : scan) {
             if (budget.starved(rg)) continue;
+            checks = 0; // jede Flaeche bekommt ihre eigenen Pruefungen, insgesamt hoechstens 3x so viele
+            if (tried >= SOLVE_CHECKS * 3) break;
             for (BlockPos p : new ArrayList<>(rg.open)) {
                 if (cooling(p) || eye.squaredDistanceTo(Vec3d.ofCenter(p)) > r2) continue;
                 if (player.getBoundingBox().intersects(new net.minecraft.util.math.Box(p))) {
@@ -327,9 +356,9 @@ public final class LayerBuilder {
                 if (j == Job.BREAK && !BuilderConfig.get().replaceWrong) { skip(p, "falscher Block steht dort"); continue; }
                 if (j == Job.PLACE && !MaterialManager.has(player, LayerPlan.itemOf(plan.want(p)))) continue;
                 if (doable(world, player, p, j, reach)) { setTarget(p, j); return true; }
+                tried++;
                 if (++checks >= SOLVE_CHECKS) break;
             }
-            if (checks >= SOLVE_CHECKS) break;
         }
         if (semi) { info = "Nichts in Reichweite – geh näher an Ebene " + layerNo(layerY); return false; }
         // Nur noch das eigene Feld: im Sprung unter sich setzen (einfache volle Bloecke) oder beiseitetreten.
@@ -361,22 +390,55 @@ public final class LayerBuilder {
     private void walkTo(ClientWorld world, ClientPlayerEntity player, BlockPos goal, double reach) {
         int w = walks.merge(goal, 1, Integer::sum);
         int feetY = LocalPather.startNode(world, player).getY();
-        boolean high = goal.getY() > feetY + 2;
+        // Ab 2 ueber den Fuessen liegt die Oberseite des Blocks darunter ueber Augenhoehe - von hier nicht anklickbar.
+        boolean high = goal.getY() >= feetY + 2;
         if (w > MAX_WALKS) {
             walks.remove(goal);
             if (high && tryClimb(world, player, goal)) return;
             fail(goal, "von keinem Platz aus erreichbar");
+            stranded(world, player);
+            return;
+        }
+        // Oben auf einer eigenen Saeule und das Ziel liegt tiefer: die Saeule von oben abbauen und so hinunter, statt
+        // zu springen - so bleibt nichts stehen, und er faellt nicht.
+        if (goal.getY() < feetY - 1 && climb.onHelper(world, player) && climb.startDescend(world, player)) {
+            BuilderCore.LOG.info("[LayerBuilder] Ziel liegt tiefer – baut die Säule unter sich ab");
+            walks.merge(goal, -1, Integer::sum);
             return;
         }
         TargetBlock tb = new TargetBlock(goal, plan.want(goal));
-        PlacementSolver.Stand s = PlacementSolver.findPlaceSpot(world, player, tb, reach);
-        walker.setPrecise(s != null);
-        if (s != null) walker.startTo(world, player, s.feet());
-        else walker.start(world, player, goal, reach - 0.5);
-        if (walker.isFailed() || !walker.isActive()) {
+        // Mehrere Plaetze probieren, genau auf den ausgerechneten Punkt laufen (an Kanten geduckt hinausschieben),
+        // nie dort stehen bleiben, wo der Block hin soll.
+        boolean started = false;
+        BlockPos here = player.getBlockPos();
+        for (PlacementSolver.Stand s : PlacementSolver.findPlaceSpots(world, player, tb, reach, 6)) {
+            boolean atSpot = s.feet().equals(here);
+            boolean centered = player.getEntityPos().squaredDistanceTo(s.pos().x, player.getY(), s.pos().z) < 0.04;
+            if (atSpot && centered && !s.edge()) continue; // genau hier ging es ja nicht
+            walker.setAvoid(goal);
+            walker.setPrecise(true);
+            if (s.edge() || atSpot) walker.startTo(world, player, s.feet(), s.pos());
+            else walker.startTo(world, player, s.feet());
+            if (!walker.isFailed() && walker.isActive()) { started = true; break; }
+            walker.stop();
+        }
+        if (!started) {
+            // Kein genauer Platz erreichbar: wenigstens bis in Reichweite (oder ein Stueck in die Richtung) laufen.
+            walker.stop();
+            walker.setPrecise(false);
+            walker.start(world, player, goal, reach - 0.5);
+        }
+        if (walker.isFailed()) {
             walker.stop();
             if (high && tryClimb(world, player, goal)) return;
             fail(goal, "kein Weg dorthin");
+            stranded(world, player);
+            return;
+        }
+        if (!walker.isActive()) {
+            // Steht schon da, aber von hier geht der Block nicht (keine Auflage, Sicht verdeckt).
+            if (high && tryClimb(world, player, goal)) return;
+            fail(goal, "von hier aus nicht setzbar");
             return;
         }
         if (walker.isPartial()) walks.merge(goal, -1, Integer::sum); // nur ein Stueck in die Richtung - zaehlt nicht
@@ -384,10 +446,30 @@ public final class LayerBuilder {
         info = "Läuft zur Fläche " + region.label();
     }
 
+    /** Hat er von {@code item} mehr, als die offenen Felder noch brauchen? (Nur Ueberschuss taugt fuer Saeulen.) */
+    private boolean spare(Item item) {
+        Map<Item, Integer> need = new HashMap<>();
+        for (LayerPlan.Region r : scopeRegions()) {
+            if (r.item != item) continue;
+            for (BlockPos p : r.open) MaterialManager.countNeed(plan.want(p), need);
+        }
+        ClientPlayerEntity player = MinecraftClient.getInstance().player;
+        return player != null && MaterialManager.available(player).getOrDefault(item, 0) > need.getOrDefault(item, 0) + 2;
+    }
+
+    /** Mehrere Wege hintereinander gescheitert und er steht auf einer Saeule: herunter, statt alles auszulassen. */
+    private void stranded(ClientWorld world, ClientPlayerEntity player) {
+        if (++strandFails < 4 || !climb.onHelper(world, player)) return;
+        strandFails = 0;
+        if (climb.startDescend(world, player)) BuilderCore.LOG.info("[LayerBuilder] Kommt von der Säule nicht weg – steigt herunter");
+    }
+
     private boolean tryClimb(ClientWorld world, ClientPlayerEntity player, BlockPos goal) {
-        if (!climb.startPillar(world, player, walker, goal.getY(), goal, p -> plan.want(p) != null, ticks)) return false;
+        if (climbs.getOrDefault(goal, 0) >= 2) return false;
+        if (!climb.startPillar(world, player, walker, goal.getY(), goal, p -> plan.want(p) != null, this::spare, ticks)) return false;
+        climbs.merge(goal, 1, Integer::sum);
         info = climb.info().isEmpty() ? "Baut sich hoch" : climb.info();
-        BuilderCore.LOG.info("[LayerBuilder] Zu hoch für Ebene {} – Säule", layerNo(goal.getY()));
+        BuilderCore.LOG.info("[LayerBuilder] Zu hoch für Ebene {} – Säule für {}", layerNo(goal.getY()), goal.toShortString());
         return true;
     }
 
@@ -431,7 +513,7 @@ public final class LayerBuilder {
             return;
         }
         if (!Aim.settled() || ticks - lastClick < PLACE_INTERVAL || moving(player)) {
-            info = "Setzt " + region.label();
+            info = "Setzt " + label(p);
             return;
         }
         if (!PlacementSolver.stillValid(world, player, placePlan)) {
@@ -443,7 +525,7 @@ public final class LayerBuilder {
         lastClick = ticks;
         placePlan = null;
         if (++clicks > MAX_CLICKS) { fail(p, "Server nimmt den Block nicht"); clearTarget(); }
-        info = "Setzt " + region.label() + " (" + region.open.size() + " offen)";
+        info = "Setzt " + label(p) + " (" + openIn(p) + " offen)";
     }
 
     private void breakWrong(ClientWorld world, ClientPlayerEntity player, BlockPos p, double reach) {
@@ -465,7 +547,7 @@ public final class LayerBuilder {
         PlacementEngine.doPost(r.post(), hit.get());
         lastClick = ticks;
         if (++clicks > MAX_CLICKS) { fail(p, "Nachbearbeiten klappt nicht"); clearTarget(); }
-        info = "Bearbeitet " + region.label();
+        info = "Bearbeitet " + label(p);
     }
 
     private void adjust(ClientWorld world, ClientPlayerEntity player, BlockPos p, double reach) {
@@ -476,7 +558,18 @@ public final class LayerBuilder {
         PlacementEngine.useBlock(hit.get());
         lastClick = ticks;
         if (++clicks > 20) { skip(p, "lässt sich nicht einstellen"); clearTarget(); }
-        info = "Stellt " + region.label() + " ein";
+        info = "Stellt " + label(p) + " ein";
+    }
+
+    /** Name der Flaeche, zu der {@code p} gehoert (fuer die Anzeige). */
+    private String label(BlockPos p) {
+        LayerPlan.Region r = plan.regionOf(p);
+        return r == null ? "" : r.label();
+    }
+
+    private int openIn(BlockPos p) {
+        LayerPlan.Region r = plan.regionOf(p);
+        return r == null ? 0 : r.open.size();
     }
 
     // ------------------------------------------------------------------ Zustand der Felder
@@ -529,14 +622,19 @@ public final class LayerBuilder {
         return r != null && r.open.contains(p);
     }
 
+    /**
+     * Kommt das Feld gerade nicht dran? Zurueckgestellt - oder darunter ist ein Feld noch offen: dann wuerde es den Weg
+     * dorthin von oben verdecken (Dach ueber einer Luecke in der Wand), also erst das untere.
+     */
     private boolean cooling(BlockPos p) {
         Long until = cooldown.get(p);
-        return until != null && until > ticks;
+        if (until != null && until > ticks) return true;
+        return isOpen(p.down());
     }
 
     private void markDone(BlockPos p) {
         LayerPlan.Region r = plan.regionOf(p);
-        if (r != null && r.open.remove(p)) done++;
+        if (r != null && r.open.remove(p)) { done++; strandFails = 0; }
         else if (skipped.remove(p) != null) done++;
         fails.remove(p);
         walks.remove(p);
@@ -545,6 +643,9 @@ public final class LayerBuilder {
     /** Fehlversuch: kurz zurueckstellen, nach {@link #MAX_FAILS} auslassen. */
     private void fail(BlockPos p, String why) {
         int n = fails.merge(p, 1, Integer::sum);
+        ClientPlayerEntity pl = MinecraftClient.getInstance().player;
+        BuilderCore.LOG.info("[LayerBuilder] Geht nicht ({}.): {} {} – {} (steht bei {})", n, plan.want(p).getBlock().getName().getString(),
+            p.toShortString(), why, pl == null ? "?" : String.format(java.util.Locale.ROOT, "%.1f %.1f %.1f", pl.getX(), pl.getY(), pl.getZ()));
         if (n >= MAX_FAILS) { skip(p, why); return; }
         cooldown.put(p, ticks + COOLDOWN * n);
     }
@@ -612,7 +713,8 @@ public final class LayerBuilder {
     private List<LayerPlan.Region> scopeRegions() {
         List<LayerPlan.Region> out = new ArrayList<>();
         for (Map.Entry<Integer, List<LayerPlan.Region>> e : plan.layers().entrySet()) {
-            if (!inRange(e.getKey()) || (layerY != Integer.MIN_VALUE && e.getKey() < layerY)) continue;
+            // Immer alle Ebenen des Bereichs - sonst kippt die Verteilung, je nachdem, welche Ebene gerade dran ist.
+            if (!inRange(e.getKey())) continue;
             out.addAll(e.getValue());
         }
         return out;
@@ -620,7 +722,10 @@ public final class LayerBuilder {
 
     private void recomputeBudget(ClientPlayerEntity player) {
         if (plan == null) return;
-        budget.recompute(scopeRegions(), limitedItems(player), MaterialManager.available(player), plan);
+        ClientWorld world = MinecraftClient.getInstance().world;
+        if (world == null) return;
+        budget.recompute(scopeRegions(), limitedItems(player), MaterialManager.available(player), plan,
+            p -> !Climb.isClear(world.getBlockState(p)));
     }
 
     private void startRestock(ClientWorld world, ClientPlayerEntity player, double reach) {
@@ -676,6 +781,7 @@ public final class LayerBuilder {
             fails.clear();
             cooldown.clear();
             walks.clear();
+            climbs.clear();
             BuilderCore.LOG.info("[LayerBuilder] Zweiter Durchgang für {} ausgelassene Felder", n);
             return;
         }

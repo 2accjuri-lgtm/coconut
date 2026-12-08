@@ -63,6 +63,8 @@ final class Climb {
     private final Set<BlockPos> helpers = new LinkedHashSet<>();
     private final Map<BlockPos, Integer> cleanupTries = new HashMap<>();
     private BlockPos cleaning;
+    /** Beim Abstieg: nur diese Hilfsbloecke (die Saeule unter ihm), sonst null = alle. */
+    private Set<BlockPos> only;
 
     boolean active() { return mode != Mode.NONE; }
     Mode mode() { return mode; }
@@ -87,8 +89,8 @@ final class Climb {
      * Felder des Bauplans belegt ({@code wanted}). false = es gibt keine solche Stelle oder keine Hilfsbloecke.
      */
     boolean startPillar(World world, ClientPlayerEntity player, LocalPather walker, int feetY, BlockPos near,
-                        Predicate<BlockPos> wanted, long now) {
-        Item helper = helperItem(player);
+                        Predicate<BlockPos> wanted, Predicate<Item> spare, long now) {
+        Item helper = helperItem(player, spare);
         if (helper == null) { info = "Keine Hilfsblöcke (Erde, Bruchstein …) zum Hochbauen"; return false; }
         BlockPos s = findSite(world, player, feetY, near, wanted);
         if (s == null) { info = "Kein Platz für eine Säule neben dem Bau"; return false; }
@@ -125,6 +127,29 @@ final class Climb {
         if (helpers.isEmpty()) return false;
         mode = Mode.CLEANUP;
         cleaning = null;
+        only = null;
+        return true;
+    }
+
+    /** Steht er auf einer eigenen Saeule (Hilfsblock direkt unter den Fuessen)? */
+    boolean onHelper(World world, ClientPlayerEntity player) {
+        return helpers.contains(LocalPather.startNode(world, player).down());
+    }
+
+    /**
+     * Von der Saeule herunter, auf der er steht: ihre Hilfsbloecke von oben nach unten abbauen. Fuer den Fall, dass
+     * von oben kein Weg mehr weiterfuehrt. false = er steht auf keiner.
+     */
+    boolean startDescend(World world, ClientPlayerEntity player) {
+        Set<BlockPos> column = new java.util.HashSet<>();
+        BlockPos p = LocalPather.startNode(world, player).down();
+        while (helpers.contains(p)) { column.add(p.toImmutable()); p = p.down(); }
+        if (column.isEmpty()) return false;
+        mode = Mode.CLEANUP;
+        cleaning = null;
+        only = column;
+        for (BlockPos h : column) cleanupTries.remove(h);
+        info = "Steigt von der Säule herunter";
         return true;
     }
 
@@ -142,7 +167,7 @@ final class Climb {
         return switch (mode) {
             case NONE -> false;
             case WALK_SITE -> walkSite(world, player, walker);
-            case PILLAR -> pillar(world, player, now);
+            case PILLAR -> pillar(world, player, walker, now);
             case CLEANUP -> cleanup(world, player, walker, reach);
         };
     }
@@ -160,7 +185,8 @@ final class Climb {
         return true;
     }
 
-    private boolean pillar(World world, ClientPlayerEntity player, long now) {
+    private boolean pillar(World world, ClientPlayerEntity player, LocalPather walker, long now) {
+        if (walker.isActive()) { walker.step(player); return true; }
         BlockPos feet = player.getBlockPos();
         if (player.isOnGround() && feet.getY() >= targetFeetY) {
             release();
@@ -183,7 +209,17 @@ final class Climb {
             return true;
         }
         if (player.isOnGround()) {
-            base = feet;
+            // Erst genau in die Mitte des Blocks, auf dem er wirklich steht (an einer Kante haengt die Mitte sonst
+            // ueber Luft, und der Block unter ihm haette nichts zum Anklicken).
+            BlockPos cell = LocalPather.startNode(world, player);
+            double dx = player.getX() - (cell.getX() + 0.5), dz = player.getZ() - (cell.getZ() + 0.5);
+            if (dx * dx + dz * dz > 0.04) {
+                walker.setPrecise(true);
+                walker.startTo(world, player, cell, new Vec3d(cell.getX() + 0.5, player.getY(), cell.getZ() + 0.5));
+                if (walker.isFailed()) walker.stop();
+                return true;
+            }
+            base = cell;
             mc.options.jumpKey.setPressed(Aim.settled());
             info = asTarget ? "Setzt den Block unter sich" : "Baut sich hoch";
             return true;
@@ -205,9 +241,13 @@ final class Climb {
         if (cleaning == null) {
             List<BlockPos> left = new ArrayList<>(helpers);
             left.removeIf(h -> cleanupTries.getOrDefault(h, 0) >= MAX_CLEANUP_TRIES);
+            if (only != null) left.retainAll(only);
             if (left.isEmpty()) {
+                if (only != null) { only = null; mode = Mode.NONE; PlacementEngine.releaseAttack(); info = "Unten"; return false; }
                 PlacementEngine.releaseAttack();
                 info = helpers.isEmpty() ? "Hilfsblöcke abgebaut" : helpers.size() + " Hilfsblöcke ließen sich nicht abbauen";
+                if (!helpers.isEmpty()) coconut.builder.BuilderCore.LOG.info("[Climb] Stehen noch: {} (Spieler bei {})", helpers,
+                    player.getBlockPos().toShortString());
                 mode = Mode.NONE;
                 return false;
             }
@@ -228,7 +268,11 @@ final class Climb {
         if (hit.isEmpty()) {
             PlacementEngine.releaseAttack();
             if (cleanupTries.merge(cleaning, 1, Integer::sum) >= MAX_CLEANUP_TRIES) { cleaning = null; return true; }
-            walker.start(world, player, cleaning, reach - 0.5);
+            // Gezielt einen Platz suchen, von dem aus der Block zu sehen ist (nicht nur "in Reichweite").
+            BlockPos spot = viewSpot(world, player, cleaning, reach);
+            walker.setPrecise(spot != null);
+            if (spot != null) walker.startTo(world, player, spot);
+            else walker.start(world, player, cleaning, reach - 0.5);
             if (walker.isFailed()) { walker.stop(); cleanupTries.put(cleaning, MAX_CLEANUP_TRIES); cleaning = null; }
             info = "Geht zu einem Hilfsblock";
             return true;
@@ -239,6 +283,26 @@ final class Climb {
         PlacementEngine.breakTick(cleaning, hit.get().getSide(), Aim.settled());
         info = "Baut Hilfsblöcke ab (" + helpers.size() + " übrig)";
         return true;
+    }
+
+    /** Naechster zu Fuss erreichbarer Standplatz, von dem aus {@code block} sichtbar und in Reichweite ist. */
+    private static BlockPos viewSpot(World world, ClientPlayerEntity player, BlockPos block, double reach) {
+        BlockPos start = LocalPather.startNode(world, player);
+        PathFinder.Flood flood = PathFinder.flood(world, start, 60, 4000);
+        int r = (int) Math.ceil(reach);
+        BlockPos best = null;
+        double bestCost = Double.MAX_VALUE;
+        for (BlockPos c : flood.reachedIn(block.getX() - r, block.getY() - r - 2, block.getZ() - r,
+                block.getX() + r, block.getY() + 1, block.getZ() + r)) {
+            if (c.equals(start)) continue; // von hier ging es ja nicht
+            double cost = flood.cost(c);
+            if (cost >= bestCost) continue;
+            Vec3d eye = PathFinder.standPos(world, c).add(0, 1.62, 0);
+            if (coconut.builder.build.Sight.visibleHit(world, player, eye, block, reach - 0.3).isEmpty()) continue;
+            best = c;
+            bestCost = cost;
+        }
+        return best;
     }
 
     private static void release() {
@@ -253,18 +317,25 @@ final class Climb {
     /** Stelle fuer die Saeule: zu Fuss erreichbar, nah an {@code near}, Saeule frei und ausserhalb des Bauplans. */
     private static BlockPos findSite(World world, ClientPlayerEntity player, int feetY, BlockPos near, Predicate<BlockPos> wanted) {
         BlockPos start = LocalPather.startNode(world, player);
-        if (columnOk(world, start, feetY, wanted)) return start;
+        if (columnOk(world, start, feetY, wanted) && feetY - start.getY() <= 2 && nearEnough(start, near)) return start;
         PathFinder.Flood flood = PathFinder.flood(world, start, 80, 6000);
         BlockPos best = null;
         double bestScore = Double.MAX_VALUE;
         for (BlockPos c : flood.reachedIn(near.getX() - SITE_RADIUS, Math.min(start.getY(), near.getY()) - 6, near.getZ() - SITE_RADIUS,
                 near.getX() + SITE_RADIUS, near.getY(), near.getZ() + SITE_RADIUS)) {
-            if (c.getY() >= feetY || !columnOk(world, c, feetY, wanted)) continue;
+            if (c.getY() >= feetY || !nearEnough(c, near) || !columnOk(world, c, feetY, wanted)) continue;
             double dx = c.getX() - near.getX(), dz = c.getZ() - near.getZ();
-            double score = dx * dx + dz * dz + flood.cost(c) * 0.2;
+            // Hoch gelegene Plaetze (Dach, fertige Ebene) zuerst: jede Stufe Saeule kostet Bloecke und Abbau-Zeit.
+            double score = dx * dx + dz * dz + flood.cost(c) * 0.2 + (feetY - c.getY()) * 6.0;
             if (score < bestScore) { bestScore = score; best = c; }
         }
         return best;
+    }
+
+    /** Oben auf der Saeule muss das Ziel in Reichweite sein: hoechstens 3 Bloecke waagrecht daneben. */
+    private static boolean nearEnough(BlockPos site, BlockPos near) {
+        int dx = site.getX() - near.getX(), dz = site.getZ() - near.getZ();
+        return dx * dx + dz * dz <= 9;
     }
 
     private static boolean columnOk(World world, BlockPos feet, int feetY, Predicate<BlockPos> wanted) {
@@ -281,9 +352,11 @@ final class Climb {
         return s.isAir() || (s.isReplaceable() && s.getFluidState().isEmpty());
     }
 
-    static Item helperItem(ClientPlayerEntity player) {
+    /** Ein Hilfsblock, von dem er mehr hat, als der Bau noch braucht ({@code spare}). */
+    static Item helperItem(ClientPlayerEntity player, Predicate<Item> spare) {
         var inv = player.getInventory();
         for (Item item : HELPER_ITEMS) {
+            if (!spare.test(item)) continue;
             for (int i = 0; i < inv.getMainStacks().size(); i++) if (inv.getStack(i).isOf(item)) return item;
         }
         return null;

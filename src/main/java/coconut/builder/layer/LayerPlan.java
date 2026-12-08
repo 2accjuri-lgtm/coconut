@@ -66,29 +66,70 @@ final class LayerPlan {
         }
 
         /**
-         * Reihenfolge festlegen: Reihen entlang der laengeren Seite, in Schlangenlinien, ab der Ecke beim Spieler.
-         * Offene Felder werden in diese Reihenfolge gebracht.
+         * Reihenfolge festlegen: ein zusammenhaengender Weg durch die Flaeche, beginnend beim Feld, das dem Spieler am
+         * naechsten ist. Von jedem Feld geht es zum Nachbarn mit den wenigsten noch freien Nachbarn (am Rand entlang),
+         * bei Gleichstand geradeaus - so laeuft er bei einer Wand rundherum und bei einem Boden in einer Spirale, statt
+         * zwischen gegenueberliegenden Seiten hin und her. Nur in einer Sackgasse springt er zum naechsten freien Feld.
          */
         void orderFrom(double px, double pz) {
-            boolean alongX = maxX - minX >= maxZ - minZ;
-            boolean rowsFromHigh = alongX ? pz > (minZ + maxZ) / 2.0 : px > (minX + maxX) / 2.0;
-            boolean firstBackward = alongX ? px > (minX + maxX) / 2.0 : pz > (minZ + maxZ) / 2.0;
-            List<BlockPos> sorted = new ArrayList<>(cells);
-            sorted.sort(Comparator.comparingInt((BlockPos p) -> {
-                int row = alongX ? p.getZ() : p.getX();
-                return rowsFromHigh ? -row : row;
-            }).thenComparingInt(p -> {
-                int row = alongX ? p.getZ() : p.getX();
-                int rowIndex = Math.abs(row - (rowsFromHigh ? (alongX ? maxZ : maxX) : (alongX ? minZ : minX)));
-                int along = alongX ? p.getX() : p.getZ();
-                boolean backward = (rowIndex % 2 == 1) != firstBackward;
-                return backward ? -along : along;
-            }));
-            order = Collections.unmodifiableList(sorted);
+            Set<BlockPos> all = new java.util.HashSet<>(cells);
+            Set<BlockPos> seen = new java.util.HashSet<>();
+            List<BlockPos> out = new ArrayList<>(cells.size());
+            BlockPos cur = null;
+            double best = Double.MAX_VALUE;
+            for (BlockPos p : cells) {
+                double dx = p.getX() + 0.5 - px, dz = p.getZ() + 0.5 - pz;
+                double d = dx * dx + dz * dz + freeAround(p, all, seen) * 0.01; // gleich nah: lieber eine Ecke
+                if (d < best) { best = d; cur = p; }
+            }
+            net.minecraft.util.math.Direction dir = maxX - minX >= maxZ - minZ
+                ? net.minecraft.util.math.Direction.EAST : net.minecraft.util.math.Direction.SOUTH;
+            while (cur != null) {
+                out.add(cur);
+                seen.add(cur);
+                BlockPos next = null;
+                int nextScore = Integer.MAX_VALUE;
+                net.minecraft.util.math.Direction nextDir = dir;
+                for (net.minecraft.util.math.Direction d : new net.minecraft.util.math.Direction[] {
+                        dir, dir.rotateYCounterclockwise(), dir.rotateYClockwise(), dir.getOpposite()}) {
+                    BlockPos n = cur.offset(d);
+                    if (!all.contains(n) || seen.contains(n)) continue;
+                    int score = freeAround(n, all, seen) * 2 + (d == dir ? 0 : 1);
+                    if (score < nextScore) { nextScore = score; next = n; nextDir = d; }
+                }
+                if (next == null) next = nearestUnseen(cur, all, seen);
+                else dir = nextDir;
+                cur = next;
+            }
+            order = Collections.unmodifiableList(out);
             List<BlockPos> stillOpen = new ArrayList<>();
-            for (BlockPos p : sorted) if (open.contains(p)) stillOpen.add(p);
+            for (BlockPos p : out) if (open.contains(p)) stillOpen.add(p);
             open.clear();
             open.addAll(stillOpen);
+        }
+
+        private static int freeAround(BlockPos p, Set<BlockPos> all, Set<BlockPos> seen) {
+            int n = 0;
+            for (BlockPos q : new BlockPos[] {p.north(), p.south(), p.east(), p.west()}) if (all.contains(q) && !seen.contains(q)) n++;
+            return n;
+        }
+
+        /** Sackgasse: naechstes noch freies Feld ueber die Flaeche hinweg (Breitensuche). */
+        private static BlockPos nearestUnseen(BlockPos from, Set<BlockPos> all, Set<BlockPos> seen) {
+            if (seen.size() >= all.size()) return null;
+            ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+            Set<BlockPos> visited = new java.util.HashSet<>();
+            queue.add(from);
+            visited.add(from);
+            while (!queue.isEmpty()) {
+                BlockPos p = queue.poll();
+                if (!seen.contains(p)) return p;
+                for (BlockPos q : new BlockPos[] {p.north(), p.south(), p.east(), p.west()}) {
+                    if (all.contains(q) && visited.add(q)) queue.add(q);
+                }
+            }
+            for (BlockPos p : all) if (!seen.contains(p)) return p; // sollte nicht vorkommen (Flaeche haengt zusammen)
+            return null;
         }
 
         String label() {

@@ -880,7 +880,17 @@ public final class Builder {
             // Team: kommt jemand dazu oder geht, mit dem neuen eigenen Streifen neu beginnen (alle 5 s pruefen).
             if (teamKey == null || (++layeredTicks % 100 == 0 && !BuilderConfig.get().team.isEmpty()
                 && !coconut.builder.team.Team.key().equals(teamKey))) { start(); return; }
-            layered.tick();
+            try {
+                layered.tick();
+            } catch (RuntimeException e) {
+                // Ein Fehler im Builder darf nie das Spiel abstuerzen lassen: anhalten und melden.
+                coconut.builder.BuilderCore.LOG.error("[LayerBuilder] Fehler, angehalten", e);
+                layered.stop();
+                PlacementEngine.releaseAttack();
+                ClientPlayerEntity pl = MinecraftClient.getInstance().player;
+                if (pl != null) pl.sendMessage(net.minecraft.text.Text.literal("§6[Auto Builder] §cFehler – angehalten: §f"
+                    + e.getClass().getSimpleName()), false);
+            }
             if (!layered.isRunning()) running = false;
             return;
         }
