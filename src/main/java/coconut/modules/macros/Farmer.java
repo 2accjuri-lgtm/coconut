@@ -586,6 +586,8 @@ public class Farmer extends Module {
     private final KitRun shopRun = new KitRun(this::shopSay, line -> {}, Coconut.FOLDER.resolve("market").resolve("gui"));
     private int shopCooldown;
     private final Map<String, Integer> needCooldown = new HashMap<>();
+    /** Totem-Nachkaeufe hintereinander ohne Erfolg (meist kein Geld): die Pause dazwischen waechst. */
+    private int totemFails;
     /** Welche Waren beim laufenden Einkauf dran sind. */
     private final Set<String> shopWares = new HashSet<>();
 
@@ -691,6 +693,7 @@ public class Farmer extends Module {
         noFoodTold = false;
         shopCooldown = 0;
         needCooldown.clear();
+        totemFails = 0;
         dropTrash = false;
         dropAim = 0;
         repairSwapSlot = -1;
@@ -1886,17 +1889,18 @@ public class Farmer extends Module {
                 return;
             }
         }
-        if (waitForTotem()) return;
+        // Essen vor dem Warten aufs Totem: wer ohne Totem stehen bleibt, darf dabei nicht verhungern
         if (mc.player.getHungerManager().getFoodLevel() <= EAT_AT && mc.player.isOnGround()) {
             if (findFood() >= 0) {
                 startEating();
                 return;
             }
-            if (!noFoodTold && !buyInShop.get()) {
+            if (!noFoodTold && !shopFoodEnabled()) {
                 noFoodTold = true;
                 warning("Kein Essen dabei.");
             }
         }
+        if (waitForTotem()) return;
 
         // Keine Schaufel: nicht farmen (auch kein /rtp) - stehen bleiben, bis der Kauf im /ah klappt
         if ((buyInShop.get() || ancient) && bestShovel() < 0 && !mc.player.isTouchingWater()) {
@@ -3523,7 +3527,12 @@ public class Farmer extends Module {
 
     /** Hungrig und kein Essen mehr dabei? */
     private boolean shopFoodNeeded() {
-        return buyInShop.get() && findFood() < 0;
+        return shopFoodEnabled() && findFood() < 0;
+    }
+
+    /** Ancient Farmer kauft Essen immer nach (wie Schaufel und Totems) - sonst verhungert er beim Debris-Farmen. */
+    private boolean shopFoodEnabled() {
+        return buyInShop.get() || ancient;
     }
 
     /** Schaufel mit Reparatur muss repariert werden, aber keine Flaschen dabei? */
@@ -3681,9 +3690,17 @@ public class Farmer extends Module {
                 "reserve", reserve, "offhand", mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)));
             if (reserve < totemRefillThreshold()) failed.add("totem");
         }
-        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : w.equals("totem") && ancient ? TOTEM_RETRY : SHOP_RETRY);
+        // Totems: klappt es mehrmals nicht (kein Geld), nicht alle 30 s den Shop aufmachen - Pause verdoppeln bis 4 min
+        int totemRetry = TOTEM_RETRY;
+        if (shopWares.contains("totem")) {
+            if (failed.contains("totem")) totemFails++;
+            else totemFails = 0;
+            totemRetry = TOTEM_RETRY << Math.min(3, Math.max(0, totemFails - 1));
+        }
+        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : w.equals("totem") && ancient ? totemRetry : SHOP_RETRY);
         if (failed.contains("shovel")) info("Keine passende " + kind().toolName() + " gekauft - neuer Versuch in %d s.", SHOVEL_RETRY / 20);
-        else if (failed.contains("totem") && ancient) info("Totem-Vorrat noch zu niedrig - neuer Versuch in %d s.", TOTEM_RETRY / 20);
+        else if (failed.contains("totem") && ancient && totemFails >= 3) warning("Totems lassen sich seit %d Versuchen nicht kaufen (Geld?) - neuer Versuch in %d s.", totemFails, totemRetry / 20);
+        else if (failed.contains("totem") && ancient) info("Totem-Vorrat noch zu niedrig - neuer Versuch in %d s.", totemRetry / 20);
         else if (!failed.isEmpty()) info("Nachkauf hat nicht ganz geklappt - neuer Versuch in 2 min.");
         lastSandCount = countFarm();
         freshSand();

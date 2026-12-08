@@ -67,9 +67,21 @@ public final class KitRun {
     private static final int MAX_AH_PAGES = 3;
     private static final int BREAK_TIMEOUT = 200;
     private static final int PICKUP_TIMEOUT = 160;
+    /** Menue offen, aber es wird nie ruhig (Anzeigen, die sich staendig aendern): nach so vielen Ticks trotzdem lesen. */
+    private static final int CHURN_TICKS = 40;
+    /** So lange (10 s) darf ein offenes Menue ohne jeden Schritt bleiben - danach weiter wie bei einer Zeitueberschreitung. */
+    private static final int STALL_TICKS = 200;
 
-    private static final Pattern SHOP_PRICE = Pattern.compile("^Kaufpreis:\\s*(\\$?\\s*[\\d.,]+\\s*[kKmMbB]?)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern BUY_TOTAL = Pattern.compile("^Kaufen\\s*\\((\\$?\\s*[\\d.,]+\\s*[kKmMbB]?)\\)", Pattern.CASE_INSENSITIVE);
+    // Die Menue-Texte folgen der Spielsprache (Deutsch "Kaufen ($400)" / "Menge: 1", Schweizerdeutsch
+    // "Chaufe ($400)" / "Mängi: 1", Englisch "Buy ..."): darum nicht an einem Wort festmachen.
+    private static final Pattern SHOP_PRICE = Pattern.compile("^(?!.*(?:verkauf|verchauf|sell))[\\p{L} ]*?(?:preis|priis|price)\\s*:\\s*(\\$?\\s*[\\d.,]+\\s*[kKmMbB]?)",
+        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern BUY_TOTAL = Pattern.compile("^\\p{L}+\\s*\\((\\$\\s*[\\d.,]+\\s*[kKmMbB]?)\\)", Pattern.CASE_INSENSITIVE);
+    /** Eingestellte Menge im Lore des Kaufen-Knopfs ("Menge: 2", "Mängi: 2", "Amount: 2"). */
+    private static final Pattern BUY_QTY = Pattern.compile("^(?:menge|m[äa]ngi|m[äa]ng[äe]|anzahl|amount|quantity)\\s*:\\s*(\\d+)",
+        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    /** Der Shop sagt selbst, dass das Geld nicht reicht ("Nicht genug Geld.", "Nöd gnueg Gäld", "Not enough money"). */
+    private static final Pattern NO_MONEY = Pattern.compile("(?:genug|gnueg|gnue|enough)\\s+(?:geld|gäld|money)", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     private enum Phase {
         IDLE,
@@ -164,6 +176,8 @@ public final class KitRun {
     private Screen awaitingReplacementOf;
     private int signature;
     private int stable;
+    private int seen;
+    private int stall;
     private int wait;
     private int timeout;
     private int clicks;
@@ -192,6 +206,9 @@ public final class KitRun {
     private int pendingQty = 1;
     private double sigTotal;
     private int sigCount;
+    private int sigLabel;
+    /** Hoechstmenge, ueber die der Shop nicht hinausgeht (Geld/Grenze): ein "+"-Klick hat die Menge-Zeile nicht erhoeht. */
+    private int qtyCap = Integer.MAX_VALUE;
     /** Die Mengenknoepfe wirken nicht: pro Klick auf Kaufen kommt nur {@code perClick} an - dann einfach so oft klicken. */
     private boolean justClosed;
     private boolean qtyBroken;
@@ -414,21 +431,34 @@ public final class KitRun {
             timedOut(mc);
             return;
         }
+        // Ein offenes Menue, in dem nichts weitergeht: nie ewig davor stehen bleiben
+        if (++stall > STALL_TICKS) {
+            record(handled);
+            note.accept("Menue hing " + STALL_TICKS / 20 + " s ohne Fortschritt (" + phase + ").");
+            closeAny(mc);
+            stall = 0;
+            timedOut(mc);
+            return;
+        }
         if (handled != screen) {
             screen = handled;
             awaitingReplacementOf = null;
             signature = 0;
             stable = 0;
+            seen = 0;
             wait = plan.clickDelayTicks() + random.nextInt(Math.max(1, plan.clickDelayTicks() / 2 + 1));
             return;
         }
         int now = ItemRecognizer.menu(handled).hashCode();
-        if (now != signature) {
+        // Aendert sich das Menue staendig (Animation, Countdown im Lore), wird es nach CHURN_TICKS trotzdem gelesen
+        boolean churning = ++seen >= CHURN_TICKS;
+        if (now != signature && !churning) {
             signature = now;
             stable = 0;
             return;
         }
-        if (++stable < STABLE_TICKS || --wait > 0) return;
+        if (!churning && ++stable < STABLE_TICKS || --wait > 0) return;
+        stall = 0;
 
         switch (phase) {
             case SHOP_OPEN -> shopMain(mc, handled);
@@ -521,6 +551,7 @@ public final class KitRun {
         }
         Slot back = findButton(handled, "zurück");
         if (back == null) back = findButton(handled, "zurueck");
+        if (back == null) back = findButton(handled, "zrugg");
         if (back != null) {
             phase = Phase.SHOP_OPEN;
             click(mc, handled, back, 0);
@@ -548,7 +579,10 @@ public final class KitRun {
                 }
             }
             ShopItem item = catalog.get(n.shopKey);
-            if (item == null) continue;
+            if (item == null) {
+                say.accept(n.name + ": nicht im Shop-Katalog (" + catalog.size() + " Items gelesen)" + orAh());
+                continue;
+            }
             if (item.price() > n.maxUnit) {
                 say.accept(String.format(Locale.ROOT, "%s: Shop %s/Stk ueber dem Hoechstpreis %s%s", n.name,
                     Money.format(item.price()), Money.format(n.maxUnit), orAh()));
@@ -587,6 +621,7 @@ public final class KitRun {
         clickedQty = false;
         qtyBroken = false;
         assumedQty = 1;
+        qtyCap = Integer.MAX_VALUE;
         phase = Phase.SHOP_BUY;
         click(mc, handled, slot, 0);
     }
@@ -613,17 +648,45 @@ public final class KitRun {
         }
 
         int shown = centerCount(handled);
+        // Steht die Menge am Kaufen-Knopf ("Menge: 2"), gilt die - die Mitte zeigt bei Totems & Co. immer 1
+        int label = buyQty(buy);
         if (clickedQty) {
             clickedQty = false;
-            if (!noFeedback && total == sigTotal && shown == sigCount) {
+            if (label > 0) {
+                // "+" geklickt, Menge blieb gleich: der Shop laesst nicht mehr zu (Geld, Grenze) - nicht blind weiterzaehlen
+                if (label == sigLabel && pendingQty > label) {
+                    qtyCap = label;
+                    note.accept("Shop laesst hoechstens " + label + " zu.");
+                }
+            } else if (!noFeedback && total == sigTotal && shown == sigCount) {
                 noFeedback = true;
                 assumedQty = pendingQty;
                 note.accept("Kaufen-Menue zeigt die Menge nicht an - rechne selbst mit.");
             }
         }
         int fromLabel = (int) Math.round(total / item.price());
-        int amount = qtyBroken ? perClick : noFeedback ? assumedQty : Math.max(fromLabel, shown);
-        int target = Math.min(need.missing, 64);
+        int amount = qtyBroken ? perClick : label > 0 ? label : noFeedback ? assumedQty : Math.max(fromLabel, shown);
+        int target = Math.min(Math.min(need.missing, 64), qtyCap);
+        // Was nicht stapelt (Totems), braucht pro Stueck einen freien Platz - mehr kaeme nicht an oder fiele auf den Boden
+        if (!need.sample.isEmpty() && need.sample.getMaxCount() == 1) {
+            int free = freeSlots(mc);
+            if (free <= 0) {
+                say.accept(need.name + ": kein freier Platz im Inventar" + orAh());
+                closeAny(mc);
+                nextShopNeed(mc);
+                return;
+            }
+            target = Math.min(target, free);
+        }
+
+        // Der Shop sagt selbst, dass das Geld nicht reicht: nicht klicken (es kaeme ohnehin nichts an)
+        if (moneyShort(handled, buy)) {
+            record(handled);
+            say.accept(need.name + ": laut Shop nicht genug Geld" + orAh());
+            closeAny(mc);
+            nextShopNeed(mc);
+            return;
+        }
         if (!qtyBroken && amount != target) {
             if (++clicks > MAX_AMOUNT_CLICKS) {
                 say.accept(need.name + ": Menge laesst sich nicht einstellen" + orAh());
@@ -652,13 +715,14 @@ public final class KitRun {
                 case "-10" -> Math.max(1, amount - 10);
                 default -> Math.max(1, amount - 1);
             };
-            if (noFeedback) {
+            if (noFeedback && label <= 0) {
                 assumedQty = next;
             } else {
                 clickedQty = true;
                 pendingQty = next;
                 sigTotal = total;
                 sigCount = shown;
+                sigLabel = label;
             }
             reread(Phase.SHOP_BUY);
             clickRaw(mc, handled, button);
@@ -691,6 +755,36 @@ public final class KitRun {
         phase = Phase.SHOP_BOUGHT;
         timeout = ARRIVAL_TIMEOUT;
         clickRaw(mc, handled, buy);
+    }
+
+    /** Freie Plaetze im Hauptinventar (ohne Ruestung und Nebenhand). */
+    private static int freeSlots(MinecraftClient mc) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (mc.player.getInventory().getStack(i).isEmpty()) n++;
+        return n;
+    }
+
+    /** Menge aus dem Lore des Kaufen-Knopfs ("Menge: 2"); -1, wenn dort keine steht. */
+    private static int buyQty(Slot buy) {
+        for (String line : snapshot(buy).lore()) {
+            Matcher m = BUY_QTY.matcher(line.trim());
+            if (m.find()) return Integer.parseInt(m.group(1));
+        }
+        return -1;
+    }
+
+    /**
+     * Sagt der Kaufen-Knopf (Name oder Lore) oder der Name eines anderen Knopfs, dass das Geld nicht reicht? Das Lore
+     * anderer Knoepfe zaehlt nicht: "Inventar füllen" schreibt "Nicht genug Geld.", sobald das volle Inventar zu teuer
+     * waere - die eingestellte Menge kann trotzdem bezahlbar sein.
+     */
+    private static boolean moneyShort(HandledScreen<?> handled, Slot buy) {
+        for (String line : snapshot(buy).lore()) if (NO_MONEY.matcher(line).find()) return true;
+        for (Slot slot : handled.getScreenHandler().slots) {
+            if (slot.inventory instanceof PlayerInventory || slot.getStack().isEmpty()) continue;
+            if (NO_MONEY.matcher(ItemRecognizer.plain(slot.getStack().getName())).find()) return true;
+        }
+        return false;
     }
 
     /** Stueckzahl der Ware in der Mitte des Kaufen-Menues (zeigt manchmal die gewaehlte Menge). */
@@ -1170,6 +1264,7 @@ public final class KitRun {
         screen = null;
         awaitingReplacementOf = null;
         timeout = MENU_TIMEOUT;
+        stall = 0;
         pendingCommand = command;
         pendingDelay = 0;
         if (mc.currentScreen instanceof HandledScreen<?>) {
@@ -1196,12 +1291,14 @@ public final class KitRun {
         screen = null;
         awaitingReplacementOf = null;
         timeout = MENU_TIMEOUT;
+        stall = 0;
     }
 
     private void click(MinecraftClient mc, HandledScreen<?> handled, Slot slot, int button) {
         screen = null;
         awaitingReplacementOf = handled;
         timeout = MENU_TIMEOUT;
+        stall = 0;
         mc.interactionManager.clickSlot(handled.getScreenHandler().syncId, slot.id, button, SlotActionType.PICKUP, mc.player);
     }
 
