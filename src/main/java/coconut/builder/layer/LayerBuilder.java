@@ -96,6 +96,13 @@ public final class LayerBuilder {
     private final Map<BlockPos, Integer> walks = new HashMap<>();
     /** Saeulen je Feld - nach zweien ohne Erfolg wird das Feld nicht mehr ueber eine Saeule versucht. */
     private final Map<BlockPos, Integer> climbs = new HashMap<>();
+    /** Felder, fuer die er schon einmal vom Bau heruntergestiegen ist. */
+    private final Set<BlockPos> descents = new HashSet<>();
+    private final Set<BlockPos> tidiedFor = new HashSet<>();
+    /** Abschluss: 0 = Hilfsbloecke von oben abbauen, 1 = herunter, 2 = Rest abbauen, 3 = fertig. */
+    private int finishStage;
+    /** Hoechste Ebene, die schon dran war - beim Schritt darueber werden alte Hilfsbloecke abgebaut. */
+    private int topLayerY;
     /** Ausgelassene Felder und warum. */
     private final Map<BlockPos, String> skipped = new LinkedHashMap<>();
     /** Items, fuer die es keinen Nachschub gibt (Kisten leer oder keine erreichbar). */
@@ -125,11 +132,12 @@ public final class LayerBuilder {
             toY = baseY + to - 1;
             if (onlyY > plan.maxY()) return "Die Schematic hat nur " + (plan.maxY() - baseY + 1) + " Ebenen";
         }
-        fails.clear(); cooldown.clear(); walks.clear(); climbs.clear(); skipped.clear(); exhausted.clear();
+        fails.clear(); cooldown.clear(); walks.clear(); climbs.clear(); descents.clear(); tidiedFor.clear(); skipped.clear(); exhausted.clear();
         climb.forgetHelpers();
         budget.clear();
         retryPass = 0;
         layerY = Integer.MIN_VALUE;
+        topLayerY = Integer.MIN_VALUE;
         region = null;
         restockCooldownUntil = 0;
         eta.reset();
@@ -210,10 +218,10 @@ public final class LayerBuilder {
             boolean more = climb.tick(world, player, walker, reach, ticks);
             info = climb.info();
             if (!more) BuilderCore.LOG.info("[LayerBuilder] Klettern/Abbau beendet: {}", info);
-            if (!more && finishing) finish(world);
+            if (!more && finishing) advanceFinish(world, player);
             return;
         }
-        if (finishing) { finish(world); return; }
+        if (finishing) { advanceFinish(world, player); return; }
         if (walker.isActive()) {
             if ((ticks & 1) == 0 && walkGoal != null && player.isOnGround() && doableNow(world, player, walkGoal)) {
                 walker.stop();
@@ -225,9 +233,23 @@ public final class LayerBuilder {
         }
         if (ticks % BUDGET_EVERY == 0) recomputeBudget(player);
         if (!chooseLayer()) { startFinish(world); return; }
+        if (layerY > topLayerY) {
+            boolean first = topLayerY == Integer.MIN_VALUE;
+            topLayerY = layerY;
+            // Neue, hoehere Ebene: Hilfsbloecke darunter jetzt abbauen, solange sie noch zu erreichen sind.
+            if (!first && climb.startTidy(world, player, layerY - 1)) {
+                clearTarget();
+                BuilderCore.LOG.info("[LayerBuilder] Ebene {}: baut alte Hilfsblöcke ab ({})", layerNo(layerY), climb.info());
+                return;
+            }
+        }
         if (target != null && (!isOpen(target) || ticks - targetSince > TARGET_TIMEOUT)) {
             if (isOpen(target)) fail(target, "kam nicht zustande");
             clearTarget();
+        }
+        if (target == null && climb.startLeavePillar(world, player)) {
+            BuilderCore.LOG.info("[LayerBuilder] Von der Säule herunter – baut sie ab, bevor sie zugebaut wird");
+            return;
         }
         if (target == null && !pick(world, player, reach)) { fallGuard(player); return; }
         work(world, player, reach);
@@ -395,6 +417,7 @@ public final class LayerBuilder {
         if (w > MAX_WALKS) {
             walks.remove(goal);
             if (high && tryClimb(world, player, goal)) return;
+            if (tryDescend(world, player, goal, feetY)) return;
             fail(goal, "von keinem Platz aus erreichbar");
             stranded(world, player);
             return;
@@ -431,6 +454,7 @@ public final class LayerBuilder {
         if (walker.isFailed()) {
             walker.stop();
             if (high && tryClimb(world, player, goal)) return;
+            if (tryDescend(world, player, goal, feetY)) return;
             fail(goal, "kein Weg dorthin");
             stranded(world, player);
             return;
@@ -470,6 +494,27 @@ public final class LayerBuilder {
         climbs.merge(goal, 1, Integer::sum);
         info = climb.info().isEmpty() ? "Baut sich hoch" : climb.info();
         BuilderCore.LOG.info("[LayerBuilder] Zu hoch für Ebene {} – Säule für {}", layerNo(goal.getY()), goal.toShortString());
+        return true;
+    }
+
+    /**
+     * Liegt das Feld tiefer und kommt er von hier oben nicht mehr hinunter (Schornstein, Dach, Wandkrone): Stufen
+     * hinunter bauen - je Feld einmal.
+     */
+    private boolean tryDescend(ClientWorld world, ClientPlayerEntity player, BlockPos goal, int feetY) {
+        if (goal.getY() + 1 >= feetY || climb.onHelper(world, player) || descents.contains(goal)) return false;
+        if (!StepDown.stuckAbove(world, player, goal.getY() + 1)) return false;
+        // Erst die Hilfsbloecke hier oben abbauen (Saeulen auf dem Dach) - von unten kommt er nicht mehr an sie heran.
+        if (tidiedFor.add(goal) && climb.startTidy(world, player, goal.getY() + 1, Integer.MAX_VALUE)) {
+            BuilderCore.LOG.info("[LayerBuilder] Vor dem Abstieg: baut die Hilfsblöcke hier oben ab");
+            walks.remove(goal);
+            return true;
+        }
+        descents.add(goal);
+        if (!climb.startStepDown(world, player, goal.getY() + 1, p -> plan.want(p) != null, this::spare, ticks)) return false;
+        walks.remove(goal);
+        info = climb.info();
+        BuilderCore.LOG.info("[LayerBuilder] Kommt von oben nicht zu {} – steigt über Stufen hinunter", goal.toShortString());
         return true;
     }
 
@@ -678,6 +723,7 @@ public final class LayerBuilder {
         targetSince = ticks;
         clicks = 0;
         invalid = 0;
+        poseWait = 0; // der Plan kommt oft schon aus der Auswahl - der Zaehler muss trotzdem je Feld neu beginnen
         walkGoal = null;
         if (j != Job.PLACE) placePlan = null;
     }
@@ -782,12 +828,36 @@ public final class LayerBuilder {
             cooldown.clear();
             walks.clear();
             climbs.clear();
+            descents.clear();
+            tidiedFor.clear();
             BuilderCore.LOG.info("[LayerBuilder] Zweiter Durchgang für {} ausgelassene Felder", n);
             return;
         }
         finishing = true;
+        finishStage = 0;
         clearTarget();
-        if (climb.startCleanup(world)) return;
+        advanceFinish(world, MinecraftClient.getInstance().player);
+    }
+
+    /** Abschluss Schritt fuer Schritt: erst vom Bau herunter (steht er oben fest), dann Hilfsbloecke abbauen. */
+    private void advanceFinish(ClientWorld world, ClientPlayerEntity player) {
+        if (finishStage == 0) {
+            finishStage = 1;
+            // Erst abbauen, was von oben zu erreichen ist (Saeulen auf dem Dach), dann hinunter, dann den Rest.
+            if (climb.startCleanup(world)) return;
+        }
+        if (finishStage == 1) {
+            finishStage = 2;
+            if (player != null && climb.startStepDown(world, player, plan.minY() + 1, p -> plan.want(p) != null,
+                    item -> true, ticks)) {
+                BuilderCore.LOG.info("[LayerBuilder] Fertig gebaut, steht oben auf dem Bau – steigt hinunter");
+                return;
+            }
+        }
+        if (finishStage == 2) {
+            finishStage = 3;
+            if (climb.startCleanup(world)) return;
+        }
         finish(world);
     }
 
