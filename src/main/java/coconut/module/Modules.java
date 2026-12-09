@@ -88,6 +88,7 @@ public class Modules {
         register(new coconut.modules.player.HotbarRefill());
         register(new coconut.modules.player.AutoTrident());
         register(new coconut.modules.player.NameProtect());
+        register(new coconut.modules.player.ProxyModule());
 
         // --- Macros
         register(new coconut.modules.combat.AutoInvsee());

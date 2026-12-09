@@ -11,6 +11,7 @@
     "ClientChunkManagerAccessor",
     "ClientChunkMapAccessor",
     "ClientConnectionMixin",
+    "ClientConnectionProxyMixin",
     "ClientPlayNetworkHandlerMixin",
     "ClientWorldMixin",
     "ClientPlayerEntityAccessor",
