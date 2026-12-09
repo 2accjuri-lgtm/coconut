@@ -78,6 +78,14 @@ class ProxyTest {
         assertEquals(2, again.assignedCount());
         again.release("uuid-a");
         assertEquals("1.1.1.1:1", again.assign("uuid-c", "Cleo").key());
+        // Account ohne Proxy: bekommt keinen, belegt keinen, bleibt so
+        again.setDirect("uuid-main", "Haupt", true);
+        assertTrue(again.isDirect("uuid-main"));
+        assertNull(again.assign("uuid-main", "Haupt"));
+        assertTrue(again.isDirect("uuid-main"));
+        assertEquals(2, again.assignedCount());
+        again.setDirect("uuid-main", "Haupt", false);
+        assertFalse(again.isDirect("uuid-main"));
         again.add(ProxyEntry.parse("3.3.3.3:3"));
         again.add(ProxyEntry.parse("3.3.3.3:3"));
         assertEquals(3, again.list().size());

@@ -51,6 +51,10 @@ public final class ProxyConnect {
         if (!active() || address.isLoopbackAddress() || address.isAnyLocalAddress()) return bootstrap.connect(address, port);
         Session session = MinecraftClient.getInstance().getSession();
         String name = session == null ? "?" : session.getUsername();
+        if (store().isDirect(account(session))) {
+            LOG.info("{} verbindet ohne Proxy (so eingestellt)", name);
+            return bootstrap.connect(address, port);
+        }
         ProxyEntry proxy;
         try {
             proxy = store().assign(account(session), name);

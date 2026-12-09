@@ -24,6 +24,8 @@ public final class ProxyStore {
     public static final String LIST_FILE = "proxies.txt";
     public static final String ASSIGN_FILE = "proxy-zuordnung.txt";
     private static final String LOCK_FILE = "proxy.lock";
+    /** Zuordnung "ohne Proxy": dieser Account verbindet direkt. */
+    public static final String DIRECT = "direkt";
 
     private static final String HEADER = """
         # Coconut Proxy-Liste (SOCKS5) - ein Proxy pro Zeile:
@@ -116,6 +118,22 @@ public final class ProxyStore {
         return n;
     }
 
+    /** Verbindet dieser Account ohne Proxy? */
+    public boolean isDirect(String account) {
+        return DIRECT.equals(assigned(account));
+    }
+
+    /** Account ohne Proxy verbinden lassen ({@code true}) bzw. wieder automatisch einen geben ({@code false}). */
+    public synchronized void setDirect(String account, String name, boolean direct) throws IOException {
+        Files.createDirectories(dir);
+        try (FileLock ignored = lock()) {
+            Map<String, String[]> map = readAssign();
+            if (direct) map.put(account, new String[] {DIRECT, name == null ? "" : name});
+            else map.remove(account);
+            writeAssign(map);
+        }
+    }
+
     /** Zuordnung dieses Accounts loesen - beim naechsten Verbinden bekommt er den naechsten freien Proxy. */
     public synchronized void release(String account) throws IOException {
         Files.createDirectories(dir);
@@ -135,8 +153,9 @@ public final class ProxyStore {
     static String pick(Map<String, String[]> map, List<ProxyEntry> proxies, String account, String name) {
         Set<String> keys = new HashSet<>();
         for (ProxyEntry e : proxies) keys.add(e.key());
-        map.values().removeIf(a -> !keys.contains(a[0]));
+        map.values().removeIf(a -> !DIRECT.equals(a[0]) && !keys.contains(a[0]));
         String[] mine = map.get(account);
+        if (mine != null && DIRECT.equals(mine[0])) return null;
         if (mine != null) {
             if (name != null && !name.equals(mine[1])) map.put(account, new String[] {mine[0], name});
             return mine[0];

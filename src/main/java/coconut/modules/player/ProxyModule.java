@@ -47,10 +47,11 @@ public class ProxyModule extends Module {
 
     final Setting<String> mine = sgGeneral.add(new ActionSetting.Builder()
         .name("this-account")
-        .description("Welcher Proxy zu diesem Account gehört. Klick löst die Zuordnung - beim nächsten Verbinden kommt der nächste freie Proxy.")
+        .description("Welcher Proxy zu diesem Account gehört. Links: diesen Account mit oder ohne Proxy verbinden lassen (gilt dauerhaft für diesen Account). Rechts: anderen Proxy nehmen.")
         .summary(this::mineSummary)
-        .action(this::releaseMine)
-        .hint("Klick: Zuordnung lösen")
+        .action(this::toggleDirect)
+        .rightAction(this::releaseMine)
+        .hint("Links: mit/ohne Proxy, Rechts: anderen Proxy")
         .build());
 
     public ProxyModule() {
@@ -77,7 +78,8 @@ public class ProxyModule extends Module {
     private String mineSummary() {
         var session = MinecraftClient.getInstance().getSession();
         String key = ProxyConnect.store().assigned(ProxyConnect.account(session));
-        return key == null ? "noch keiner" : key;
+        if (ProxyStore.DIRECT.equals(key)) return "ohne Proxy";
+        return key == null ? "mit Proxy (bekommt beim Verbinden einen)" : key;
     }
 
     private void openList() {
@@ -114,8 +116,24 @@ public class ProxyModule extends Module {
         else info("%d Proxy(s) hinzugefügt.", ok);
     }
 
+    private void toggleDirect() {
+        var session = MinecraftClient.getInstance().getSession();
+        String account = ProxyConnect.account(session);
+        boolean direct = !ProxyConnect.store().isDirect(account);
+        try {
+            ProxyConnect.store().setDirect(account, session.getUsername(), direct);
+            info(direct ? "%s verbindet ab jetzt ohne Proxy." : "%s bekommt beim nächsten Verbinden wieder einen Proxy.", session.getUsername());
+        } catch (IOException e) {
+            error("Nicht speicherbar: %s", e.getMessage());
+        }
+    }
+
     private void releaseMine() {
         var session = MinecraftClient.getInstance().getSession();
+        if (ProxyConnect.store().isDirect(ProxyConnect.account(session))) {
+            info("%s verbindet ohne Proxy – Linksklick schaltet den Proxy wieder an.", session.getUsername());
+            return;
+        }
         try {
             ProxyConnect.store().release(ProxyConnect.account(session));
             info("Zuordnung gelöst – beim nächsten Verbinden bekommt %s den nächsten freien Proxy.", session.getUsername());
