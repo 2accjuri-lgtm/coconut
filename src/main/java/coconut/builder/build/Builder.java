@@ -1050,10 +1050,9 @@ public final class Builder {
         }
         // Abbau: Werkzeug muss repariert werden, aber keine Flaschen mehr da - im /shop nachkaufen
         if (cfg.autoMend && mining && ticks % 20 == 0 && breakingPos == null && !walker.isActive() && !tower.active()
-            && player.isOnGround() && needsXpBuy(player) && xpBuy.start(player)) {
+            && player.isOnGround() && needsXpBuy(player) && startXpBuy(player)) {
             cancelBreak();
             clearCurrent();
-            info = xpBuy.info();
             return;
         }
         // Nach dem Setzen eines Schilds oeffnet sich der Text-Editor - leer lassen und schliessen.
@@ -2545,10 +2544,9 @@ public final class Builder {
                         info = mend.info();
                         return;
                     }
-                    if (BuilderConfig.get().autoMend && needsXpBuy(player) && xpBuy.start(player)) {
+                    if (BuilderConfig.get().autoMend && needsXpBuy(player) && startXpBuy(player)) {
                         cancelBreak();
                         clearCurrent();
-                        info = xpBuy.info();
                         return;
                     }
                     // Ohne passendes Werkzeug droppte der Block nichts (und dauerte ewig): anhalten.
@@ -3487,6 +3485,23 @@ public final class Builder {
             && coconut.builder.mine.AutoMend.damagedMendingTool(player) >= 0;
     }
 
+    /**
+     * XP-Flaschen im /shop kaufen - vorher das Inventar per /sell leeren, damit Platz (und Geld) da ist. Laeuft der
+     * Verkauf, kommt der Einkauf beim naechsten Durchgang dran (dann ist nichts Unnoetiges mehr da oder der /sell-Abstand
+     * laeuft). true = Verkauf oder Einkauf laeuft jetzt.
+     */
+    private boolean startXpBuy(ClientPlayerEntity player) {
+        if (xpBuy.blocked()) return false;
+        if (BuilderConfig.get().sellWhenFull && !semi() && sell.start(player, ticks)) {
+            info = "Vor dem XP-Kauf: verkauft Unnötiges per /sell";
+            coconut.builder.BuilderCore.LOG.info("[Builder] Auto-Mend: erst /sell, dann XP-Flaschen kaufen");
+            return true;
+        }
+        if (!xpBuy.start(player)) return false;
+        info = xpBuy.info();
+        return true;
+    }
+
     private boolean hold3x3ForMend(ClientPlayerEntity player, BlockState cur) {
         if (!cur.isIn(net.minecraft.registry.tag.BlockTags.PICKAXE_MINEABLE) || cur.isIn(net.minecraft.registry.tag.BlockTags.SHOVEL_MINEABLE)) return false;
         net.minecraft.entity.player.PlayerInventory inv = player.getInventory();
@@ -3503,10 +3518,7 @@ public final class Builder {
             return true;
         }
         // Keine Flaschen: im /shop nachkaufen
-        if (canMend && mining && xpBuy.start(player)) {
-            info = xpBuy.info();
-            return true;
-        }
+        if (canMend && mining && startXpBuy(player)) return true;
         stop();
         info = "Angehalten – die " + name + " ist fast kaputt" + (canMend ? " und es sind keine XP-Flaschen da (Nachkauf im /shop klappte nicht)" : " (ohne Reparatur)")
             + ". Mit der normalen Spitzhacke geht der 3x3-Abbau nicht.";

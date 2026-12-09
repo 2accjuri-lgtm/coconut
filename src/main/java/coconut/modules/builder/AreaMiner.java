@@ -53,7 +53,7 @@ public class AreaMiner extends Module {
 
     final Setting<Boolean> sellWhenFull = sgGeneral.add(new BoolSetting.Builder()
         .name("sell-when-full")
-        .description("Bei vollem Inventar Unnötiges per /sell verkaufen (HugoSMP).")
+        .description("Bei vollem Inventar und vor dem XP-Flaschen-Kauf Unnötiges per /sell verkaufen (HugoSMP).")
         .defaultValue(true)
         .build());
 

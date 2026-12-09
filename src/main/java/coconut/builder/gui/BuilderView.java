@@ -625,7 +625,7 @@ public class BuilderView {
             "Fast verbrauchte Werkzeuge mit Mending repariert er mit XP-Flaschen aus dem Inventar. Kaputt geht nie eins.",
             c.autoMend, mx, my, v -> { c.autoMend = v; c.save(); });
         y = toggleCard(ctx, x, y, w, "Bei vollem Inventar per /sell verkaufen",
-            "Legt alles Unnötige in /sell – Geld für XP-Flaschen. Werkzeuge, Rüstung, Essen, XP-Flaschen, Verzaubertes und ein Stapel Bruchstein bleiben.",
+            "Legt alles Unnötige in /sell – auch vor jedem XP-Flaschen-Kauf, für Platz und Geld. Werkzeuge, Rüstung, Essen, XP-Flaschen, Verzaubertes und ein Stapel Bruchstein bleiben.",
             c.sellWhenFull, mx, my, v -> { c.sellWhenFull = v; c.save(); });
         y = toggleCard(ctx, x, y, w, "Bei vollem Inventar Müll wegwerfen",
             "Was /sell nicht nimmt (oder ohne /sell): Bruchstein, Erde, Kies & Co. fliegen raus, ein Stapel bleibt. Markierte Kisten gehen vor.",
