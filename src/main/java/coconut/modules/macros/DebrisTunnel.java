@@ -313,7 +313,7 @@ final class DebrisTunnel {
     /** Nur einsammeln (vor einem /rtp): zum naechsten Debris-Drop laufen bzw. graben. */
     void collectOnly() {
         countGround();
-        BlockPos feet = mc.player.getBlockPos();
+        BlockPos feet = standPos();
         if (lavaEscape(feet)) return;
         if (target != null) {
             mineTick(feet);
@@ -336,7 +336,7 @@ final class DebrisTunnel {
      */
     String tick(int tunnelY, int radius) {
         countGround();
-        BlockPos feet = mc.player.getBlockPos();
+        BlockPos feet = standPos();
         if (workingSpot != null && !AncientMiningPlan.containsStand(workingSpot, feet)) workingSpot = null;
         if (approachSpot != null && AncientMiningPlan.containsStand(approachSpot, feet)) {
             workingSpot = approachSpot;
@@ -1281,6 +1281,16 @@ final class DebrisTunnel {
         walkStuck = 0;
     }
 
+    /**
+     * Das Feld, in dem er steht. Auf Seelensand, Schlamm oder einer Stufe (Block niedriger als 1) liegt sein Block-Platz
+     * IM Block darunter (Fuesse bei y+0,875) - gemeint ist das Feld darueber. Sonst sieht der Weg so aus, als steckte
+     * er im Block: Feld verworfen, zurueck, wieder hoch - endloses Pendeln (2026-12-10: bis 84 min auf Seelensand).
+     */
+    private BlockPos standPos() {
+        BlockPos b = mc.player.getBlockPos();
+        return mc.player.getY() - b.getY() >= 0.5 && partial(b) ? b.up() : b;
+    }
+
     /** Im Platz selbst steckt ein niedriger Block (Seelensand, Stufe, Schnee) - man steht darauf, also hoeher. */
     private boolean partial(BlockPos p) {
         BlockState st = mc.world.getBlockState(p);
@@ -1552,14 +1562,14 @@ final class DebrisTunnel {
         mc.options.backKey.setPressed(along < -0.1);
         mc.options.rightKey.setPressed(side > 0.1);
         mc.options.leftKey.setPressed(side < -0.1);
-        boolean up = next.getY() > mc.player.getBlockPos().getY();
+        boolean up = next.getY() > standPos().getY();
         mc.options.jumpKey.setPressed(mc.player.isOnGround() && (up && Math.hypot(dx, dz) < 1.3 || mc.player.horizontalCollision));
         mc.options.sprintKey.setPressed(along > 0.5 && Math.abs(side) < 0.3 && !up && mc.player.getHungerManager().getFoodLevel() > 6);
     }
 
     /** Der Block liegt im Weg der naechsten Felder (wird ohnehin gleich abgebaut). */
     private boolean plannedDig(BlockPos b) {
-        BlockPos from = mc.player.getBlockPos();
+        BlockPos from = standPos();
         int k = 0;
         for (BlockPos cell : path) {
             if (k++ >= DIG_AHEAD) break;
@@ -1718,7 +1728,7 @@ final class DebrisTunnel {
             mc.world.spawnBlockBreakingParticle(target, side);
             mc.player.swingHand(Hand.MAIN_HAND);
         }
-        if (open(target)) brokeTarget(mc.player.getBlockPos());
+        if (open(target)) brokeTarget(standPos());
     }
 
     /** Prüft die volle 3×3-Fläche, bevor der Farmer eine Flächenhacke auswählt. */
@@ -1915,7 +1925,7 @@ final class DebrisTunnel {
             return; // Schacht geht nicht weiter - die Treppe nimmt einen anderen Weg
         }
         if (lane != null) {
-            walked.add(mc.player.getBlockPos().offset(lane));
+            walked.add(standPos().offset(lane));
             lane = lane.rotateYClockwise();
         }
         host.info("Block laesst sich nicht abbauen - andere Richtung.");

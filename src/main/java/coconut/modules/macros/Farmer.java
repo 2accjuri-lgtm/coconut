@@ -1290,7 +1290,7 @@ public class Farmer extends Module {
         if (phase == Phase.REPAIR) restoreRepairTool();
         warning("Haengt seit %d s fest (%s) - setze zurueck und mache hier weiter.", STUCK_TICKS / 20, phase.name().toLowerCase());
         shopRun.abort(mc, "Farmer hing fest");
-        if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        closeStuckScreen();
         mc.interactionManager.cancelBlockBreaking();
         mc.options.useKey.setPressed(false);
         releaseKeys();
@@ -1333,7 +1333,7 @@ public class Farmer extends Module {
         if (diagnostics.recording()) diagnostics.event("progress_watchdog", Map.of("phase", phase.name(), "rtp", again));
         if (phase == Phase.REPAIR) restoreRepairTool();
         shopRun.abort(mc, "Farmer hing fest");
-        if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        closeStuckScreen();
         mc.interactionManager.cancelBlockBreaking();
         mc.options.useKey.setPressed(false);
         releaseKeys();
@@ -4215,6 +4215,20 @@ public class Farmer extends Module {
         freshSand();
         closeGuard = CLOSE_GUARD;
         phase = Phase.FARM;
+    }
+
+    /**
+     * Waechter: ein Fenster, das ihn anhaelt, zumachen. Server-Menues ordentlich (Paket an den Server), alle anderen
+     * (z. B. ein Mod-Fenster) auch - sonst wartet er davor endlos (2026-12-09: 2 h). Tod und Ladebildschirm bleiben.
+     */
+    private void closeStuckScreen() {
+        Screen s = mc.currentScreen;
+        if (s == null || MacroScreens.passive(s) && !(s instanceof InventoryScreen)) return;
+        if (s instanceof net.minecraft.client.gui.screen.DeathScreen || s instanceof net.minecraft.client.gui.screen.world.LevelLoadingScreen) return;
+        if (diagnostics.recording()) diagnostics.event("stuck_screen_closed", Map.of("screen", s.getClass().getName(), "phase", phase.name()));
+        info("Schliesse das Fenster %s - es hielt ihn an.", s.getClass().getSimpleName());
+        if (s instanceof HandledScreen<?>) mc.player.closeHandledScreen();
+        else mc.setScreen(null);
     }
 
     /** Ein fremdes Behaelter-Fenster (Server-Menue) - nicht das eigene Inventar. */
