@@ -408,6 +408,9 @@ public class Farmer extends Module {
     private static final int NO_ORDER_WAIT = 100;
     /** So oft wird die Order-Liste neu geoeffnet, bevor "keine Order" gilt (der Inhalt kommt manchmal spaet). */
     private static final int ORDER_LIST_TRIES = 3;
+    /** Menue-Fehler beim Liefern: so oft gleich nochmal (nach {@link #ORDER_RETRY_WAIT}), erst dann 30 s Pause. */
+    private static final int ORDER_RETRIES = 2;
+    private static final int ORDER_RETRY_WAIT = 40;
     /**
      * Unter so viel Leben und gerade von einem Mob/Spieler getroffen (innerhalb {@link #MOB_HIT_MS}): zum Spawn, dort
      * heilen bis {@link #HEALED}. Anderer Schaden (Sand, Ersticken, Fall) zaehlt nicht - da rettet notfalls das Totem.
@@ -625,6 +628,12 @@ public class Farmer extends Module {
     /** Orders, die bei dieser Lieferung schon voll wurden - fuer den Rest dieser Lieferung ueberspringen. */
     private final Set<String> skipOrders = new HashSet<>();
     private volatile String deliveredChat;
+    /** Der Server meldet "Diese Order ist nicht mehr offen" - die gewaehlte Order ueberspringen. */
+    private volatile boolean orderClosed;
+    /** Schnelle Wiederholungen nach einem Menue-Fehler bei dieser Lieferung. */
+    private int orderRetries;
+    /** Inhalt des Menues beim letzten Klick - baut der Server im selben Fenster neu auf, zaehlt ein neuer Inhalt. */
+    private String clickSig;
     private long earned;
 
     public Farmer() {
@@ -825,6 +834,8 @@ public class Farmer extends Module {
         }
         if (msg.overlay()) return;
         if (text.contains("Geliefert") || text.contains("Glieferet")) deliveredChat = text;
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.contains("order") && (lower.contains("nicht mehr offen") || lower.contains("nümme offe"))) orderClosed = true;
     }
 
     @EventHandler
@@ -3889,6 +3900,7 @@ public class Farmer extends Module {
         kind().items().stream().filter(it -> countItem(it) > 0).sorted(Comparator.comparingInt(it -> -countItem(it))).forEach(orderQueue::add);
         orderItem = orderQueue.poll();
         listTries = 0;
+        orderRetries = 0;
         info("Inventar voll - liefere %d " + kind().unit() + " per /order %s.", countFarm(), orderWord());
         phase = Phase.ORDER;
         deliveries = 0;
@@ -3903,10 +3915,49 @@ public class Farmer extends Module {
         lastPageSig = null;
         chosen = null;
         stable = 0;
+        clickSig = null;
+        orderClosed = false;
+    }
+
+    /**
+     * Ein Schritt beim Liefern ging schief (Menue kam nicht, Server hat abgelehnt ...): erst ein paar Mal gleich nochmal
+     * von vorn, erst danach 30 s Pause. Haelt fest, was offen war - damit sich die Ursache spaeter finden laesst.
+     */
+    private void orderFailed(String problem) {
+        if (diagnostics.recording()) {
+            Screen sc = mc.currentScreen;
+            ScreenHandler open = sc instanceof HandledScreen<?> hs ? hs.getScreenHandler() : null;
+            diagnostics.event("order_failed", Map.of("step", orderStep.name(), "problem", problem,
+                "screen", sc == null ? "none" : sc.getClass().getSimpleName(),
+                "title", sc == null ? "" : ItemRecognizer.plain(sc.getTitle()),
+                "sync", open == null ? -1 : open.syncId, "last_sync", lastSync,
+                "slots", open == null ? 0 : open.slots.size(), "retry", orderRetries,
+                "server", serverText == null ? "" : serverText));
+        }
+        if (mc.currentScreen instanceof HandledScreen<?> hs && isContainer(hs)) dumpOrderMenu(hs.getScreenHandler(), "fehler-" + orderStep.name().toLowerCase(Locale.ROOT));
+        if (orderRetries < ORDER_RETRIES) {
+            orderRetries++;
+            info("%s (%s) - gleich nochmal (%d/%d).", problem, orderStep.name().toLowerCase(Locale.ROOT).replace('_', ' '), orderRetries, ORDER_RETRIES);
+            beginOrderCommand();
+            orderWait = ORDER_RETRY_WAIT;
+            return;
+        }
+        finishOrder(problem, ORDER_ERROR_WAIT);
     }
 
     private void orderTick() {
         releaseKeys();
+        // Die gewaehlte Order wurde gerade voll ("Diese Order ist nicht mehr offen"): ueberspringen, gleich die naechste
+        if (orderClosed) {
+            orderClosed = false;
+            if (chosen != null && orderStep != OrderStep.CLOSE && orderStep != OrderStep.LIST) {
+                skipOrders.add(orderId(chosen));
+                info("Order von %s ist schon voll - nehme die naechste.", chosen.owner());
+                if (diagnostics.recording()) diagnostics.event("order_closed", Map.of("step", orderStep.name()));
+                beginOrderCommand();
+                return;
+            }
+        }
         switch (orderStep) {
             case CLOSE -> {
                 if (mc.currentScreen != null) {
@@ -3994,7 +4045,9 @@ public class Farmer extends Module {
                 int slot = slotNamed(h, "ganzes inventar");
                 if (slot < 0) slot = slotNamed(h, "inventar liefer");
                 if (slot < 0) {
-                    finishOrder("Im Order-Menue fehlt \"Ganzes Inventar liefern\"", ORDER_ERROR_WAIT);
+                    // Noch die alte Liste im selben Fenster (der Server hat nur Kleinigkeiten aufgefrischt): weiter warten
+                    if (h.syncId == lastSync && --orderWait > 0) return;
+                    orderFailed("Im Order-Menue fehlt \"Ganzes Inventar liefern\"");
                     return;
                 }
                 click(h, slot);
@@ -4007,7 +4060,8 @@ public class Farmer extends Module {
                 List<String> lore = ItemRecognizer.snapshot(SLOT_CONFIRM, confirm).lore();
                 boolean ours = lore.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("du liefer")); // "Du lieferst" / "Du lieferisch"
                 if (confirm.isEmpty() || !ours) {
-                    finishOrder("Lieferung nicht bestaetigbar (kein \"Du lieferst\")", ORDER_ERROR_WAIT);
+                    if (h.syncId == lastSync && --orderWait > 0) return;
+                    orderFailed("Lieferung nicht bestaetigbar (kein \"Du lieferst\")");
                     return;
                 }
                 sandBefore = countItem(orderItem);
@@ -4023,7 +4077,7 @@ public class Farmer extends Module {
                 int now = countItem(orderItem);
                 // Erst wenn der Sand aus dem Inventar ist (die Meldung kann vorher kommen) und es sich nicht mehr aendert
                 if (now >= sandBefore) {
-                    if (--orderWait <= 0) finishOrder("Keine Lieferung angekommen", ORDER_ERROR_WAIT);
+                    if (--orderWait <= 0) orderFailed("Keine Lieferung angekommen");
                     return;
                 }
                 if (now != sandSeen) {
@@ -4048,6 +4102,7 @@ public class Farmer extends Module {
                     }
                 }
                 info("%d " + kind().unit() + " an %s geliefert (%s/Stk%s).", count, chosen.owner(), Money.format(chosen.unitPrice()), pay);
+                orderRetries = 0;
                 // Blieb Sand uebrig, ist die Order jetzt voll - beim naechsten Mal ueberspringen. Sonst nahm sie alles und hat noch Platz.
                 if (now > 0) skipOrders.add(orderId(chosen));
                 if (now > 0 && deliveries < MAX_DELIVERIES) {
@@ -4085,12 +4140,16 @@ public class Farmer extends Module {
     private ScreenHandler freshMenu(int size) {
         if (!(mc.currentScreen instanceof HandledScreen<?> screen) || !isContainer(screen)) {
             stable = 0;
-            if (--orderWait <= 0) finishOrder("Menue ging nicht auf", ORDER_ERROR_WAIT);
+            if (--orderWait <= 0) orderFailed("Menue ging nicht auf");
             return null;
         }
         ScreenHandler h = screen.getScreenHandler();
-        if (h.syncId == lastSync || h.slots.size() - 36 < size) {
-            if (--orderWait <= 0) finishOrder("Menue kam nicht", ORDER_ERROR_WAIT);
+        // Gleiche Sync-ID: meist das alte Menue. Manche Menues baut der Server aber im selben Fenster neu auf - dann zaehlt,
+        // dass sich der Inhalt seit dem Klick geaendert hat.
+        boolean sameWindow = h.syncId == lastSync && (clickSig == null || clickSig.equals(menuSig(h)));
+        if (sameWindow || h.slots.size() - 36 < size) {
+            stable = 0;
+            if (--orderWait <= 0) orderFailed("Menue kam nicht");
             return null;
         }
         if (stable < STABLE) {
@@ -4101,10 +4160,27 @@ public class Farmer extends Module {
     }
 
     private void click(ScreenHandler h, int slot) {
+        clickSig = menuSig(h);
         mc.interactionManager.clickSlot(h.syncId, slot, 0, SlotActionType.PICKUP, mc.player);
         lastSync = h.syncId;
         stable = 0;
         orderWait = ORDER_TIMEOUT;
+    }
+
+    /**
+     * Fingerabdruck des Menue-Inhalts: Namen aller Plaetze, bei Knoepfen (Papier) auch der Tooltip - der zeigt z. B. den
+     * gewaehlten Filter. Tooltips der Orders selbst nicht: deren Zaehler frischt der Server laufend auf.
+     */
+    private static String menuSig(ScreenHandler h) {
+        StringBuilder sb = new StringBuilder();
+        for (Slot s : h.slots) {
+            if (s.inventory instanceof PlayerInventory || s.getStack().isEmpty()) continue;
+            ItemStack st = s.getStack();
+            sb.append(s.id).append(':').append(ItemRecognizer.plain(st.getName()));
+            if (st.isOf(Items.PAPER)) sb.append(ItemRecognizer.snapshot(s.id, st).lore());
+            sb.append(';');
+        }
+        return sb.toString();
     }
 
     private static int slotNamed(ScreenHandler h, String part) {
