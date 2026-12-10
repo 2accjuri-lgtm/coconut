@@ -310,6 +310,15 @@ public class Farmer extends Module {
      * wird zurueckgesetzt - vor Ort, ohne /rtp (es wird hier neu geschaut und weitergemacht).
      */
     private static final int STUCK_TICKS = 1800;
+    /**
+     * Ancient Farmer, Fortschritts-Waechter: so lange (Ticks, 3 min) ohne echten Fortschritt - nichts geerntet, das
+     * Inventar unveraendert und nicht mehr als {@value #PROGRESS_RADIUS} Bloecke weitergekommen - gilt er als haengend,
+     * auch wenn er dabei zwischen ein paar Bloecken hin- und herlaeuft (das sieht {@link #STUCK_TICKS} nicht).
+     */
+    private static final int PROGRESS_TICKS = 3600;
+    private static final int PROGRESS_RADIUS = 4;
+    /** Haengt er innerhalb dieser Zeit (ms) nach einem Zuruecksetzen wieder: nicht nochmal hier, sondern per /rtp weg. */
+    private static final long PROGRESS_REPEAT_MS = 10 * 60_000L;
     /** Nach dem Liefern so lange jedes Server-Menue schliessen, das noch aufgeht (der Server oeffnet die Liste neu). */
     private static final int CLOSE_GUARD = 60;
     /** Drei Totems im Inventar (dazu eins in der Nebenhand): nach einem Ausloesen liegen sofort die naechsten bereit. */
@@ -477,6 +486,12 @@ public class Farmer extends Module {
     private Phase watchPhase;
     private int watchInv;
     private int watchTicks;
+    /** Fortschritts-Waechter: Bezugspunkt, Stand bei der letzten Bewegung nach vorn, Ticks seitdem, letzter Eingriff. */
+    private BlockPos progressAnchor;
+    private int progressHarvest;
+    private int progressInv;
+    private int progressTicks;
+    private long progressResetAt;
     private float dropYaw;
     /** Todesbildschirm: so lange schon offen (dann wiederbeleben). */
     private int deathTicks;
@@ -676,6 +691,9 @@ public class Farmer extends Module {
         rtpFails = 0;
         rtpGap = 0;
         watchTicks = 0;
+        progressAnchor = null;
+        progressTicks = 0;
+        progressResetAt = 0;
         orderCooldown = 0;
         harvested = 0;
         startedFarmingAt = System.nanoTime();
@@ -995,6 +1013,11 @@ public class Farmer extends Module {
             diagnostics.work("watchdog");
             return;
         }
+        // Ancient Farmer: kein echter Fortschritt (auch wenn er zwischen ein paar Bloecken pendelt) - neu anfangen
+        if (ancient && progressWatchdog()) {
+            diagnostics.work("progress_watchdog");
+            return;
+        }
         // Im Block steckend (Sand drauf gerutscht): erst freigraben - alles andere wartet
         if (phase != Phase.START && digFree()) {
             diagnostics.work("digging_free");
@@ -1265,6 +1288,55 @@ public class Farmer extends Module {
         dropTrash = false;
         dropAim = 0;
         phase = Phase.SCAN;
+        return true;
+    }
+
+    /**
+     * Fortschritts-Waechter (nur Ancient Farmer): Fortschritt ist etwas geerntet, ein veraendertes Inventar (abgebaute
+     * Bloecke, aufgehobene Erze, gegessen) oder mehr als {@value #PROGRESS_RADIUS} Bloecke vom Bezugspunkt weg. Bleibt
+     * das {@value #PROGRESS_TICKS} Ticks lang aus, wird zurueckgesetzt und hier neu geschaut; haengt er danach binnen
+     * {@value #PROGRESS_REPEAT_MS} ms wieder, geht es per /rtp an eine neue Stelle. Teleport-Warten und das Warten mit
+     * vollem Inventar auf eine Order zaehlen nicht.
+     * @return true, wenn gerade eingegriffen wurde
+     */
+    private boolean progressWatchdog() {
+        BlockPos pos = mc.player.getBlockPos();
+        int inv = inventorySignature();
+        boolean waiting = phase == Phase.RTP || phase == Phase.RTP_MENU || phase == Phase.RTP_WAIT || phase == Phase.SPAWN
+            || inventoryFull() && orderCooldown > 0;
+        boolean moved = progressAnchor == null || Math.abs(pos.getX() - progressAnchor.getX()) > PROGRESS_RADIUS
+            || Math.abs(pos.getZ() - progressAnchor.getZ()) > PROGRESS_RADIUS
+            || Math.abs(pos.getY() - progressAnchor.getY()) > PROGRESS_RADIUS;
+        if (waiting || moved || harvested != progressHarvest || inv != progressInv) {
+            progressAnchor = pos;
+            progressHarvest = harvested;
+            progressInv = inv;
+            progressTicks = 0;
+            return false;
+        }
+        if (++progressTicks < PROGRESS_TICKS) return false;
+        progressTicks = 0;
+        long now = System.currentTimeMillis();
+        boolean again = progressResetAt > 0 && now - progressResetAt < PROGRESS_REPEAT_MS;
+        progressResetAt = now;
+        if (diagnostics.recording()) diagnostics.event("progress_watchdog", Map.of("phase", phase.name(), "rtp", again));
+        if (phase == Phase.REPAIR) restoreRepairTool();
+        shopRun.abort(mc, "Farmer hing fest");
+        if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+        mc.interactionManager.cancelBlockBreaking();
+        mc.options.useKey.setPressed(false);
+        releaseKeys();
+        head.reset();
+        resetFarm();
+        dropTrash = false;
+        dropAim = 0;
+        if (again) {
+            progressResetAt = 0;
+            startRtp(String.format(Locale.ROOT, "Kommt seit %d min nicht voran (zum zweiten Mal)", PROGRESS_TICKS / 1200));
+        } else {
+            warning("Kommt seit %d min nicht voran (%s) - setze zurück und schaue hier neu.", PROGRESS_TICKS / 1200, phase.name().toLowerCase());
+            phase = Phase.SCAN;
+        }
         return true;
     }
 
