@@ -54,6 +54,17 @@ public class ProxyModule extends Module {
         .hint("Links: mit/ohne Proxy, Rechts: anderen Proxy")
         .build());
 
+    /** Zeitpunkt des ersten Klicks auf "Alle freigeben" (zweiter Klick binnen 5 s bestaetigt). */
+    private long resetArmedAt;
+
+    final Setting<String> resetAll = sgGeneral.add(new ActionSetting.Builder()
+        .name("release-all")
+        .description("Löst alle Zuordnungen Account -> Proxy, damit neue Accounts die Proxys bekommen. Accounts, die gerade verbunden sind, behalten ihre Verbindung bis zum nächsten Verbinden. „Ohne Proxy“ bleibt.")
+        .summary(this::resetSummary)
+        .action(this::releaseAll)
+        .hint("Zweimal klicken: alle Proxys freigeben")
+        .build());
+
     public ProxyModule() {
         super(Categories.Player, "proxy",
             "Verbindet über SOCKS5-Proxys aus einer gespeicherten Liste – jeder Account bekommt automatisch seinen eigenen. Wirkt beim nächsten Verbinden.",
@@ -125,6 +136,27 @@ public class ProxyModule extends Module {
             info(direct ? "%s verbindet ab jetzt ohne Proxy." : "%s bekommt beim nächsten Verbinden wieder einen Proxy.", session.getUsername());
         } catch (IOException e) {
             error("Nicht speicherbar: %s", e.getMessage());
+        }
+    }
+
+    private String resetSummary() {
+        if (System.currentTimeMillis() - resetArmedAt < 5000) return "Nochmal klicken zum Bestätigen";
+        return "Alle freigeben (" + ProxyConnect.store().assignedCount() + " vergeben)";
+    }
+
+    private void releaseAll() {
+        long now = System.currentTimeMillis();
+        if (now - resetArmedAt > 5000) {
+            resetArmedAt = now;
+            info("Nochmal klicken (binnen 5 s), um alle %d Proxy-Zuordnungen zu lösen.", ProxyConnect.store().assignedCount());
+            return;
+        }
+        resetArmedAt = 0;
+        try {
+            int n = ProxyConnect.store().releaseAll();
+            info("%d Zuordnung(en) gelöst – neue Accounts bekommen die Proxys beim nächsten Verbinden.", n);
+        } catch (IOException e) {
+            error("Zuordnung nicht speicherbar: %s", e.getMessage());
         }
     }
 

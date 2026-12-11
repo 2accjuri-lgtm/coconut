@@ -30,6 +30,9 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.world.RaycastContext;
 
 /**
  * Wechselt fuer den Schlag aus der Luft auf die Mace und danach zurueck.
@@ -162,6 +165,12 @@ public class AutoMace extends Module {
     private final Setting<Boolean> noAim = sgGeneral.add(new BoolSetting.Builder()
         .name("no-aim")
         .description("An: das naechste Ziel nehmen und unsichtbar zu ihm schauen - geschlagen wird wie von Hand, sobald der Blick beim Server auf ihm liegt. Aus: nur treffen, wen du wirklich ansiehst - keine Zielsuche, keine Drehung.")
+        .defaultValue(false)
+        .build());
+
+    private final Setting<Boolean> throughBlocks = sgGeneral.add(new BoolSetting.Builder()
+        .name("through-blocks")
+        .description("Aus: nur schlagen, wenn kein Block zwischen dir und ihm ist - wie von Hand. An: auch durch Waende und Bloecke.")
         .defaultValue(false)
         .build());
 
@@ -759,7 +768,32 @@ public class AutoMace extends Module {
         Vec3d end = eyes.add(mc.player.getRotationVector(sentPitch, sentYaw).multiply(mc.player.getEntityInteractionRange()));
         Box box = victim.getBoundingBox().expand(victim.getTargetingMargin());
 
-        return box.contains(eyes) || box.raycast(eyes, end).isPresent();
+        if (box.contains(eyes)) return true;
+        Vec3d hit = box.raycast(eyes, end).orElse(null);
+        return hit != null && !wallBetween(eyes, hit);
+    }
+
+    /**
+     * Liegt ein Block zwischen {@code eyes} und {@code point}? Immer {@code false} mit {@code through-blocks}. Gerechnet
+     * wie das Fadenkreuz von Vanilla (Umriss der Bloecke): was davor liegt, faengt den Schlag ab.
+     */
+    private boolean wallBetween(Vec3d eyes, Vec3d point) {
+        if (throughBlocks.get()) return false;
+        BlockHitResult hit = mc.world.raycast(new RaycastContext(eyes, point, RaycastContext.ShapeType.OUTLINE,
+            RaycastContext.FluidHandling.NONE, mc.player));
+        return hit.getType() == HitResult.Type.BLOCK && eyes.squaredDistanceTo(hit.getPos()) < eyes.squaredDistanceTo(point) - 1.0E-4;
+    }
+
+    /** Ist er von hier aus zu sehen (Kopf, Mitte oder Fuesse ohne Block dazwischen)? */
+    private boolean visible(Entity victim) {
+        if (throughBlocks.get()) return true;
+        Vec3d eyes = mc.player.getEyePos();
+        Box box = victim.getBoundingBox();
+        Vec3d center = box.getCenter();
+        for (Vec3d p : new Vec3d[] {center, new Vec3d(center.x, box.maxY - 0.1, center.z), new Vec3d(center.x, box.minY + 0.1, center.z)}) {
+            if (!wallBetween(eyes, p)) return true;
+        }
+        return false;
     }
 
     /** Setzt man mit der Bewegung dieses Ticks auf? Dann zaehlt beim Server keine Fallhoehe mehr. */
@@ -770,7 +804,8 @@ public class AutoMace extends Module {
 
     /** Liegt er wirklich im Fadenkreuz, in Schlagreichweite? */
     private boolean lookingAt(Entity victim) {
-        return rayHits(victim, mc.player.getEntityInteractionRange(), victim.getTargetingMargin()) != null;
+        Vec3d hit = rayHits(victim, mc.player.getEntityInteractionRange(), victim.getTargetingMargin());
+        return hit != null && !wallBetween(mc.player.getEyePos(), hit);
     }
 
     /** Wo der Blick seine (um {@code margin} vergroesserte) Hitbox trifft, oder {@code null}. */
@@ -897,7 +932,7 @@ public class AutoMace extends Module {
             if (!isTarget(entity)) continue;
 
             Vec3d hit = rayHits(entity, APPROACH_RANGE, AIM_MARGIN);
-            if (hit == null) continue;
+            if (hit == null || wallBetween(mc.player.getEyePos(), hit)) continue;
 
             double distance = mc.player.getEyePos().squaredDistanceTo(hit);
             if (distance >= bestDistance) continue;
@@ -928,7 +963,7 @@ public class AutoMace extends Module {
             if (!isTarget(entity)) continue;
 
             double distance = mc.player.distanceTo(entity);
-            if (distance > max || distance >= bestDistance) continue;
+            if (distance > max || distance >= bestDistance || !visible(entity)) continue;
 
             best = entity;
             bestDistance = distance;

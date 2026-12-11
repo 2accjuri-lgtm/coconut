@@ -92,6 +92,23 @@ class ProxyTest {
     }
 
     @Test
+    void releaseAllFreesEveryProxyButKeepsDirect(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve(ProxyStore.LIST_FILE), "1.1.1.1:1\n2.2.2.2:2\n");
+        ProxyStore s = new ProxyStore(dir);
+        s.assign("uuid-a", "Anna");
+        s.assign("uuid-b", "Ben");
+        s.setDirect("uuid-main", "Haupt", true);
+        assertNull(s.assign("uuid-c", "Cleo"));
+        assertEquals(2, s.releaseAll());
+        assertEquals(0, s.assignedCount());
+        assertTrue(s.isDirect("uuid-main"));
+        // Neue Accounts bekommen jetzt die freien Proxys
+        assertEquals("1.1.1.1:1", s.assign("uuid-c", "Cleo").key());
+        assertEquals("2.2.2.2:2", s.assign("uuid-d", "Dora").key());
+        assertEquals(2, s.releaseAll());
+    }
+
+    @Test
     void socks5HandshakeWithLoginThenPassThrough() throws Exception {
         ProxyEntry p = ProxyEntry.parse("9.9.9.9:1080:bob:pw");
         Socks5Handler h = new Socks5Handler(p, InetAddress.getByAddress(new byte[] {10, 0, 0, 7}), 25565);

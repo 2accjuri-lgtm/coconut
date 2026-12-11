@@ -144,6 +144,24 @@ public final class ProxyStore {
     }
 
     /**
+     * Alle Proxys wieder freigeben: jede Zuordnung Account -> Proxy faellt weg, neue Accounts bekommen sie beim
+     * naechsten Verbinden. "Ohne Proxy" bleibt (das ist eine Einstellung des Accounts, keine Bindung).
+     *
+     * @return wie viele Zuordnungen geloest wurden
+     */
+    public synchronized int releaseAll() throws IOException {
+        Files.createDirectories(dir);
+        try (FileLock ignored = lock()) {
+            Map<String, String[]> map = readAssign();
+            int before = map.size();
+            map.values().removeIf(a -> !DIRECT.equals(a[0]));
+            int released = before - map.size();
+            if (released > 0) writeAssign(map);
+            return released;
+        }
+    }
+
+    /**
      * Die Vergaberegel (ohne Dateien): Zuordnungen zu Proxys, die nicht mehr in der Liste stehen, fallen weg; hat der
      * Account einen, bleibt er; sonst bekommt er den ersten, der keinem anderen gehoert. Aendert {@code map}.
      *
