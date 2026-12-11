@@ -87,6 +87,13 @@ final class DebrisTunnel {
     private static final float MAX_HARDNESS = 10;
     /** Jeden Block hoechstens so oft versuchen (dazwischen 0,7 s Pause) - danach endgueltig meiden, auch Debris. */
     private static final int BLOCK_FAILS = 5;
+    /**
+     * Debris wird erst nach so vielen Fehlversuchen insgesamt aufgegeben (Nutzer: jedes Debris abbauen). Nach je
+     * {@link #BLOCK_FAILS} schnellen Versuchen kommt es auf die Spaeter-Liste und wird von anderswo neu angegangen.
+     */
+    private static final int DEBRIS_FAILS = 20;
+    /** So lange (Ticks) haelt wartendes Debris ein /rtp hoechstens auf. */
+    private static final int PENDING_LIMIT = 1200;
     /** So viele gemiedene Bloecke (Server setzt sie zurueck): Gebiet geschuetzt - /rtp. */
     private static final int PROTECTED_LIMIT = 8;
     /** So oft hintereinander zurueck in den alten Tunnel statt in neues Gestein: festgefahren - /rtp. */
@@ -190,6 +197,8 @@ final class DebrisTunnel {
     private final Map<BlockPos, Integer> fails = new HashMap<>();
     /** Debris bzw. Drops, zu denen gerade kein Weg ging: erst ab diesem Zeitpunkt wieder versuchen. */
     private final Map<BlockPos, Long> debrisLater = new HashMap<>();
+    /** So lange haelt wartendes Debris das Weggehen schon auf. */
+    private int pendingTicks;
     /** So oft schon einen Weg zu diesem Debris geplant - kommt er nie an, irgendwann lassen. */
     private final Map<BlockPos, Integer> plans = new HashMap<>();
     private final Map<Integer, Long> itemLater = new HashMap<>();
@@ -429,12 +438,35 @@ final class DebrisTunnel {
         // Drop des eben abgebauten Debris faellt noch / liegt gleich da: warten statt weggraben
         if (System.currentTimeMillis() < collectUntil && looseDebris()) return null;
         if (planToDebris(feet, radius)) return null;
+        String leave = null;
         if (feet.getY() == tunnelY && host.spotDetour() > 0) {
             String surveyResult = chooseFinderSpot(feet, tunnelY);
-            if (surveyResult != null) return surveyResult.isEmpty() ? null : surveyResult;
+            if (surveyResult != null) {
+                if (surveyResult.isEmpty()) return null;
+                leave = surveyResult;
+            }
         }
-        diagnostics.work("legacy_tunnel");
-        return tunnelStep(feet, tunnelY);
+        if (leave == null) {
+            diagnostics.work("legacy_tunnel");
+            leave = tunnelStep(feet, tunnelY);
+        }
+        // Nicht weg (/rtp), solange hier noch Debris auf einen neuen Versuch wartet - erst das holen
+        if (leave == null || !debrisPending(feet, radius)) pendingTicks = 0;
+        else if (++pendingTicks <= PENDING_LIMIT) {
+            diagnostics.work("debris_pending");
+            if (diagnostics.recording()) diagnostics.event("leave_blocked_by_debris", Map.of("reason", leave));
+            releaseMovement();
+            return null;
+        }
+        return leave;
+    }
+
+    /** Liegt in Reichweite noch Debris, das nur auf einen spaeteren Versuch wartet (nicht aufgegeben)? */
+    private boolean debrisPending(BlockPos feet, int radius) {
+        for (BlockPos d : seen) {
+            if (inOreRange(feet, d, radius) && !avoid.contains(d) && isDebris(d)) return true;
+        }
+        return false;
     }
 
     private String chooseFinderSpot(BlockPos feet, int tunnelY) {
@@ -681,7 +713,9 @@ final class DebrisTunnel {
             if (routes++ >= ROUTES_PER_TICK) return false; // Rest im naechsten Tick
             List<BlockPos> r = route(feet, goals, d);
             if (r == null) {
-                debrisLater.put(d, System.currentTimeMillis() + RETRY_MS); // gerade kein Weg - spaeter nochmal
+                // gerade kein Weg - spaeter nochmal, aber nicht endlos
+                if (fails.merge(d, 1, Integer::sum) >= DEBRIS_FAILS) avoid.add(d);
+                else debrisLater.put(d, System.currentTimeMillis() + RETRY_MS);
                 continue;
             }
             if (r.isEmpty()) {
@@ -745,7 +779,7 @@ final class DebrisTunnel {
         if (next != null) walked.add(next);
         if (target != null) {
             // Debris spaeter nochmal - aber hoechstens BLOCK_FAILS Versuche insgesamt; anderen Block meiden
-            if (isDebris(target) && fails.merge(target, 1, Integer::sum) < BLOCK_FAILS) debrisLater.put(target, System.currentTimeMillis() + RETRY_MS);
+            if (isDebris(target) && fails.merge(target, 1, Integer::sum) < DEBRIS_FAILS) debrisLater.put(target, System.currentTimeMillis() + RETRY_MS);
             else avoid.add(target);
         }
         target = null;
@@ -1887,7 +1921,9 @@ final class DebrisTunnel {
     private void unreachable(BlockPos b) {
         mc.interactionManager.cancelBlockBreaking();
         target = null;
-        avoid.add(b.toImmutable());
+        // Debris nur von hier nicht zu treffen: spaeter von einem anderen Platz aus nochmal, nicht fuer immer meiden
+        if (isDebris(b) && fails.merge(b.toImmutable(), 1, Integer::sum) < DEBRIS_FAILS) debrisLater.put(b.toImmutable(), System.currentTimeMillis() + RETRY_MS);
+        else avoid.add(b.toImmutable());
         if (b.equals(shaftDig)) shaftDig = null;
         dropPath();
         host.info(String.format("Block bei %d %d %d von hier nicht zu treffen - anderer Weg.", b.getX(), b.getY(), b.getZ()));
@@ -1914,11 +1950,18 @@ final class DebrisTunnel {
             return;
         }
         path.clear();
-        host.info(String.format("Block bei %d %d %d %d-mal nicht abgebaut - lasse ihn.", b.getX(), b.getY(), b.getZ(), BLOCK_FAILS));
         if (isDebris(b)) {
-            avoid.add(b.toImmutable()); // auch Debris nicht ewig versuchen
+            if (n < DEBRIS_FAILS) {
+                // Debris nicht aufgeben: gleich anderes erledigen und es danach (anderer Weg, anderer Platz) nochmal
+                debrisLater.put(b.toImmutable(), System.currentTimeMillis() + RETRY_MS);
+                host.info(String.format("Debris bei %d %d %d %d-mal nicht abgebaut - gleich nochmal von woanders.", b.getX(), b.getY(), b.getZ(), n));
+                return;
+            }
+            host.info(String.format("Debris bei %d %d %d %d-mal nicht abgebaut - lasse es.", b.getX(), b.getY(), b.getZ(), n));
+            avoid.add(b.toImmutable()); // nicht ewig versuchen (z. B. geschuetzt)
             return;
         }
+        host.info(String.format("Block bei %d %d %d %d-mal nicht abgebaut - lasse ihn.", b.getX(), b.getY(), b.getZ(), BLOCK_FAILS));
         avoidBlock(b);
         if (b.equals(shaftDig)) {
             shaftDig = null;
