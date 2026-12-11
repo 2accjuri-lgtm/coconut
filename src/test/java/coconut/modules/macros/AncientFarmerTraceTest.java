@@ -45,6 +45,35 @@ class AncientFarmerTraceTest {
     }
 
     @Test
+    void fullFileContinuesInTheNextPartWithoutLosingRows() throws IOException {
+        var trace = new AncientFarmerTrace(4096);
+        var error = new AtomicReference<IOException>();
+        Path first = trace.start(temp, false, Map.of(), error::set);
+        for (int i = 0; i < 200; i++) trace.event("row", Map.of("n", i, "pad", "x".repeat(40)));
+        trace.stop("manual", Map.of());
+        trace.shutdown();
+
+        assertNull(error.get());
+        String base = first.getFileName().toString().replace(".jsonl", "");
+        var parts = new java.util.ArrayList<Path>();
+        parts.add(first);
+        for (int n = 2; Files.exists(temp.resolve(base + "-p" + n + ".jsonl")); n++) parts.add(temp.resolve(base + "-p" + n + ".jsonl"));
+        assertTrue(parts.size() > 1, "sollte in mehrere Dateien gehen");
+        var rows = new java.util.ArrayList<com.google.gson.JsonObject>();
+        for (Path p : parts) {
+            assertTrue(Files.size(p) <= 4096, "Datei zu gross: " + Files.size(p));
+            Files.readAllLines(p).forEach(line -> rows.add(JsonParser.parseString(line).getAsJsonObject()));
+        }
+        var numbers = rows.stream().filter(r -> r.get("event").getAsString().equals("row")).map(r -> r.get("n").getAsInt()).toList();
+        assertEquals(200, numbers.size());
+        for (int i = 0; i < 200; i++) assertEquals(i, numbers.get(i));
+        var end = rows.getLast();
+        assertEquals("writer_end", end.get("event").getAsString());
+        assertFalse(end.get("file_limit_reached").getAsBoolean());
+        assertEquals(parts.size(), end.get("parts").getAsInt());
+    }
+
+    @Test
     void coordinatesAreOnlyIncludedWhenEnabled() {
         var trace = new AncientFarmerTrace();
         Map<String, Object> fields = new LinkedHashMap<>();

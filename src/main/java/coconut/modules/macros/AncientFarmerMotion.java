@@ -17,7 +17,10 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 final class AncientFarmerMotion {
-    private static final int SAMPLE_EVERY_TICKS = 4;
+    /** Normal nur alle so viele Ticks eine Zeile (die Datei reicht dann ~2,5x laenger) ... */
+    private static final int SAMPLE_EVERY_TICKS = 10;
+    /** ... beim Festhaengen oder in der Luft (Sprung, Sturz) dichter. */
+    private static final int SAMPLE_EVERY_TICKS_DETAIL = 4;
     private static final int STALL_START_TICKS = 5;
 
     private ClientWorld world;
@@ -70,7 +73,8 @@ final class AncientFarmerMotion {
                 "collision", player.horizontalCollision, "activity", trace.activityOr(phase)));
         }
 
-        if (tick != 1 && tick % SAMPLE_EVERY_TICKS != 0 && !discontinuity) return;
+        int every = stallTicks > 0 || !player.isOnGround() ? SAMPLE_EVERY_TICKS_DETAIL : SAMPLE_EVERY_TICKS;
+        if (tick != 1 && tick % every != 0 && !discontinuity) return;
         var lastSent = (ClientPlayerEntityAccessor) player;
         Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("phase", phase);

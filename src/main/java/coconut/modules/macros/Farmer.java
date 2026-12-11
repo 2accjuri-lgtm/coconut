@@ -900,6 +900,7 @@ public class Farmer extends Module {
         debris.settleExposure();
         Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("phase", phase.name());
+        fields.put("screen", mc.currentScreen == null ? "" : mc.currentScreen.getClass().getSimpleName());
         fields.put("harvested", harvested);
         fields.put("rtp_fails", rtpFails);
         fields.put("spot_detour", spotBudget());
@@ -2159,8 +2160,8 @@ public class Farmer extends Module {
             return;
         }
         boolean lavaStalled = reason.startsWith("Lava");
-        if (diagnostics.recording() && pickupDelay == 0) diagnostics.event("tunnel_exit", Map.of(
-            "cause", lavaStalled ? "lava_stalled" : reason.startsWith("Komme") ? "depth_unreachable"
+        if (diagnostics.recording() && pickupDelay == 0) diagnostics.event("tunnel_exit", Map.of("reason", reason,
+            "cause", lavaStalled ? "lava_stalled" : reason.startsWith("Kommt hier") ? "work_stall" : reason.startsWith("Komme") ? "depth_unreachable"
                 : reason.startsWith("Nur ") ? "sparse_spot_survey" : reason.startsWith("Kein sicher erreichbarer, ergiebiger Finder")
                     ? "spot_cluster_exhausted" : reason.contains("geschuetzt") ? "blocked_breaks" : "no_tunnel_route"));
         if (!lavaStalled && debris.looseDebris() && ++pickupDelay < PICKUP_DELAY) {

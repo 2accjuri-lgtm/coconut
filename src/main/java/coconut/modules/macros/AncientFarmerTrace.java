@@ -25,10 +25,24 @@ import java.util.function.Supplier;
 final class AncientFarmerTrace {
     private static final DateTimeFormatter FILE_TIME =
         DateTimeFormatter.ofPattern("uuuuMMdd-HHmmss").withZone(ZoneOffset.UTC);
+    /** Eine Datei hoechstens so gross - dann geht es in der naechsten weiter ({@code -p2}, {@code -p3} ...). */
     private static final long FILE_LIMIT = 32L * 1024 * 1024;
+    /** Hoechstens so viele Dateien je Sitzung (~16 x 32 MiB), damit die Platte nicht volllaeuft. */
+    private static final int MAX_PARTS = 16;
     private static final int BUFFER_ROWS = 2048;
 
     private record Row(long elapsedMs, String event, Map<String, ?> fields) {}
+
+    private final long fileLimit;
+
+    AncientFarmerTrace() {
+        this(FILE_LIMIT);
+    }
+
+    /** Nur fuer Tests: kleinere Dateigrenze. */
+    AncientFarmerTrace(long fileLimit) {
+        this.fileLimit = fileLimit;
+    }
 
     private final Map<String, Integer> activityTicks = new LinkedHashMap<>();
     private volatile LogFile file;
@@ -53,7 +67,7 @@ final class AncientFarmerTrace {
         String id = UUID.randomUUID().toString().substring(0, 8);
         Instant started = Instant.now();
         Path path = directory.resolve("ancient-farmer-" + FILE_TIME.format(started) + "-" + id + ".jsonl");
-        LogFile writer = new LogFile(path, id, onError);
+        LogFile writer = new LogFile(path, id, fileLimit, onError);
         file = writer;
         Map<String, Object> metadata = new LinkedHashMap<>(context);
         metadata.put("schema", 1);
@@ -177,12 +191,14 @@ final class AncientFarmerTrace {
         private final AtomicLong dropped = new AtomicLong();
         private final Thread thread;
         private final String id;
+        private final long limit;
         private final long startedNanos = System.nanoTime();
         private volatile boolean closeRequested;
         private volatile boolean finished;
 
-        LogFile(Path path, String id, Consumer<IOException> onError) {
+        LogFile(Path path, String id, long limit, Consumer<IOException> onError) {
             this.id = id;
+            this.limit = limit;
             thread = Thread.ofPlatform().daemon().name("Coconut-Ancient-Diagnostics")
                 .unstarted(() -> write(path, onError));
         }
@@ -195,36 +211,52 @@ final class AncientFarmerTrace {
             return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
         }
 
+        /** Datei {@code n} (ab 2) einer Sitzung: gleicher Name mit {@code -pN} vor der Endung. */
+        static Path part(Path first, int n) {
+            if (n <= 1) return first;
+            String name = first.getFileName().toString();
+            return first.resolveSibling(name.substring(0, name.length() - ".jsonl".length()) + "-p" + n + ".jsonl");
+        }
+
         private void write(Path path, Consumer<IOException> onError) {
             Gson gson = new Gson();
+            boolean limitReached = false;
             try {
                 Files.createDirectories(path.getParent());
-                try (var writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
-                    long bytes = 0;
-                    long flushAt = System.nanoTime();
-                    boolean limitReached = false;
-                    while (!closeRequested || !queue.isEmpty()) {
-                        Row row = queue.poll(200, TimeUnit.MILLISECONDS);
-                        if (row != null) {
-                            String line = json(gson, row);
-                            bytes += line.getBytes(StandardCharsets.UTF_8).length + 1;
-                            if (bytes > FILE_LIMIT - 512) {
-                                limitReached = true;
-                                break;
+                Row carry = null;
+                for (int n = 1; n <= MAX_PARTS && (carry != null || !closeRequested || !queue.isEmpty()); n++) {
+                    try (var writer = Files.newBufferedWriter(part(path, n), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
+                        long bytes = 0;
+                        long flushAt = System.nanoTime();
+                        if (n > 1) bytes += line(writer, json(gson, new Row(elapsedMillis(), "file_part", Map.of("part", n))));
+                        boolean full = false;
+                        while (carry != null || !closeRequested || !queue.isEmpty()) {
+                            Row row = carry != null ? carry : queue.poll(200, TimeUnit.MILLISECONDS);
+                            carry = null;
+                            if (row != null) {
+                                String text = json(gson, row);
+                                // Platz fuer die Abschlusszeile lassen; passt es nicht mehr, in der naechsten Datei weiter
+                                if (bytes + text.getBytes(StandardCharsets.UTF_8).length + 1 > limit - 512 && bytes > 0) {
+                                    carry = row;
+                                    full = true;
+                                    break;
+                                }
+                                bytes += line(writer, text);
                             }
-                            writer.write(line);
-                            writer.write('\n');
+                            long now = System.nanoTime();
+                            if (now - flushAt >= 1_000_000_000L) {
+                                writer.flush();
+                                flushAt = now;
+                            }
                         }
-                        long now = System.nanoTime();
-                        if (now - flushAt >= 1_000_000_000L) {
-                            writer.flush();
-                            flushAt = now;
+                        if (full && n == MAX_PARTS) limitReached = true;
+                        if (!full || n == MAX_PARTS) {
+                            line(writer, json(gson, new Row(elapsedMillis(), "writer_end", Map.of(
+                                "lost_rows", dropped.get(), "file_limit_reached", limitReached, "parts", n))));
+                            break;
                         }
+                        line(writer, json(gson, new Row(elapsedMillis(), "file_continues", Map.of("next_part", n + 1))));
                     }
-                    Row end = new Row(elapsedMillis(), "writer_end", Map.of(
-                        "lost_rows", dropped.get(), "file_limit_reached", limitReached));
-                    writer.write(json(gson, end));
-                    writer.write('\n');
                 }
             } catch (IOException error) {
                 onError.accept(error);
@@ -233,6 +265,12 @@ final class AncientFarmerTrace {
             } finally {
                 finished = true;
             }
+        }
+
+        private static long line(java.io.Writer writer, String text) throws IOException {
+            writer.write(text);
+            writer.write('\n');
+            return text.getBytes(StandardCharsets.UTF_8).length + 1;
         }
 
         private String json(Gson gson, Row row) {
