@@ -60,6 +60,6 @@ final class AncientSpotTracker {
 
         int z = Math.max(0, spot.z() - originZ);
         int maxZ = Math.min(width, spot.maxZ() - originZ);
-        for (int row = z; row < maxZ; row++) Arrays.fill(columns, row * width + x, row * width + maxX, 0);
+        for (int row = z; row < maxZ; row++) Arrays.fill(columns, row * width + x, row * width + maxX, AncientSpotSearch.RESERVED);
     }
 }

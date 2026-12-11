@@ -59,6 +59,8 @@ tasks.register('simTest', Test) {
 	systemProperty 'sim.only', System.getProperty('sim.only', '')
 	systemProperty 'sim.minutes', System.getProperty('sim.minutes', '60')
 	systemProperty 'sim.seeds', System.getProperty('sim.seeds', '3')
+	systemProperty 'sim.finder', System.getProperty('sim.finder', '1')
+	systemProperty 'sim.trace', System.getProperty('sim.trace', 'false')
 	systemProperty 'sim.out', layout.buildDirectory.dir('sim').get().asFile.absolutePath
 }
 

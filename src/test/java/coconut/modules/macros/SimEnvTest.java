@@ -24,6 +24,29 @@ class SimEnvTest {
     }
 
     @Test
+    void lavaFlowsIntoOpenedCellsLikeInTheNether() {
+        SimWorld w = corridor();
+        // Lavaquelle hinter der Gangwand bei x = 21 (der Gang endet bei x = 20)
+        w.put(22, 10, 0, Kind.LAVA);
+        w.put(21, 10, 0, Kind.NETHERRACK);
+        assertEquals(0, w.flowStep());
+        w.set(new BlockPos(21, 10, 0), Kind.AIR); // Wand abgebaut
+        assertEquals(1, w.flowStep());
+        assertEquals(Kind.LAVA, w.truth(new BlockPos(21, 10, 0)));
+        for (int i = 0; i < 20; i++) w.flowStep();
+        // seitlich hoechstens 7 weit, nicht nach oben
+        assertEquals(Kind.LAVA, w.truth(new BlockPos(15, 10, 0)));
+        assertEquals(Kind.AIR, w.truth(new BlockPos(14, 10, 0)));
+        assertEquals(Kind.AIR, w.truth(new BlockPos(20, 11, 0))); // nicht nach oben
+        // ein gesetzter Block haelt sie auf
+        w.set(new BlockPos(13, 10, 0), Kind.COBBLE);
+        w.set(new BlockPos(13, 10, 0), Kind.AIR);
+        w.set(new BlockPos(13, 10, 0), Kind.COBBLE);
+        w.flowStep();
+        assertEquals(Kind.AIR, w.truth(new BlockPos(14, 10, 0)));
+    }
+
+    @Test
     void walksAtMinecraftSpeed() {
         SimEnv e = new SimEnv(corridor(), 1);
         e.teleport(new BlockPos(-10, 10, 0));

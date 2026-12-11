@@ -42,7 +42,7 @@ final class SimRun {
         String name;
         int ticks, rtps, farmerResets, progressResets, workResets, workLeaves, unsticks;
         int debrisMined, debrisCollected, seenReal, missed, missedNearLava;
-        int blocksBroken, serverResets, lavaTicks, lavaEntries, hardFalls, placed, gravelFalls;
+        int blocksBroken, serverResets, lavaTicks, lavaEntries, hardFalls, placed, gravelFalls, lavaFlowed;
         double maxFall, maxTickMs, avgTickMs;
         int longestIdle, hangs60, hangs120, hangTicks;
         final Map<String, Integer> reasons = new TreeMap<>();
@@ -63,9 +63,10 @@ final class SimRun {
                 longestIdle / 20.0, hangs60, hangs120, hangTicks / 20.0));
             b.append(String.format(Locale.ROOT, "   rtp %d, Farmer-Reset %d, Fortschritts-Reset %d, Waechter Reset %d / Weg %d, unstick %d%n",
                 rtps, farmerResets, progressResets, workResets, workLeaves, unsticks));
-            b.append(String.format(Locale.ROOT, "   Bloecke %d, vom Server zurueck %d, gesetzt %d, Kies fiel %d, Lava %d Ticks / %d mal, harte Stuerze %d (max %.1f)%n",
-                blocksBroken, serverResets, placed, gravelFalls, lavaTicks, lavaEntries, hardFalls, maxFall));
+            b.append(String.format(Locale.ROOT, "   Bloecke %d, vom Server zurueck %d, gesetzt %d, Kies fiel %d, Lava %d Ticks / %d mal, harte Stuerze %d (max %.1f), Lava geflossen %d%n",
+                blocksBroken, serverResets, placed, gravelFalls, lavaTicks, lavaEntries, hardFalls, maxFall, lavaFlowed));
             b.append(String.format(Locale.ROOT, "   Tick: max %.1f ms, Schnitt %.3f ms%n", maxTickMs, avgTickMs));
+            if (!slowTicks.isEmpty()) b.append("   Ticks ueber 20 ms je Taetigkeit: ").append(slowTicks).append('\n');
             b.append("   Gruende: ").append(reasons).append('\n');
             b.append("   Ereignisse: ").append(events).append('\n');
             for (String n : notes) b.append("   * ").append(n).append('\n');
@@ -86,9 +87,25 @@ final class SimRun {
     private final ArrayDeque<String> lastInfo = new ArrayDeque<>();
     private final ArrayDeque<String> lastEvents = new ArrayDeque<>();
     private final Set<BlockPos> seenReal = new HashSet<>();
+    /** -Dsim.finder: off, oder der feste Anteil, den ein Kasten braucht (1 = komplett fest wie bisher, 0.9 = fast fest). */
+    private static final String FINDER_MODE = System.getProperty("sim.finder", "1");
+    private static final boolean FINDER = !FINDER_MODE.equals("off");
+    /** -Dsim.trace=true: beim ersten Stillstand ab 30 s zehn Sekunden Tick fuer Tick ausgeben. */
+    private static final boolean TRACE = Boolean.getBoolean("sim.trace");
+    private int traced;
+    private final coconut.modules.render.SimSpotFinder finder = new coconut.modules.render.SimSpotFinder();
+    private final coconut.modules.render.SimSpotFinder.View finderView = new coconut.modules.render.SimSpotFinder.View() {
+        @Override public boolean open(int x, int y, int z) {
+            SimWorld.Kind k = world.view(x, y, z);
+            return k == SimWorld.Kind.AIR || k == SimWorld.Kind.LAVA;
+        }
+        @Override public boolean lava(int x, int y, int z) { return world.view(x, y, z) == SimWorld.Kind.LAVA; }
+        @Override public boolean loaded(int cx, int cz) { return env.loadedChunk(cx, cz); }
+    };
 
     SimRun(Scenario sc) {
         this.sc = sc;
+        if (FINDER) coconut.modules.render.SimSpotFinder.solidShare(Double.parseDouble(FINDER_MODE));
         world = SimNether.generate(sc.params);
         sc.shape.accept(world);
         env = new SimEnv(world, sc.params.seed() + 7);
@@ -98,10 +115,11 @@ final class SimRun {
         tunnel = new DebrisTunnel(env, trace, new DebrisTunnel.Host() {
             @Override public boolean selectTool(BlockPos target, boolean allowArea) { env.selectSlot(0); return true; }
             @Override public boolean areaEnabled() { return false; }
-            @Override public int spotDetour() { return 0; }
-            @Override public int minimumNearbySpots() { return 0; }
-            @Override public boolean spotSurveyReady() { return true; }
-            @Override public List<Box> spots() { return List.of(); }
+            // Finder wie im Spiel (Standard: Umweg 64, mindestens 1 Kasten); -Dsim.finder=off schaltet ihn ab
+            @Override public int spotDetour() { return FINDER ? 64 : 0; }
+            @Override public int minimumNearbySpots() { return FINDER ? 1 : 0; }
+            @Override public boolean spotSurveyReady() { return !FINDER || finder.ready(); }
+            @Override public List<Box> spots() { return FINDER ? finder.spots() : List.of(); }
             @Override public int buildSlot() { return env.buildBlocks ? 8 : -1; }
             @Override public void info(String msg) { remember(lastInfo, env.age + " " + msg, 12); }
         });
@@ -125,6 +143,8 @@ final class SimRun {
         if (name.equals("sample")) return;
         Object reason = fields.get("reason");
         if (name.equals("work_stall")) reason = fields.get("stage");
+        // Lava: aus welchem Weg heraus (debris, frontier, up, ...) - fuer die Auswertung der Lava-Stuerze
+        if (name.equals("lava_escape") && "started".equals(fields.get("state"))) reason = "von_" + fields.get("path_kind");
         String key = reason == null ? name : name + ":" + reason;
         result.events.merge(key, 1, Integer::sum);
         remember(lastEvents, env.age + " " + key, 8);
@@ -150,6 +170,7 @@ final class SimRun {
                 idleStart = t;
                 continue;
             }
+            if (FINDER) finder.tick(finderView, env.box());
             long t0 = System.nanoTime();
             long startedAt = trace.beginTick();
             String reason = tunnel.tick(tunnelY, sc.radius);
@@ -206,6 +227,11 @@ final class SimRun {
                 lastWork = work;
                 idleStart = t;
                 idleNote = null;
+            } else if (TRACE && traced < 200 && t - idleStart >= 600) {
+                if (traced++ == 0) System.out.println("---- Mitschnitt " + result.name + " ab Tick " + t);
+                System.out.printf(Locale.ROOT, "%d pos=%.2f,%.2f,%.2f g=%s yaw=%.0f pitch=%.0f keys=%s | %s%n", t, env.pos().x, env.pos().y,
+                    env.pos().z, env.onGround, env.yaw, env.pitch, env.debugKeys(), tunnel.debugState());
+                if (traced == 200) System.out.println("     Ereignisse: " + String.join(" / ", lastEvents) + " | Info: " + String.join(" / ", lastInfo));
             } else if (t - idleStart == 1200) {
                 idleNote = String.format(Locale.ROOT, "Pause ab %.1f min bei %s (Boden %s, steht auf %s), Tunnel %d | Info: %s | Ereignisse: %s",
                     idleStart / 1200.0, env.blockPos().toShortString(), env.onGround, env.blockId(env.blockPos().down()), tunnelY,
@@ -242,6 +268,7 @@ final class SimRun {
             if (c.getSquaredDistance(old) >= 64 * 64) to = c;
         }
         env.teleport(to != null ? to : SimNether.landing(world, random, sc.params.tunnelY(), 48));
+        finder.clear();
         tunnel.reset();
     }
 
@@ -265,6 +292,7 @@ final class SimRun {
         result.maxFall = env.maxFall;
         result.placed = env.placed;
         result.gravelFalls = env.gravelFalls;
+        result.lavaFlowed = world.lavaFlowed;
         result.workResets = result.events.getOrDefault("work_stall:1", 0);
         result.workLeaves = result.events.getOrDefault("work_stall:2", 0);
         result.unsticks = result.events.entrySet().stream().filter(e -> e.getKey().startsWith("unstick")).mapToInt(Map.Entry::getValue).sum();

@@ -1,0 +1,322 @@
+== 01 dicht 10% #1: 60.0 min, Debris 82 abgebaut / 82 aufgehoben (82.0/h), echt gesehen 101, verpasst 19 (davon neben Lava 1)
+   Haenger: laengste Pause 80 s, >=60 s: 1, >=120 s: 0 (zusammen 80 s)
+   rtp 0, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 13
+   Bloecke 15863, vom Server zurueck 0, gesetzt 71, Kies fiel 7, Lava 0 Ticks / 0 mal, harte Stuerze 1 (max 7.6)
+   Tick: max 69.5 ms, Schnitt 0.097 ms
+   Ticks ueber 20 ms je Taetigkeit: {FARM=1, legacy_tunnel=117}
+   Gruende: {}
+   Ereignisse: {block_finished=15859, block_target=15870, bridge_failed:no_support=793, ore_scan=657, path_dropped:item_gone=16, path_dropped:no_floor=5, path_dropped:off_path=16, path_dropped:target_unsafe=1, path_dropped:unsafe_next=8, phase_changed=1, route_slow:frontier=63, route_slow:frontier_near=1, spot_access=161, terrain_scan=2880, unstick=13}
+   * 80 s: Pause ab 58.7 min bei -86, 15, 37 (Boden true, steht auf minecraft:air), Tunnel 15 | Info: 69018 Hier ist alles abgesucht - grabe zu neuem Gestein (11 Schritte). / 69722 Hier ist alles abgesucht - grabe zu neuem Gestein (60 Schritte). / 70520 Komme hier nicht weiter - nehme eine andere Richtung. / 70641 Komme hier nicht weiter - nehme eine andere Richtung. / 70762 Komme hier nicht weiter - nehme eine andere Richtung. / 70883 Komme hier nicht weiter - nehme eine andere Richtung. / 71004 Komme hier nicht weiter - nehme eine andere Richtung. / 71125 Komme hier nicht weiter - nehme eine andere Richtung. / 71246 Komme hier nicht weiter - nehme eine andere Richtung. / 71367 Komme hier nicht weiter - nehme eine andere Richtung. / 71488 Komme hier nicht weiter - nehme eine andere Richtung. / 71609 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 71598 bridge_failed:no_support / 71600 terrain_scan / 71600 bridge_failed:no_support / 71602 bridge_failed:no_support / 71604 bridge_failed:no_support / 71606 bridge_failed:no_support / 71608 bridge_failed:no_support / 71609 unstick
+   (Laufzeit 10.1 s)
+== 01 dicht 10% #2: 60.0 min, Debris 90 abgebaut / 90 aufgehoben (90.0/h), echt gesehen 104, verpasst 14 (davon neben Lava 1)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 0, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 14
+   Bloecke 16414, vom Server zurueck 0, gesetzt 29, Kies fiel 7, Lava 0 Ticks / 0 mal, harte Stuerze 2 (max 7.6)
+   Tick: max 35.3 ms, Schnitt 0.059 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=50}
+   Gruende: {}
+   Ereignisse: {block_finished=16410, block_target=16417, ore_scan=677, path_dropped:item_gone=17, path_dropped:no_floor=5, path_dropped:off_path=14, path_dropped:target_unsafe=1, path_dropped:unsafe_next=4, phase_changed=1, route_slow:frontier=18, spot_access=145, terrain_scan=2881, unstick=14}
+   * 90 s: Pause ab 14.0 min bei -25, 14, 38 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 15591 Hier ist alles abgesucht - grabe zu neuem Gestein (22 Schritte). / 16049 Hier ist alles abgesucht - grabe zu neuem Gestein (29 Schritte). / 16417 Hier ist alles abgesucht - grabe zu neuem Gestein (29 Schritte). / 16943 Komme hier nicht weiter - nehme eine andere Richtung. / 17064 Komme hier nicht weiter - nehme eine andere Richtung. / 17185 Komme hier nicht weiter - nehme eine andere Richtung. / 17306 Komme hier nicht weiter - nehme eine andere Richtung. / 17427 Komme hier nicht weiter - nehme eine andere Richtung. / 17548 Komme hier nicht weiter - nehme eine andere Richtung. / 17669 Komme hier nicht weiter - nehme eine andere Richtung. / 17790 Komme hier nicht weiter - nehme eine andere Richtung. / 17911 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 17911 unstick / 17925 terrain_scan / 17950 terrain_scan / 17951 ore_scan / 17975 terrain_scan / 18000 terrain_scan / 18011 ore_scan / 18025 terrain_scan
+   (Laufzeit 6.5 s)
+== 01 dicht 10% #3: 60.0 min, Debris 67 abgebaut / 67 aufgehoben (67.0/h), echt gesehen 78, verpasst 11 (davon neben Lava 2)
+   Haenger: laengste Pause 28 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 0, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 4
+   Bloecke 15493, vom Server zurueck 0, gesetzt 278, Kies fiel 10, Lava 0 Ticks / 0 mal, harte Stuerze 1 (max 9.7)
+   Tick: max 58.6 ms, Schnitt 0.310 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=144}
+   Gruende: {}
+   Ereignisse: {block_finished=15489, block_target=15501, bridge_failed:timeout=4, ore_scan=665, path_dropped:item_gone=9, path_dropped:no_floor=6, path_dropped:off_path=19, path_dropped:target_unsafe=2, path_dropped:unsafe_next=8, phase_changed=1, route_slow:frontier=57, route_slow:frontier_near=1, spot_access=139, terrain_scan=2880, unstick=4}
+   (Laufzeit 24.6 s)
+== 02 Krater 50% #1: 60.0 min, Debris 12 abgebaut / 12 aufgehoben (12.0/h), echt gesehen 13, verpasst 1 (davon neben Lava 0)
+   Haenger: laengste Pause 24 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 16, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 1 / Weg 0, unstick 1
+   Bloecke 8691, vom Server zurueck 0, gesetzt 174, Kies fiel 0, Lava 372 Ticks / 36 mal, harte Stuerze 2 (max 6.6)
+   Tick: max 53.9 ms, Schnitt 0.239 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=333}
+   Gruende: {Lava-Flucht ohne sicheren Fortschritt=1, Nur wenige Finder-Kästen in dieser Gegend=15}
+   Ereignisse: {block_finished=8691, block_target=8706, bridge_failed:timeout=1, finder_decision=15, lava_escape=1, lava_escape:von_frontier=2, ore_scan=745, path_dropped:item_gone=4, path_dropped:no_floor=5, path_dropped:off_path=18, path_dropped:unsafe_next=15, phase_changed=1, route_slow:frontier=215, spot_access=20, terrain_scan=2769, unstick=1, work_stall:1=1}
+   (Laufzeit 19.7 s)
+== 02 Krater 50% #2: 60.0 min, Debris 10 abgebaut / 10 aufgehoben (10.0/h), echt gesehen 13, verpasst 3 (davon neben Lava 0)
+   Haenger: laengste Pause 83 s, >=60 s: 1, >=120 s: 0 (zusammen 83 s)
+   rtp 4, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 2 / Weg 1, unstick 4
+   Bloecke 8525, vom Server zurueck 0, gesetzt 504, Kies fiel 1, Lava 155 Ticks / 2 mal, harte Stuerze 2 (max 7.5)
+   Tick: max 53.9 ms, Schnitt 0.347 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=367}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=1, Nur wenige Finder-Kästen in dieser Gegend=3}
+   Ereignisse: {block_finished=8524, block_target=8545, bridge_failed:timeout=5, finder_decision=3, lava_escape=2, lava_escape:von_frontier=1, lava_escape:von_turn=1, ore_scan=741, path_dropped:item_gone=1, path_dropped:no_floor=4, path_dropped:off_path=23, path_dropped:unsafe_next=15, phase_changed=1, route_slow:frontier=241, spot_access=17, step_blocked:off_path=1, terrain_scan=2850, unstick=4, work_stall:1=2, work_stall:2=1}
+   * 83 s: Pause ab 57.0 min bei -11, 15, 44 (Boden true, steht auf minecraft:cobblestone), Tunnel 15 | Info: 59404 Hier ist alles abgesucht - grabe zu neuem Gestein (20 Schritte). / 60215 Hier ist alles abgesucht - grabe zu neuem Gestein (54 Schritte). / 60377 Komme seit 2 min nicht voran - verwerfe den Plan hier und schaue neu. / 61152 Komme hier nicht weiter - nehme eine andere Richtung. / 65914 Hier ist alles abgesucht - grabe zu neuem Gestein (29 Schritte). / 66294 Hier ist alles abgesucht - grabe zu neuem Gestein (59 Schritte). / 66736 Hier ist alles abgesucht - grabe zu neuem Gestein (10 Schritte). / 66850 Hier ist alles abgesucht - grabe zu neuem Gestein (5 Schritte). / 66904 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 66948 Hier ist alles abgesucht - grabe zu neuem Gestein (13 Schritte). / 69256 Komme seit 2 min nicht voran - verwerfe den Plan hier und schaue neu. / 69485 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 69575 terrain_scan / 69595 ore_scan / 69597 block_target / 69600 terrain_scan / 69602 block_finished / 69622 block_target / 69624 block_finished / 69625 terrain_scan
+   (Laufzeit 27.5 s)
+== 02 Krater 50% #3: 60.0 min, Debris 13 abgebaut / 13 aufgehoben (13.0/h), echt gesehen 13, verpasst 0 (davon neben Lava 0)
+   Haenger: laengste Pause 26 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 9, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 1 / Weg 0, unstick 5
+   Bloecke 7361, vom Server zurueck 0, gesetzt 138, Kies fiel 20, Lava 376 Ticks / 34 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 56.5 ms, Schnitt 0.149 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=222}
+   Gruende: {Lava-Flucht ohne sicheren Fortschritt=1, Nur wenige Finder-Kästen in dieser Gegend=8}
+   Ereignisse: {block_finished=7353, block_target=7373, bridge_failed:timeout=5, finder_decision=8, lava_escape=1, lava_escape:von_frontier=2, ore_scan=815, path_dropped:item_gone=1, path_dropped:no_floor=11, path_dropped:off_path=20, path_dropped:target_unsafe=4, path_dropped:unsafe_next=14, path_dropped:walk_stuck=1, phase_changed=1, route_slow:frontier=174, spot_access=15, terrain_scan=2814, unstick=5, work_stall:1=1}
+   (Laufzeit 13.0 s)
+== 03 Krater 70% #1: 60.0 min, Debris 0 abgebaut / 0 aufgehoben (0.0/h), echt gesehen 0, verpasst 0 (davon neben Lava 0)
+   Haenger: laengste Pause 3 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 184, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 299, vom Server zurueck 0, gesetzt 7, Kies fiel 0, Lava 0 Ticks / 0 mal, harte Stuerze 8 (max 9.7)
+   Tick: max 7.5 ms, Schnitt 0.005 ms
+   Gruende: {Nur wenige Finder-Kästen in dieser Gegend=184}
+   Ereignisse: {block_finished=299, block_target=299, finder_decision=184, ore_scan=561, path_dropped:no_floor=9, path_dropped:off_path=1, phase_changed=1, terrain_scan=1502}
+   (Laufzeit 2.0 s)
+== 03 Krater 70% #2: 60.0 min, Debris 0 abgebaut / 0 aufgehoben (0.0/h), echt gesehen 0, verpasst 0 (davon neben Lava 0)
+   Haenger: laengste Pause 5 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 181, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 358, vom Server zurueck 0, gesetzt 10, Kies fiel 0, Lava 0 Ticks / 0 mal, harte Stuerze 10 (max 8.6)
+   Tick: max 1.4 ms, Schnitt 0.005 ms
+   Gruende: {Nur wenige Finder-Kästen in dieser Gegend=181}
+   Ereignisse: {block_finished=358, block_target=359, finder_decision=181, ore_scan=565, path_dropped:no_floor=9, phase_changed=1, terrain_scan=1520}
+   (Laufzeit 2.0 s)
+== 03 Krater 70% #3: 60.0 min, Debris 0 abgebaut / 0 aufgehoben (0.0/h), echt gesehen 0, verpasst 0 (davon neben Lava 0)
+   Haenger: laengste Pause 6 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 179, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 400, vom Server zurueck 0, gesetzt 52, Kies fiel 0, Lava 0 Ticks / 0 mal, harte Stuerze 9 (max 10.8)
+   Tick: max 4.6 ms, Schnitt 0.005 ms
+   Gruende: {Nur wenige Finder-Kästen in dieser Gegend=179}
+   Ereignisse: {block_finished=400, block_target=400, finder_decision=179, ore_scan=562, path_dropped:no_floor=8, phase_changed=1, terrain_scan=1536}
+   (Laufzeit 2.1 s)
+== 04 gemischt Inseln #1: 60.0 min, Debris 30 abgebaut / 30 aufgehoben (30.0/h), echt gesehen 35, verpasst 5 (davon neben Lava 1)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 1, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 14
+   Bloecke 10271, vom Server zurueck 0, gesetzt 96, Kies fiel 17, Lava 387 Ticks / 38 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 46.9 ms, Schnitt 0.098 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=139}
+   Gruende: {Lava-Flucht ohne sicheren Fortschritt=1}
+   Ereignisse: {block_finished=10263, block_target=10278, bridge_failed:no_support=3, lava_escape=2, lava_escape:von_frontier=3, ore_scan=786, path_dropped:item_gone=9, path_dropped:no_floor=8, path_dropped:off_path=16, path_dropped:target_unsafe=3, path_dropped:unsafe_next=6, phase_changed=1, route_slow:frontier=107, route_slow:frontier_near=2, spot_access=43, terrain_scan=2873, unstick=14}
+   * 90 s: Pause ab 46.5 min bei 87, 14, -126 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 55186 Hier ist alles abgesucht - grabe zu neuem Gestein (8 Schritte). / 55300 Hier ist alles abgesucht - grabe zu neuem Gestein (9 Schritte). / 55578 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 55975 Komme hier nicht weiter - nehme eine andere Richtung. / 56096 Komme hier nicht weiter - nehme eine andere Richtung. / 56217 Komme hier nicht weiter - nehme eine andere Richtung. / 56338 Komme hier nicht weiter - nehme eine andere Richtung. / 56459 Komme hier nicht weiter - nehme eine andere Richtung. / 56580 Komme hier nicht weiter - nehme eine andere Richtung. / 56701 Komme hier nicht weiter - nehme eine andere Richtung. / 56822 Komme hier nicht weiter - nehme eine andere Richtung. / 56943 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 56943 unstick / 56949 terrain_scan / 56974 terrain_scan / 56992 ore_scan / 56999 terrain_scan / 57024 terrain_scan / 57049 terrain_scan / 57052 ore_scan
+   (Laufzeit 9.5 s)
+== 04 gemischt Inseln #2: 60.0 min, Debris 19 abgebaut / 19 aufgehoben (19.0/h), echt gesehen 23, verpasst 4 (davon neben Lava 0)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 4, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 14
+   Bloecke 10122, vom Server zurueck 0, gesetzt 97, Kies fiel 16, Lava 742 Ticks / 71 mal, harte Stuerze 2 (max 7.6)
+   Tick: max 40.6 ms, Schnitt 0.076 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=99}
+   Gruende: {Lava-Flucht ohne sicheren Fortschritt=2, Nur wenige Finder-Kästen in dieser Gegend=2}
+   Ereignisse: {block_finished=10115, block_target=10131, finder_decision=2, lava_escape=1, lava_escape:von_frontier=3, ore_scan=763, path_dropped:item_gone=5, path_dropped:no_floor=11, path_dropped:off_path=24, path_dropped:target_unsafe=3, path_dropped:unsafe_next=11, phase_changed=1, route_slow:frontier=72, route_slow:frontier_near=7, spot_access=31, step_blocked:no_floor=1, terrain_scan=2851, unstick=14}
+   * 90 s: Pause ab 30.5 min bei 0, 14, 121 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 36038 Hier ist alles abgesucht - grabe zu neuem Gestein (7 Schritte). / 36273 Hier ist alles abgesucht - grabe zu neuem Gestein (15 Schritte). / 36438 Hier ist alles abgesucht - grabe zu neuem Gestein (11 Schritte). / 36658 Komme hier nicht weiter - nehme eine andere Richtung. / 36779 Komme hier nicht weiter - nehme eine andere Richtung. / 36900 Komme hier nicht weiter - nehme eine andere Richtung. / 37021 Komme hier nicht weiter - nehme eine andere Richtung. / 37142 Komme hier nicht weiter - nehme eine andere Richtung. / 37263 Komme hier nicht weiter - nehme eine andere Richtung. / 37384 Komme hier nicht weiter - nehme eine andere Richtung. / 37505 Komme hier nicht weiter - nehme eine andere Richtung. / 37626 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 37626 unstick / 37631 terrain_scan / 37638 ore_scan / 37656 terrain_scan / 37681 terrain_scan / 37698 ore_scan / 37706 terrain_scan / 37731 terrain_scan
+   (Laufzeit 7.8 s)
+== 04 gemischt Inseln #3: 60.0 min, Debris 9 abgebaut / 9 aufgehoben (9.0/h), echt gesehen 11, verpasst 2 (davon neben Lava 0)
+   Haenger: laengste Pause 39 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 43, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 2 / Weg 1, unstick 3
+   Bloecke 6694, vom Server zurueck 0, gesetzt 291, Kies fiel 0, Lava 181 Ticks / 3 mal, harte Stuerze 3 (max 6.6)
+   Tick: max 72.3 ms, Schnitt 0.329 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=465}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=1, Nur wenige Finder-Kästen in dieser Gegend=42}
+   Ereignisse: {block_finished=6694, block_target=6701, bridge_failed:no_support=120, bridge_failed:timeout=2, finder_decision=42, lava_escape=1, lava_escape:von_turn=1, ore_scan=714, path_dropped:item_gone=4, path_dropped:no_floor=6, path_dropped:off_path=20, path_dropped:unsafe_next=7, phase_changed=1, route_slow:frontier=308, spot_access=24, terrain_scan=2556, unstick=3, work_stall:1=2, work_stall:2=1}
+   (Laufzeit 26.0 s)
+== 05 Lavasee #1: 60.0 min, Debris 14 abgebaut / 14 aufgehoben (14.0/h), echt gesehen 23, verpasst 9 (davon neben Lava 3)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 3, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 1 / Weg 1, unstick 26
+   Bloecke 8414, vom Server zurueck 0, gesetzt 151, Kies fiel 4, Lava 448 Ticks / 43 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 57.3 ms, Schnitt 0.268 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=502}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=1, Lava-Flucht ohne sicheren Fortschritt=1, Nur wenige Finder-Kästen in dieser Gegend=1}
+   Ereignisse: {block_finished=8412, block_target=8430, finder_decision=1, lava_escape=6, lava_escape:von_frontier=7, ore_scan=793, path_dropped:item_gone=7, path_dropped:no_floor=6, path_dropped:off_path=23, path_dropped:target_unsafe=1, path_dropped:unsafe_next=13, phase_changed=1, route_slow:frontier=442, route_slow:frontier_near=2, server_reset=1, spot_access=14, terrain_scan=2859, unstick=26, work_stall:1=1, work_stall:2=1}
+   * 90 s: Pause ab 19.7 min bei -25, 14, -26 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 23162 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 23220 Hier ist alles abgesucht - grabe zu neuem Gestein (28 Schritte). / 23415 Hier ist alles abgesucht - grabe zu neuem Gestein (9 Schritte). / 23707 Komme hier nicht weiter - nehme eine andere Richtung. / 23828 Komme hier nicht weiter - nehme eine andere Richtung. / 23949 Komme hier nicht weiter - nehme eine andere Richtung. / 24070 Komme hier nicht weiter - nehme eine andere Richtung. / 24191 Komme hier nicht weiter - nehme eine andere Richtung. / 24312 Komme hier nicht weiter - nehme eine andere Richtung. / 24433 Komme hier nicht weiter - nehme eine andere Richtung. / 24554 Komme hier nicht weiter - nehme eine andere Richtung. / 24675 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 24675 unstick / 24683 terrain_scan / 24689 ore_scan / 24708 terrain_scan / 24733 terrain_scan / 24749 ore_scan / 24758 terrain_scan / 24783 terrain_scan
+   (Laufzeit 21.8 s)
+== 05 Lavasee #2: 60.0 min, Debris 26 abgebaut / 26 aufgehoben (26.0/h), echt gesehen 30, verpasst 4 (davon neben Lava 1)
+   Haenger: laengste Pause 17 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 20, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 1
+   Bloecke 10018, vom Server zurueck 0, gesetzt 143, Kies fiel 0, Lava 55 Ticks / 4 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 64.6 ms, Schnitt 0.244 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=359}
+   Gruende: {Der Tunnel kommt hier nicht weiter (Lava, Leere)=1, Nur wenige Finder-Kästen in dieser Gegend=19}
+   Ereignisse: {block_finished=10018, block_target=10032, finder_decision=19, lava_escape=4, lava_escape:von_frontier=4, ore_scan=720, path_dropped:item_gone=8, path_dropped:no_floor=1, path_dropped:off_path=22, path_dropped:unsafe_next=10, phase_changed=1, route_slow:frontier=303, server_reset=1, spot_access=29, step_blocked:off_path=1, terrain_scan=2733, unstick=1}
+   (Laufzeit 19.8 s)
+== 05 Lavasee #3: 60.0 min, Debris 17 abgebaut / 17 aufgehoben (17.0/h), echt gesehen 22, verpasst 5 (davon neben Lava 1)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 23, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 1 / Weg 1, unstick 25
+   Bloecke 9009, vom Server zurueck 0, gesetzt 105, Kies fiel 11, Lava 395 Ticks / 37 mal, harte Stuerze 1 (max 4.8)
+   Tick: max 133.7 ms, Schnitt 0.232 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=421}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=1, Lava-Flucht ohne sicheren Fortschritt=1, Nur wenige Finder-Kästen in dieser Gegend=21}
+   Ereignisse: {block_finished=9004, block_target=9019, finder_decision=21, lava_escape=2, lava_escape:von_frontier=3, ore_scan=729, path_dropped:item_gone=2, path_dropped:no_floor=9, path_dropped:off_path=22, path_dropped:target_unsafe=2, path_dropped:unsafe_next=13, phase_changed=1, route_slow:frontier=368, spot_access=20, terrain_scan=2710, unstick=25, work_stall:1=1, work_stall:2=1}
+   * 90 s: Pause ab 1.2 min bei -34, 14, 15 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 1039 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 1170 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 1209 Hier ist alles abgesucht - grabe zu neuem Gestein (7 Schritte). / 1575 Komme hier nicht weiter - nehme eine andere Richtung. / 1696 Komme hier nicht weiter - nehme eine andere Richtung. / 1817 Komme hier nicht weiter - nehme eine andere Richtung. / 1938 Komme hier nicht weiter - nehme eine andere Richtung. / 2059 Komme hier nicht weiter - nehme eine andere Richtung. / 2180 Komme hier nicht weiter - nehme eine andere Richtung. / 2301 Komme hier nicht weiter - nehme eine andere Richtung. / 2422 Komme hier nicht weiter - nehme eine andere Richtung. / 2543 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 2543 unstick / 2550 terrain_scan / 2560 ore_scan / 2575 terrain_scan / 2600 terrain_scan / 2620 ore_scan / 2625 terrain_scan / 2650 terrain_scan
+   (Laufzeit 19.1 s)
+== 06 Seelensand-Tal #1: 60.0 min, Debris 15 abgebaut / 15 aufgehoben (15.0/h), echt gesehen 16, verpasst 1 (davon neben Lava 0)
+   Haenger: laengste Pause 99 s, >=60 s: 5, >=120 s: 0 (zusammen 458 s)
+   rtp 3, Farmer-Reset 4, Fortschritts-Reset 0, Waechter Reset 4 / Weg 2, unstick 82
+   Bloecke 7122, vom Server zurueck 0, gesetzt 84, Kies fiel 13, Lava 79 Ticks / 13 mal, harte Stuerze 5 (max 8.6)
+   Tick: max 43.9 ms, Schnitt 0.072 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=72}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=2, Nur wenige Finder-Kästen in dieser Gegend=1}
+   Ereignisse: {block_finished=7115, block_target=7124, finder_decision=1, lava_escape=10, lava_escape:von_frontier=10, ore_scan=787, path_dropped:item_gone=3, path_dropped:no_floor=6, path_dropped:off_path=26, path_dropped:target_unsafe=2, path_dropped:unsafe_next=4, phase_changed=1, route_slow:frontier=45, server_reset=1, spot_access=17, terrain_scan=2859, unstick=82, work_stall:1=4, work_stall:2=2}
+   * 90 s: Pause ab 3.8 min bei -67, 14, -54 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 4078 Hier ist alles abgesucht - grabe zu neuem Gestein (8 Schritte). / 4119 Hier ist alles abgesucht - grabe zu neuem Gestein (26 Schritte). / 4287 Hier ist alles abgesucht - grabe zu neuem Gestein (5 Schritte). / 4615 Komme hier nicht weiter - nehme eine andere Richtung. / 4736 Komme hier nicht weiter - nehme eine andere Richtung. / 4857 Komme hier nicht weiter - nehme eine andere Richtung. / 4978 Komme hier nicht weiter - nehme eine andere Richtung. / 5099 Komme hier nicht weiter - nehme eine andere Richtung. / 5220 Komme hier nicht weiter - nehme eine andere Richtung. / 5341 Komme hier nicht weiter - nehme eine andere Richtung. / 5462 Komme hier nicht weiter - nehme eine andere Richtung. / 5583 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 5583 unstick / 5600 terrain_scan / 5620 ore_scan / 5625 terrain_scan / 5650 terrain_scan / 5675 terrain_scan / 5680 ore_scan / 5700 terrain_scan
+   * 90 s: Pause ab 6.0 min bei -70, 14, -58 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 6821 Hier ist alles abgesucht - grabe zu neuem Gestein (5 Schritte). / 6877 Hier ist alles abgesucht - grabe zu neuem Gestein (7 Schritte). / 6932 Hier ist alles abgesucht - grabe zu neuem Gestein (15 Schritte). / 7285 Komme hier nicht weiter - nehme eine andere Richtung. / 7406 Komme hier nicht weiter - nehme eine andere Richtung. / 7527 Komme hier nicht weiter - nehme eine andere Richtung. / 7648 Komme hier nicht weiter - nehme eine andere Richtung. / 7769 Komme hier nicht weiter - nehme eine andere Richtung. / 7890 Komme hier nicht weiter - nehme eine andere Richtung. / 8011 Komme hier nicht weiter - nehme eine andere Richtung. / 8132 Komme hier nicht weiter - nehme eine andere Richtung. / 8253 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 8253 unstick / 8262 ore_scan / 8270 terrain_scan / 8295 terrain_scan / 8320 terrain_scan / 8322 ore_scan / 8345 terrain_scan / 8370 terrain_scan
+   * 90 s: Pause ab 23.5 min bei -76, 14, -85 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 27657 Hier ist alles abgesucht - grabe zu neuem Gestein (10 Schritte). / 27933 Hier ist alles abgesucht - grabe zu neuem Gestein (11 Schritte). / 27995 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 28337 Komme hier nicht weiter - nehme eine andere Richtung. / 28458 Komme hier nicht weiter - nehme eine andere Richtung. / 28579 Komme hier nicht weiter - nehme eine andere Richtung. / 28700 Komme hier nicht weiter - nehme eine andere Richtung. / 28821 Komme hier nicht weiter - nehme eine andere Richtung. / 28942 Komme hier nicht weiter - nehme eine andere Richtung. / 29063 Komme hier nicht weiter - nehme eine andere Richtung. / 29184 Komme hier nicht weiter - nehme eine andere Richtung. / 29305 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 29305 unstick / 29306 terrain_scan / 29306 ore_scan / 29331 terrain_scan / 29356 terrain_scan / 29366 ore_scan / 29381 terrain_scan / 29406 terrain_scan
+   * 99 s: Pause ab 32.4 min bei -57, 14, -17 (Boden true, steht auf minecraft:air), Tunnel 15 | Info: 38477 Hier ist alles abgesucht - grabe zu neuem Gestein (24 Schritte). / 38578 Hier ist alles abgesucht - grabe zu neuem Gestein (11 Schritte). / 38672 Hier ist alles abgesucht - grabe zu neuem Gestein (20 Schritte). / 38781 Hier ist alles abgesucht - grabe zu neuem Gestein (10 Schritte). / 39132 Komme hier nicht weiter - nehme eine andere Richtung. / 39253 Komme hier nicht weiter - nehme eine andere Richtung. / 39374 Komme hier nicht weiter - nehme eine andere Richtung. / 39495 Komme hier nicht weiter - nehme eine andere Richtung. / 39616 Komme hier nicht weiter - nehme eine andere Richtung. / 39737 Komme hier nicht weiter - nehme eine andere Richtung. / 39858 Komme hier nicht weiter - nehme eine andere Richtung. / 39979 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 39939 ore_scan / 39942 terrain_scan / 39967 terrain_scan / 39979 unstick / 39992 terrain_scan / 40000 ore_scan / 40017 terrain_scan / 40042 terrain_scan
+   * 90 s: Pause ab 42.9 min bei 45, 15, 114 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 50825 Hier ist alles abgesucht - grabe zu neuem Gestein (40 Schritte). / 51021 Hier ist alles abgesucht - grabe zu neuem Gestein (10 Schritte). / 51069 Hier ist alles abgesucht - grabe zu neuem Gestein (38 Schritte). / 51588 Komme hier nicht weiter - nehme eine andere Richtung. / 51709 Komme hier nicht weiter - nehme eine andere Richtung. / 51830 Komme hier nicht weiter - nehme eine andere Richtung. / 51951 Komme hier nicht weiter - nehme eine andere Richtung. / 52072 Komme hier nicht weiter - nehme eine andere Richtung. / 52193 Komme hier nicht weiter - nehme eine andere Richtung. / 52314 Komme hier nicht weiter - nehme eine andere Richtung. / 52435 Komme hier nicht weiter - nehme eine andere Richtung. / 52556 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 52556 unstick / 52571 terrain_scan / 52578 ore_scan / 52596 terrain_scan / 52621 terrain_scan / 52638 ore_scan / 52646 terrain_scan / 52671 terrain_scan
+   (Laufzeit 7.7 s)
+== 06 Seelensand-Tal #2: 60.0 min, Debris 8 abgebaut / 8 aufgehoben (8.0/h), echt gesehen 13, verpasst 5 (davon neben Lava 0)
+   Haenger: laengste Pause 97 s, >=60 s: 2, >=120 s: 0 (zusammen 188 s)
+   rtp 2, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 2 / Weg 1, unstick 26
+   Bloecke 7915, vom Server zurueck 0, gesetzt 110, Kies fiel 11, Lava 48 Ticks / 2 mal, harte Stuerze 1 (max 6.6)
+   Tick: max 52.0 ms, Schnitt 0.180 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=207}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=1, Nur wenige Finder-Kästen in dieser Gegend=1}
+   Ereignisse: {block_finished=7910, block_target=7923, finder_decision=1, lava_escape=2, lava_escape:von_frontier=2, ore_scan=716, path_dropped:item_gone=1, path_dropped:no_floor=9, path_dropped:off_path=14, path_dropped:target_unsafe=2, path_dropped:unsafe_next=8, phase_changed=1, route_slow:frontier=140, spot_access=18, step_blocked:no_floor=1, terrain_scan=2865, unstick=26, work_stall:1=2, work_stall:2=1}
+   * 91 s: Pause ab 3.6 min bei 58, 14, 64 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 2327 Hier ist alles abgesucht - grabe zu neuem Gestein (11 Schritte). / 3907 Hier ist alles abgesucht - grabe zu neuem Gestein (13 Schritte). / 4039 Hier ist alles abgesucht - grabe zu neuem Gestein (11 Schritte). / 4456 Komme hier nicht weiter - nehme eine andere Richtung. / 4577 Komme hier nicht weiter - nehme eine andere Richtung. / 4698 Komme hier nicht weiter - nehme eine andere Richtung. / 4819 Komme hier nicht weiter - nehme eine andere Richtung. / 4940 Komme hier nicht weiter - nehme eine andere Richtung. / 5061 Komme hier nicht weiter - nehme eine andere Richtung. / 5182 Komme hier nicht weiter - nehme eine andere Richtung. / 5303 Komme hier nicht weiter - nehme eine andere Richtung. / 5424 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 5400 terrain_scan / 5424 unstick / 5425 terrain_scan / 5438 ore_scan / 5450 terrain_scan / 5475 terrain_scan / 5498 ore_scan / 5500 terrain_scan
+   * 97 s: Pause ab 56.8 min bei -120, 15, 11 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 66215 Hier ist alles abgesucht - grabe zu neuem Gestein (14 Schritte). / 66282 Hier ist alles abgesucht - grabe zu neuem Gestein (7 Schritte). / 66337 Hier ist alles abgesucht - grabe zu neuem Gestein (30 Schritte). / 66551 Hier ist alles abgesucht - grabe zu neuem Gestein (17 Schritte). / 66747 Hier ist alles abgesucht - grabe zu neuem Gestein (10 Schritte). / 66837 Hier ist alles abgesucht - grabe zu neuem Gestein (25 Schritte). / 67015 Hier ist alles abgesucht - grabe zu neuem Gestein (44 Schritte). / 67408 Hier ist alles abgesucht - grabe zu neuem Gestein (22 Schritte). / 67543 Hier ist alles abgesucht - grabe zu neuem Gestein (7 Schritte). / 67637 Hier ist alles abgesucht - grabe zu neuem Gestein (51 Schritte). / 67695 In Lava gefallen - schwimme raus. / 67763 Aus der Lava raus. | Ereignisse: 69261 ore_scan / 69275 terrain_scan / 69300 terrain_scan / 69321 ore_scan / 69325 terrain_scan / 69350 terrain_scan / 69375 terrain_scan / 69381 ore_scan
+   (Laufzeit 15.4 s)
+== 06 Seelensand-Tal #3: 60.0 min, Debris 27 abgebaut / 27 aufgehoben (27.0/h), echt gesehen 30, verpasst 3 (davon neben Lava 0)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 0, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 3 / Weg 0, unstick 18
+   Bloecke 8738, vom Server zurueck 0, gesetzt 157, Kies fiel 16, Lava 56 Ticks / 2 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 65.2 ms, Schnitt 0.193 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=204}
+   Gruende: {}
+   Ereignisse: {block_finished=8731, block_target=8743, bridge_failed:no_support=240, lava_escape=2, lava_escape:von_frontier=2, ore_scan=678, path_dropped:item_gone=6, path_dropped:no_floor=4, path_dropped:off_path=12, path_dropped:target_unsafe=3, path_dropped:unsafe_next=5, phase_changed=1, route_slow:frontier=96, spot_access=30, terrain_scan=2881, unstick=18, work_stall:1=3}
+   * 90 s: Pause ab 3.7 min bei -43, 14, -23 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 2848 Hier ist alles abgesucht - grabe zu neuem Gestein (8 Schritte). / 3903 Hier ist alles abgesucht - grabe zu neuem Gestein (14 Schritte). / 4056 Hier ist alles abgesucht - grabe zu neuem Gestein (20 Schritte). / 4612 Komme hier nicht weiter - nehme eine andere Richtung. / 4733 Komme hier nicht weiter - nehme eine andere Richtung. / 4854 Komme hier nicht weiter - nehme eine andere Richtung. / 4975 Komme hier nicht weiter - nehme eine andere Richtung. / 5096 Komme hier nicht weiter - nehme eine andere Richtung. / 5217 Komme hier nicht weiter - nehme eine andere Richtung. / 5338 Komme hier nicht weiter - nehme eine andere Richtung. / 5459 Komme hier nicht weiter - nehme eine andere Richtung. / 5580 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 5575 terrain_scan / 5580 unstick / 5600 terrain_scan / 5621 ore_scan / 5625 terrain_scan / 5650 terrain_scan / 5675 terrain_scan / 5681 ore_scan
+   (Laufzeit 16.5 s)
+== 07 Gruben und Klippen #1: 60.0 min, Debris 67 abgebaut / 67 aufgehoben (67.0/h), echt gesehen 70, verpasst 3 (davon neben Lava 0)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 1, Farmer-Reset 2, Fortschritts-Reset 1, Waechter Reset 1 / Weg 1, unstick 28
+   Bloecke 12344, vom Server zurueck 0, gesetzt 82, Kies fiel 12, Lava 12 Ticks / 1 mal, harte Stuerze 3 (max 5.7)
+   Tick: max 43.1 ms, Schnitt 0.093 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=100}
+   Gruende: {Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=1}
+   Ereignisse: {block_finished=12338, block_target=12354, bridge_failed:no_support=60, bridge_failed:timeout=1, lava_escape=1, lava_escape:von_frontier=1, ore_scan=778, path_dropped:item_gone=16, path_dropped:no_floor=4, path_dropped:off_path=22, path_dropped:target_unsafe=2, path_dropped:unsafe_next=9, phase_changed=1, route_slow:frontier=57, spot_access=73, terrain_scan=2874, unstick=28, work_stall:1=1, work_stall:2=1}
+   * 90 s: Pause ab 7.6 min bei 12, 14, -51 (Boden true, steht auf minecraft:air), Tunnel 15 | Info: 8255 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 8408 Hier ist alles abgesucht - grabe zu neuem Gestein (20 Schritte). / 8746 Hier ist alles abgesucht - grabe zu neuem Gestein (9 Schritte). / 9257 Komme hier nicht weiter - nehme eine andere Richtung. / 9378 Komme hier nicht weiter - nehme eine andere Richtung. / 9499 Komme hier nicht weiter - nehme eine andere Richtung. / 9620 Komme hier nicht weiter - nehme eine andere Richtung. / 9741 Komme hier nicht weiter - nehme eine andere Richtung. / 9862 Komme hier nicht weiter - nehme eine andere Richtung. / 9983 Komme hier nicht weiter - nehme eine andere Richtung. / 10104 Komme hier nicht weiter - nehme eine andere Richtung. / 10225 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 10225 terrain_scan / 10225 unstick / 10232 ore_scan / 10250 terrain_scan / 10275 terrain_scan / 10292 ore_scan / 10300 terrain_scan / 10325 terrain_scan
+   (Laufzeit 9.1 s)
+== 07 Gruben und Klippen #2: 60.0 min, Debris 45 abgebaut / 45 aufgehoben (45.0/h), echt gesehen 48, verpasst 3 (davon neben Lava 0)
+   Haenger: laengste Pause 21 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 0, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 11811, vom Server zurueck 0, gesetzt 82, Kies fiel 1, Lava 13 Ticks / 2 mal, harte Stuerze 3 (max 4.8)
+   Tick: max 50.6 ms, Schnitt 0.110 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=154}
+   Gruende: {}
+   Ereignisse: {block_finished=11810, block_target=11829, bridge_failed:no_support=3, lava_escape=2, lava_escape:von_frontier=2, ore_scan=753, path_dropped:item_gone=13, path_dropped:no_floor=6, path_dropped:off_path=28, path_dropped:unsafe_next=15, phase_changed=1, route_slow:frontier=99, spot_access=64, step_blocked:no_floor=1, terrain_scan=2880}
+   (Laufzeit 10.3 s)
+== 07 Gruben und Klippen #3: 60.0 min, Debris 40 abgebaut / 40 aufgehoben (40.0/h), echt gesehen 48, verpasst 8 (davon neben Lava 1)
+   Haenger: laengste Pause 18 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 0, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 12612, vom Server zurueck 0, gesetzt 212, Kies fiel 8, Lava 27 Ticks / 1 mal, harte Stuerze 0 (max 8.5)
+   Tick: max 40.9 ms, Schnitt 0.206 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=278}
+   Gruende: {}
+   Ereignisse: {block_finished=12610, block_target=12620, lava_escape=1, lava_escape:von_bridge=1, ore_scan=741, path_dropped:debris_out_of_range=1, path_dropped:item_gone=8, path_dropped:no_floor=4, path_dropped:off_path=21, path_dropped:target_unsafe=1, path_dropped:unsafe_next=5, path_dropped:walk_stuck=1, phase_changed=1, route_slow:frontier=93, spot_access=65, terrain_scan=2880}
+   (Laufzeit 17.2 s)
+== 08 Server setzt zurueck #1: 60.0 min, Debris 9 abgebaut / 9 aufgehoben (9.0/h), echt gesehen 14, verpasst 5 (davon neben Lava 1)
+   Haenger: laengste Pause 95 s, >=60 s: 1, >=120 s: 0 (zusammen 95 s)
+   rtp 6, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 2 / Weg 0, unstick 14
+   Bloecke 5501, vom Server zurueck 2297, gesetzt 37, Kies fiel 0, Lava 53 Ticks / 1 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 39.9 ms, Schnitt 0.039 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=26}
+   Gruende: {Der Server laesst hier nichts abbauen (geschuetzt?)=4, Der Tunnel kommt hier nicht weiter (Lava, Leere)=1, Nur wenige Finder-Kästen in dieser Gegend=1}
+   Ereignisse: {block_finished=7798, block_target=8123, bridge_failed:timeout=5, finder_decision=1, lava_escape=1, lava_escape:von_frontier=1, ore_scan=380, path_dropped:debris_gone=4, path_dropped:no_floor=1, path_dropped:off_path=6, path_dropped:target_unreachable=20, path_dropped:unsafe_next=10, phase_changed=1, route_slow:frontier=13, server_reset=1470, spot_access=38, terrain_scan=2836, unstick=14, work_stall:1=2}
+   * 95 s: Pause ab 56.5 min bei -78, 14, 116 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 67594 Block bei -85 16 115 nicht abgebaut (Versuch 2/5) - 0,7 s Pause, dann nochmal. / 67706 Block bei -78 15 115 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 67778 Block bei -78 16 116 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 67960 Komme hier nicht weiter - nehme eine andere Richtung. / 68081 Komme hier nicht weiter - nehme eine andere Richtung. / 68202 Komme hier nicht weiter - nehme eine andere Richtung. / 68323 Komme hier nicht weiter - nehme eine andere Richtung. / 68444 Komme hier nicht weiter - nehme eine andere Richtung. / 68565 Komme hier nicht weiter - nehme eine andere Richtung. / 68686 Komme hier nicht weiter - nehme eine andere Richtung. / 68807 Komme hier nicht weiter - nehme eine andere Richtung. / 68928 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 68831 terrain_scan / 68833 ore_scan / 68856 terrain_scan / 68881 terrain_scan / 68893 ore_scan / 68906 terrain_scan / 68928 unstick / 68931 terrain_scan
+   (Laufzeit 5.6 s)
+== 08 Server setzt zurueck #2: 60.0 min, Debris 14 abgebaut / 14 aufgehoben (14.0/h), echt gesehen 18, verpasst 4 (davon neben Lava 0)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 4, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 2 / Weg 2, unstick 27
+   Bloecke 5384, vom Server zurueck 1904, gesetzt 55, Kies fiel 1, Lava 65 Ticks / 2 mal, harte Stuerze 1 (max 6.6)
+   Tick: max 29.8 ms, Schnitt 0.033 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=13}
+   Gruende: {Der Server laesst hier nichts abbauen (geschuetzt?)=2, Kommt hier seit # min nicht voran (kein neues Gestein, kein Debris)=2}
+   Ereignisse: {block_finished=7287, block_target=7529, bridge_failed:timeout=6, lava_escape=2, lava_escape:von_frontier=2, ore_scan=480, path_dropped:debris_gone=2, path_dropped:item_gone=3, path_dropped:no_floor=1, path_dropped:off_path=5, path_dropped:target_unreachable=2, path_dropped:unsafe_next=12, phase_changed=1, route_slow:frontier=14, server_reset=1239, spot_access=28, terrain_scan=2850, unstick=27, work_stall:1=2, work_stall:2=2}
+   * 90 s: Pause ab 17.8 min bei -84, 14, 0 (Boden true, steht auf minecraft:soul_sand), Tunnel 15 | Info: 21284 Block bei -82 14 4 nicht abgebaut (Versuch 3/5) - 0,7 s Pause, dann nochmal. / 21338 Block bei -83 15 2 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 21367 Block bei -83 15 0 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 21527 Komme hier nicht weiter - nehme eine andere Richtung. / 21648 Komme hier nicht weiter - nehme eine andere Richtung. / 21769 Komme hier nicht weiter - nehme eine andere Richtung. / 21890 Komme hier nicht weiter - nehme eine andere Richtung. / 22011 Komme hier nicht weiter - nehme eine andere Richtung. / 22132 Komme hier nicht weiter - nehme eine andere Richtung. / 22253 Komme hier nicht weiter - nehme eine andere Richtung. / 22374 Komme hier nicht weiter - nehme eine andere Richtung. / 22495 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 22495 terrain_scan / 22495 unstick / 22508 ore_scan / 22520 terrain_scan / 22545 terrain_scan / 22568 ore_scan / 22570 terrain_scan / 22595 terrain_scan
+   (Laufzeit 5.1 s)
+== 08 Server setzt zurueck #3: 60.0 min, Debris 13 abgebaut / 13 aufgehoben (13.0/h), echt gesehen 14, verpasst 1 (davon neben Lava 0)
+   Haenger: laengste Pause 90 s, >=60 s: 1, >=120 s: 0 (zusammen 90 s)
+   rtp 1, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 15
+   Bloecke 6060, vom Server zurueck 2011, gesetzt 52, Kies fiel 1, Lava 0 Ticks / 0 mal, harte Stuerze 1 (max 6.6)
+   Tick: max 36.8 ms, Schnitt 0.041 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=34}
+   Gruende: {Der Server laesst hier nichts abbauen (geschuetzt?)=1}
+   Ereignisse: {block_finished=8070, block_target=8280, bridge_failed:timeout=12, ore_scan=422, path_dropped:debris_gone=3, path_dropped:item_gone=2, path_dropped:no_floor=5, path_dropped:off_path=11, path_dropped:target_unreachable=3, path_dropped:unsafe_next=16, phase_changed=1, route_slow:frontier=29, route_slow:frontier_near=1, server_reset=1315, spot_access=33, terrain_scan=2873, unstick=15}
+   * 90 s: Pause ab 21.9 min bei -90, 14, -111 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 26219 Block bei -93 15 -111 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 26259 Block bei -90 16 -111 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 26275 Block bei -90 15 -111 nicht abgebaut (Versuch 1/5) - 0,7 s Pause, dann nochmal. / 26413 Komme hier nicht weiter - nehme eine andere Richtung. / 26534 Komme hier nicht weiter - nehme eine andere Richtung. / 26655 Komme hier nicht weiter - nehme eine andere Richtung. / 26776 Komme hier nicht weiter - nehme eine andere Richtung. / 26897 Komme hier nicht weiter - nehme eine andere Richtung. / 27018 Komme hier nicht weiter - nehme eine andere Richtung. / 27139 Komme hier nicht weiter - nehme eine andere Richtung. / 27260 Komme hier nicht weiter - nehme eine andere Richtung. / 27381 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 27381 unstick / 27398 terrain_scan / 27423 terrain_scan / 27441 ore_scan / 27448 terrain_scan / 27473 terrain_scan / 27498 terrain_scan / 27501 ore_scan
+   (Laufzeit 5.5 s)
+== 09 falsches Magma #1: 60.0 min, Debris 1 abgebaut / 1 aufgehoben (1.0/h), echt gesehen 2, verpasst 1 (davon neben Lava 0)
+   Haenger: laengste Pause 26 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 16, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 7213, vom Server zurueck 0, gesetzt 101, Kies fiel 16, Lava 838 Ticks / 73 mal, harte Stuerze 1 (max 7.5)
+   Tick: max 63.1 ms, Schnitt 0.124 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=200}
+   Gruende: {Lava-Flucht ohne sicheren Fortschritt=2, Nur wenige Finder-Kästen in dieser Gegend=14}
+   Ereignisse: {block_finished=7206, block_target=7219, finder_decision=14, lava_escape=3, lava_escape:von_frontier=5, ore_scan=825, path_dropped:no_floor=6, path_dropped:off_path=23, path_dropped:target_unsafe=3, path_dropped:unsafe_next=7, phase_changed=1, route_slow:frontier=154, spot_access=11, terrain_scan=2765}
+   (Laufzeit 11.4 s)
+== 09 falsches Magma #2: 60.0 min, Debris 14 abgebaut / 14 aufgehoben (14.0/h), echt gesehen 14, verpasst 0 (davon neben Lava 0)
+   Haenger: laengste Pause 43 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 101, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 0
+   Bloecke 4163, vom Server zurueck 0, gesetzt 43, Kies fiel 0, Lava 27 Ticks / 1 mal, harte Stuerze 5 (max 9.7)
+   Tick: max 64.9 ms, Schnitt 0.092 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=151}
+   Gruende: {Der Tunnel kommt hier nicht weiter (Lava, Leere)=1, Nur wenige Finder-Kästen in dieser Gegend=100}
+   Ereignisse: {block_finished=4163, block_target=4182, finder_decision=100, lava_escape=1, lava_escape:von_frontier=1, ore_scan=669, path_dropped:item_gone=3, path_dropped:no_floor=7, path_dropped:off_path=8, path_dropped:unsafe_next=15, phase_changed=1, route_slow:frontier=121, spot_access=10, terrain_scan=2122}
+   (Laufzeit 8.6 s)
+== 09 falsches Magma #3: 60.0 min, Debris 11 abgebaut / 11 aufgehoben (11.0/h), echt gesehen 14, verpasst 3 (davon neben Lava 0)
+   Haenger: laengste Pause 92 s, >=60 s: 1, >=120 s: 0 (zusammen 92 s)
+   rtp 1, Farmer-Reset 1, Fortschritts-Reset 0, Waechter Reset 2 / Weg 0, unstick 13
+   Bloecke 8261, vom Server zurueck 0, gesetzt 87, Kies fiel 0, Lava 59 Ticks / 3 mal, harte Stuerze 3 (max 6.6)
+   Tick: max 51.4 ms, Schnitt 0.351 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=297}
+   Gruende: {Nur wenige Finder-Kästen in dieser Gegend=1}
+   Ereignisse: {block_finished=8261, block_target=8272, bridge_failed:no_support=890, finder_decision=1, lava_escape=3, lava_escape:von_frontier=3, ore_scan=833, path_dropped:item_gone=2, path_dropped:no_floor=12, path_dropped:off_path=19, path_dropped:unsafe_next=8, phase_changed=1, route_slow:frontier=180, spot_access=21, step_blocked:no_floor=1, terrain_scan=2874, unstick=13, work_stall:1=2}
+   * 92 s: Pause ab 32.7 min bei 80, 15, -80 (Boden true, steht auf minecraft:air), Tunnel 15 | Info: 39007 Hier ist alles abgesucht - grabe zu neuem Gestein (18 Schritte). / 39149 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 39197 Hier ist alles abgesucht - grabe zu neuem Gestein (9 Schritte). / 39354 Komme hier nicht weiter - nehme eine andere Richtung. / 39475 Komme hier nicht weiter - nehme eine andere Richtung. / 39596 Komme hier nicht weiter - nehme eine andere Richtung. / 39717 Komme hier nicht weiter - nehme eine andere Richtung. / 39838 Komme hier nicht weiter - nehme eine andere Richtung. / 39959 Komme hier nicht weiter - nehme eine andere Richtung. / 40080 Komme hier nicht weiter - nehme eine andere Richtung. / 40201 Komme hier nicht weiter - nehme eine andere Richtung. / 40322 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 40384 bridge_failed:no_support / 40386 bridge_failed:no_support / 40388 bridge_failed:no_support / 40390 bridge_failed:no_support / 40392 bridge_failed:no_support / 40394 bridge_failed:no_support / 40396 bridge_failed:no_support / 40398 bridge_failed:no_support
+   (Laufzeit 27.8 s)
+== 10 schwieriges Debris #1: 60.0 min, Debris 41 abgebaut / 40 aufgehoben (40.0/h), echt gesehen 65, verpasst 24 (davon neben Lava 10)
+   Haenger: laengste Pause 36 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 1, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 1 / Weg 0, unstick 2
+   Bloecke 9830, vom Server zurueck 0, gesetzt 273, Kies fiel 3, Lava 28 Ticks / 1 mal, harte Stuerze 2 (max 8.6)
+   Tick: max 51.7 ms, Schnitt 0.226 ms
+   Ticks ueber 20 ms je Taetigkeit: {FARM=8, legacy_tunnel=276}
+   Gruende: {Der Tunnel kommt hier nicht weiter (Lava, Leere)=1}
+   Ereignisse: {block_finished=9827, block_target=9837, bridge_failed:timeout=2, lava_escape=1, lava_escape:von_frontier=1, ore_scan=1318, path_dropped:debris_out_of_range=2, path_dropped:item_gone=11, path_dropped:no_floor=10, path_dropped:off_path=18, path_dropped:unsafe_next=8, phase_changed=1, route_slow:debris=9, route_slow:frontier=128, spot_access=40, target_dropped:liquid_or_gravel_next_to_it=50, target_dropped:no_route=9, terrain_scan=2873, unstick=2, work_stall:1=1}
+   (Laufzeit 18.8 s)
+== 10 schwieriges Debris #2: 60.0 min, Debris 60 abgebaut / 58 aufgehoben (58.0/h), echt gesehen 87, verpasst 27 (davon neben Lava 11)
+   Haenger: laengste Pause 48 s, >=60 s: 0, >=120 s: 0 (zusammen 0 s)
+   rtp 0, Farmer-Reset 0, Fortschritts-Reset 0, Waechter Reset 1 / Weg 0, unstick 6
+   Bloecke 10444, vom Server zurueck 0, gesetzt 123, Kies fiel 1, Lava 0 Ticks / 0 mal, harte Stuerze 1 (max 6.6)
+   Tick: max 49.0 ms, Schnitt 0.215 ms
+   Ticks ueber 20 ms je Taetigkeit: {FARM=2, legacy_tunnel=247}
+   Gruende: {}
+   Ereignisse: {block_finished=10443, block_target=10461, bridge_failed:no_support=300, bridge_failed:timeout=1, ore_scan=1245, path_dropped:debris_out_of_range=2, path_dropped:item_gone=16, path_dropped:no_floor=3, path_dropped:off_path=18, path_dropped:unsafe_next=13, path_dropped:walk_stuck=1, phase_changed=1, route_slow:debris=2, route_slow:frontier=177, spot_access=46, target_dropped:liquid_or_gravel_next_to_it=39, target_dropped:no_route=2, terrain_scan=2880, unstick=6, work_stall:1=1}
+   (Laufzeit 17.9 s)
+== 10 schwieriges Debris #3: 60.0 min, Debris 59 abgebaut / 56 aufgehoben (56.0/h), echt gesehen 78, verpasst 19 (davon neben Lava 11)
+   Haenger: laengste Pause 91 s, >=60 s: 2, >=120 s: 0 (zusammen 182 s)
+   rtp 2, Farmer-Reset 2, Fortschritts-Reset 0, Waechter Reset 0 / Weg 0, unstick 41
+   Bloecke 11519, vom Server zurueck 0, gesetzt 120, Kies fiel 13, Lava 40 Ticks / 2 mal, harte Stuerze 0 (max 2.7)
+   Tick: max 43.3 ms, Schnitt 0.040 ms
+   Ticks ueber 20 ms je Taetigkeit: {legacy_tunnel=14}
+   Gruende: {Nur wenige Finder-Kästen in dieser Gegend=2}
+   Ereignisse: {block_finished=11514, block_target=11526, bridge_failed:timeout=19, finder_decision=1034, lava_escape=2, lava_escape:von_frontier=2, leave_blocked_by_debris:Nur wenige Finder-Kästen in dieser Gegend=1032, ore_scan=1389, path_dropped:debris_out_of_range=3, path_dropped:item_gone=13, path_dropped:no_floor=5, path_dropped:off_path=17, path_dropped:target_unreachable=1, path_dropped:target_unsafe=3, path_dropped:unsafe_next=4, phase_changed=1, route_slow:frontier=15, route_slow:frontier_near=1, spot_access=72, target_dropped:liquid_or_gravel_next_to_it=54, target_dropped:liquid_revealed_next_to_it=1, terrain_scan=2867, unstick=41}
+   * 91 s: Pause ab 8.4 min bei -38, 14, 117 (Boden true, steht auf minecraft:netherrack), Tunnel 15 | Info: 9601 Hier ist alles abgesucht - grabe zu neuem Gestein (12 Schritte). / 9658 Hier ist alles abgesucht - grabe zu neuem Gestein (6 Schritte). / 9895 Hier ist alles abgesucht - grabe zu neuem Gestein (9 Schritte). / 10204 Komme hier nicht weiter - nehme eine andere Richtung. / 10325 Komme hier nicht weiter - nehme eine andere Richtung. / 10446 Komme hier nicht weiter - nehme eine andere Richtung. / 10567 Komme hier nicht weiter - nehme eine andere Richtung. / 10688 Komme hier nicht weiter - nehme eine andere Richtung. / 10809 Komme hier nicht weiter - nehme eine andere Richtung. / 10930 Komme hier nicht weiter - nehme eine andere Richtung. / 11051 Komme hier nicht weiter - nehme eine andere Richtung. / 11172 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 11150 terrain_scan / 11165 ore_scan / 11172 unstick / 11175 terrain_scan / 11200 terrain_scan / 11225 terrain_scan / 11226 ore_scan / 11250 terrain_scan
+   * 91 s: Pause ab 36.9 min bei -51, 15, 8 (Boden true, steht auf minecraft:cobblestone), Tunnel 15 | Info: 43280 Hier ist alles abgesucht - grabe zu neuem Gestein (8 Schritte). / 43441 Hier ist alles abgesucht - grabe zu neuem Gestein (7 Schritte). / 43707 Hier ist alles abgesucht - grabe zu neuem Gestein (5 Schritte). / 44418 Komme hier nicht weiter - nehme eine andere Richtung. / 44539 Komme hier nicht weiter - nehme eine andere Richtung. / 44660 Komme hier nicht weiter - nehme eine andere Richtung. / 44781 Komme hier nicht weiter - nehme eine andere Richtung. / 44902 Komme hier nicht weiter - nehme eine andere Richtung. / 45023 Komme hier nicht weiter - nehme eine andere Richtung. / 45144 Komme hier nicht weiter - nehme eine andere Richtung. / 45265 Komme hier nicht weiter - nehme eine andere Richtung. / 45386 Komme hier nicht weiter - nehme eine andere Richtung. | Ereignisse: 45345 terrain_scan / 45367 bridge_failed:timeout / 45368 ore_scan / 45370 terrain_scan / 45386 unstick / 45395 terrain_scan / 45420 terrain_scan / 45445 terrain_scan
+   (Laufzeit 5.3 s)
+
+== Uebersicht
+Szenario                            Debr/h gesehn  verp.  Pause >=2min   rtp  Lava  max ms
+01 dicht 10% #1                       82.0    101     19    80s      0     0     0    69.5
+01 dicht 10% #2                       90.0    104     14    90s      0     0     0    35.3
+01 dicht 10% #3                       67.0     78     11    28s      0     0     0    58.6
+02 Krater 50% #1                      12.0     13      1    24s      0    16    36    53.9
+02 Krater 50% #2                      10.0     13      3    83s      0     4     2    53.9
+02 Krater 50% #3                      13.0     13      0    26s      0     9    34    56.5
+03 Krater 70% #1                       0.0      0      0     3s      0   184     0     7.5
+03 Krater 70% #2                       0.0      0      0     5s      0   181     0     1.4
+03 Krater 70% #3                       0.0      0      0     6s      0   179     0     4.6
+04 gemischt Inseln #1                 30.0     35      5    90s      0     1    38    46.9
+04 gemischt Inseln #2                 19.0     23      4    90s      0     4    71    40.6
+04 gemischt Inseln #3                  9.0     11      2    39s      0    43     3    72.3
+05 Lavasee #1                         14.0     23      9    90s      0     3    43    57.3
+05 Lavasee #2                         26.0     30      4    17s      0    20     4    64.6
+05 Lavasee #3                         17.0     22      5    90s      0    23    37   133.7
+06 Seelensand-Tal #1                  15.0     16      1    99s      0     3    13    43.9
+06 Seelensand-Tal #2                   8.0     13      5    97s      0     2     2    52.0
+06 Seelensand-Tal #3                  27.0     30      3    90s      0     0     2    65.2
+07 Gruben und Klippen #1              67.0     70      3    90s      0     1     1    43.1
+07 Gruben und Klippen #2              45.0     48      3    21s      0     0     2    50.6
+07 Gruben und Klippen #3              40.0     48      8    18s      0     0     1    40.9
+08 Server setzt zurueck #1             9.0     14      5    95s      0     6     1    39.9
+08 Server setzt zurueck #2            14.0     18      4    90s      0     4     2    29.8
+08 Server setzt zurueck #3            13.0     14      1    90s      0     1     0    36.8
+09 falsches Magma #1                   1.0      2      1    26s      0    16    73    63.1
+09 falsches Magma #2                  14.0     14      0    43s      0   101     1    64.9
+09 falsches Magma #3                  11.0     14      3    92s      0     1     3    51.4
+10 schwieriges Debris #1              40.0     65     24    36s      0     1     1    51.7
+10 schwieriges Debris #2              58.0     87     27    48s      0     0     0    49.0
+10 schwieriges Debris #3              56.0     78     19    91s      0     2     2    43.3

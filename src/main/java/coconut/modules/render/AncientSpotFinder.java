@@ -54,7 +54,7 @@ public class AncientSpotFinder extends Module {
 
     public AncientSpotFinder() {
         super(Categories.Render, "ancient-spot-finder",
-            "Markiert im Nether Bereiche ab 10x10x5 ohne Luft oder Lava auf Y %d bis %d."
+            "Markiert im Nether Bereiche ab 10x10x5 mit hoechstens 10 %% Luft und ohne Lava auf Y %d bis %d."
                 .formatted(MIN_Y, MAX_Y), "ancient");
         autoSubscribe = false;
         Coconut.EVENTS.subscribe(this);
@@ -153,7 +153,9 @@ public class AncientSpotFinder extends Module {
                 int mask = 0;
                 for (int y = MIN_Y; y <= MAX_Y; y++) {
                     pos.set(startX + x, y, startZ + z);
-                    if (isOpen(chunk.getBlockState(pos))) continue;
+                    BlockState state = chunk.getBlockState(pos);
+                    if (state.getFluidState().isIn(FluidTags.LAVA)) mask |= 1 << (y - MIN_Y + AncientSpotSearch.LAVA_SHIFT);
+                    if (isOpen(state)) continue;
                     if (!world.getBiome(pos).matchesKey(BiomeKeys.BASALT_DELTAS)) mask |= 1 << (y - MIN_Y);
                 }
                 columns[z * CHUNK_WIDTH + x] = mask;

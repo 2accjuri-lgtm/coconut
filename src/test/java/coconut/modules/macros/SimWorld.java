@@ -3,6 +3,10 @@ package coconut.modules.macros;
 import net.minecraft.util.math.BlockPos;
 
 import java.util.BitSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Nachgebauter Nether fuer die Szenario-Tests: ein Gitter aus Blockarten, dazu die Sicht des Clients mit Anti-Xray.
@@ -58,6 +62,13 @@ final class SimWorld {
     double fakeRate = 0.01;
     /** Anteil falscher Magmabloecke in verdeckten Bloecken (Anti-Xray zeigt Magma, wo Netherrack ist). */
     double fakeMagma = 0;
+    /**
+     * Lavafluss wie im Nether: fliessende Lava hat eine Stufe 1-7 (Quelle: kein Eintrag). Nur was neben frisch
+     * geoeffneten Feldern liegt, fliesst - die erzeugte Welt gilt als ausgeflossen.
+     */
+    private final Map<Long, Integer> lavaLevel = new HashMap<>();
+    private Set<Long> lavaActive = new HashSet<>();
+    int lavaFlowed;
 
     SimWorld(int x0, int z0, int sx, int sy, int sz, long seed) {
         this.x0 = x0;
@@ -129,7 +140,51 @@ final class SimWorld {
         if (i < 0) return;
         truth[i] = (byte) k.ordinal();
         revealed.set(i);
+        if (k != Kind.LAVA) lavaLevel.remove(p.asLong());
         if (k.transparent()) reveal(p.getX(), p.getY(), p.getZ(), 2);
+        if (k == Kind.AIR) {
+            for (net.minecraft.util.math.Direction d : net.minecraft.util.math.Direction.values()) {
+                if (d == net.minecraft.util.math.Direction.DOWN) continue; // Lava darunter steigt nicht
+                BlockPos n = p.offset(d);
+                if (truth(n) == Kind.LAVA) lavaActive.add(n.asLong());
+            }
+        }
+    }
+
+    /**
+     * Ein Fluss-Schritt (Nether-Lava: alle 10 Ticks). Kann sie nach unten, fliesst sie nur nach unten (frisch, Stufe 1);
+     * sonst zur Seite mit Stufe+1 bis Stufe 7.
+     * @return neu geflutete Felder
+     */
+    int flowStep() {
+        if (lavaActive.isEmpty()) return 0;
+        Set<Long> now = lavaActive;
+        lavaActive = new HashSet<>();
+        int added = 0;
+        for (long key : now) {
+            BlockPos c = BlockPos.fromLong(key);
+            if (truth(c) != Kind.LAVA) continue;
+            int level = lavaLevel.getOrDefault(key, 0);
+            BlockPos below = c.down();
+            if (truth(below) == Kind.AIR && index(below.getX(), below.getY(), below.getZ()) >= 0) {
+                added += flood(below, 1);
+                continue;
+            }
+            if (level >= 7) continue;
+            for (net.minecraft.util.math.Direction d : net.minecraft.util.math.Direction.Type.HORIZONTAL) {
+                BlockPos n = c.offset(d);
+                if (truth(n) == Kind.AIR && index(n.getX(), n.getY(), n.getZ()) >= 0) added += flood(n, level + 1);
+            }
+        }
+        lavaFlowed += added;
+        return added;
+    }
+
+    private int flood(BlockPos p, int level) {
+        set(p, Kind.LAVA);
+        lavaLevel.put(p.asLong(), level);
+        lavaActive.add(p.asLong());
+        return 1;
     }
 
     private void reveal(int x, int y, int z, int radius) {

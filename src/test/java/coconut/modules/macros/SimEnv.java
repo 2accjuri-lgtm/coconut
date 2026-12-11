@@ -153,6 +153,12 @@ final class SimEnv implements TunnelEnv {
     @Override public double reach() { return REACH; }
     @Override public int age() { return age; }
     @Override public float yaw() { return yaw; }
+
+    String debugKeys() {
+        StringBuilder b = new StringBuilder();
+        for (Key k : Key.values()) if (keys[k.ordinal()]) b.append(k.name().charAt(0)).append(k == Key.SNEAK ? "n" : k == Key.SPRINT ? "p" : "");
+        return b.toString();
+    }
     @Override public Vec3d rotationVector() { return Vec3d.fromPolar(pitch, yaw); }
     @Override public boolean inLava() { return inLava; }
     @Override public boolean horizontalCollision() { return horizontalCollision; }
@@ -346,6 +352,7 @@ final class SimEnv implements TunnelEnv {
     // ------------------------------------------------------------------ Ein Tick Physik (nach der Logik des Bots)
 
     void physics() {
+        if (age % 10 == 0) world.flowStep();
         turnHead();
         Box start = box();
         inLava = touches(start, Kind.LAVA);
