@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -56,11 +57,20 @@ final class DebrisTunnel {
     private static final int ROUTES_PER_TICK = 2;
     /** Wegsuche: so weit ueber/unter Start und Ziel hinaus. */
     private static final int ROUTE_DY = 6;
+    /** Ab so vielen ms gilt eine Wegsuche als teuer (Diagnose "route_slow"). */
+    private static final long SLOW_ROUTE_MS = 15;
+    /** Ein Frontier-Ziel ohne Weg so lange (ms) nicht wieder suchen. */
+    private static final long FRONTIER_FAIL_MS = 60_000;
+    /** Frontier-Wegsuchen je Tick und Knoten je Suche (Ziele liegen hoechstens 40 Felder weit). */
+    private static final int FRONTIER_SEARCHES_PER_TICK = 1, FRONTIER_NODES = 6000;
     /** Kein Weg zu einem Debris/Drop: nicht aufgeben, nach so langer Zeit (ms) nochmal versuchen. */
     private static final long RETRY_MS = 15_000;
-    /** Springen: so tief immer (kein Schaden), mit Totem in der Nebenhand bis so tief. */
+    /**
+     * Springen: so tief immer (kein Schaden), mit Totem in der Nebenhand bis so tief. Frueher 40 - jeder tiefe Sturz
+     * kostet ein Totem und landet oft in einer fremden Grube; 12 reicht fuer jeden Krater.
+     */
     private static final int SAFE_DROP = 3;
-    private static final int TOTEM_DROP = 40;
+    private static final int TOTEM_DROP = 12;
     private static final int DIG_COST = 2;
     /** Ein langsamer Block (siehe slowDig) zaehlt beim Wegeplanen wie so viele normale. */
     private static final int SLOW_DIG = 4;
@@ -75,8 +85,11 @@ final class DebrisTunnel {
     private static final int DEBRIS_FAILS = 20;
     /** So lange (Ticks) haelt wartendes Debris ein /rtp hoechstens auf. */
     private static final int PENDING_LIMIT = 1200;
-    /** So viele gemiedene Bloecke (Server setzt sie zurueck): Gebiet geschuetzt - /rtp. */
-    private static final int PROTECTED_LIMIT = 8;
+    /**
+     * Gemiedene Bloecke gelten so lange (ms), dann wird neu geprueft: der Server setzt manchmal nur zeitweise zurueck,
+     * Lava kann weg sein. Nichts wird fuer immer gesperrt (2026-12: Sperrlisten wuchsen, bis nichts mehr ging).
+     */
+    private static final long AVOID_MS = 120_000;
     /** So oft hintereinander zurueck in den alten Tunnel statt in neues Gestein: festgefahren - /rtp. */
     private static final int MAX_TURNS = 12;
     /** So viele Bloecke hintereinander ueber Leere bruecken, dann lieber abbiegen. */
@@ -158,7 +171,16 @@ final class DebrisTunnel {
     private BlockPos bridge;
     private Direction bridgeDir;
     private int bridgeTicks, bridged;
-    private final Set<BlockPos> avoid = new HashSet<>();
+    /** Gemiedene Bloecke, je bis zu diesem Zeitpunkt ({@link TunnelEnv#millis}). */
+    private final Map<BlockPos, Long> avoid = new HashMap<>();
+    /**
+     * Felder, deren Schritt das Weg-Folgen schon zweimal verworfen hat (Planen und Ausfuehren sind sich uneinig): die
+     * Planung meidet sie bis zum Zeitpunkt (2 min). Dazu je Feld: letzter Verwurf, Anzahl.
+     */
+    private final Map<BlockPos, Long> noStep = new HashMap<>();
+    private final Map<BlockPos, long[]> stepDrops = new HashMap<>();
+    /** Wie oft setzt der Server hier Abbauten zurueck (geschuetztes Gebiet)? */
+    private final AncientResetWatch resetWatch = new AncientResetWatch();
     private final Set<BlockPos> mined = new HashSet<>();
     private final Set<BlockPos> walked = new HashSet<>();
     /** Bloecke, die er schon gesehen hat (hoechstens 2 Schritte von einem Platz, an dem er stand). */
@@ -183,7 +205,7 @@ final class DebrisTunnel {
     private final Map<BlockPos, Integer> plans = new HashMap<>();
     private final Map<Integer, Long> itemLater = new HashMap<>();
     private List<BlockPos> seen = List.of();
-    private int avoided, turns, scanAge = SCAN_EVERY, walkStuck;
+    private int turns, scanAge = SCAN_EVERY, walkStuck;
     private Vec3d lastPos;
     /** Fortschritts-Waechter: letzter Standblock und wie lange schon dort ohne abgebauten/gesetzten Block. */
     private BlockPos stillAt;
@@ -200,7 +222,7 @@ final class DebrisTunnel {
     private boolean targetDebris;
     /** Runter auf Tunnelhoehe: tiefster erreichter Platz, wie lange schon nicht tiefer, wo zuletzt ein Weg gesucht wurde. */
     private int bestY = Integer.MAX_VALUE, downTicks;
-    private long downNext;
+    private long downNext, upNext;
     private BlockPos shaftDig;
     /** Zielpunkt fuer den Block, der gerade abgebaut wird. */
     private BlockPos aimFor;
@@ -232,6 +254,10 @@ final class DebrisTunnel {
     private long rockRevealedInSpot;
     /** Woher der laufende Weg kommt (Diagnose: welcher Planer plant Wege, die gleich wieder verworfen werden). */
     private String pathKind = "";
+    /** Wofuer die naechste Wegsuche ist (nur Diagnose). */
+    private String routeTag = "";
+    private final Map<BlockPos, Long> frontierFail = new HashMap<>();
+    private int frontierSearches;
     /** Abgebautes Debris (Arbeit fuer den Waechter); wird bei reset() nicht geloescht. */
     private long debrisBroken;
     /** Arbeits-Waechter: ueberlebt reset() (der alte 90-s-Waechter setzt sonst jedes Mal die Frist zurueck). */
@@ -263,6 +289,7 @@ final class DebrisTunnel {
         walked.clear();
         revealed.clear();
         frontierTried.clear();
+        frontierFail.clear();
         frontier = null;
         shiftLeft = 0;
         sweepSide = null;
@@ -272,7 +299,9 @@ final class DebrisTunnel {
         plans.clear();
         itemLater.clear();
         seen = List.of();
-        avoided = 0;
+        resetWatch.clear();
+        noStep.clear();
+        stepDrops.clear();
         turns = 0;
         scanAge = SCAN_EVERY;
         walkStuck = 0;
@@ -284,6 +313,7 @@ final class DebrisTunnel {
         bestY = Integer.MAX_VALUE;
         downTicks = 0;
         downNext = 0;
+        upNext = 0;
         lavaTicks = 0;
         lastSafe = null;
         escapeTo = null;
@@ -339,6 +369,7 @@ final class DebrisTunnel {
      * @return Grund fuer ein /rtp, sonst null
      */
     String tick(int tunnelY, int radius) {
+        frontierSearches = 0;
         countGround();
         BlockPos feet = standPos();
         tunnelYSeen = tunnelY;
@@ -372,7 +403,7 @@ final class DebrisTunnel {
             return null;
         }
         if (pathFor != null && !inOreRange(feet, pathFor, radius)) dropPath("debris_out_of_range");
-        if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
+        if (resetWatch.protectedArea(env.millis())) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
         // Kommt nicht voran (plant und verwirft immer wieder dasselbe): diese Richtung lassen, andere nehmen
         if (env.onGround() && !feet.equals(stillAt)) {
             stillAt = feet;
@@ -473,7 +504,7 @@ final class DebrisTunnel {
     /** Liegt in Reichweite noch Debris, das nur auf einen spaeteren Versuch wartet (nicht aufgegeben)? */
     private boolean debrisPending(BlockPos feet, int radius) {
         for (BlockPos d : seen) {
-            if (inOreRange(feet, d, radius) && !avoid.contains(d) && isDebris(d)) return true;
+            if (inOreRange(feet, d, radius) && !avoiding(d) && isDebris(d)) return true;
         }
         return false;
     }
@@ -642,7 +673,7 @@ final class DebrisTunnel {
                                 m.set(x, y, z);
                                 if (!env.debris(m)) continue;
                                 if (!inOreRange(feet, m, r)) outside++;
-                                else if (avoid.contains(m)) blocked++;
+                                else if (avoiding(m)) blocked++;
                                 else if (visibleWithOneBlockCover(m)) {
                                     exposed++;
                                     out.add(m.toImmutable());
@@ -701,20 +732,20 @@ final class DebrisTunnel {
             out.add(d.offset(h).up());
         }
         out.add(d.down(2));
-        out.removeIf(avoid::contains);
+        out.removeIf(this::avoiding);
         return out;
     }
 
     private boolean planToDebris(BlockPos feet, int radius) {
         int routes = 0;
         for (BlockPos d : seen) {
-            if (!inOreRange(feet, d, radius) || avoid.contains(d) || later(debrisLater, d) || !isDebris(d)) continue;
+            if (!inOreRange(feet, d, radius) || avoiding(d) || later(debrisLater, d) || !isDebris(d)) continue;
             // Wuerde an Lava/Wasser aufmachen: liegen lassen
             if (!digSafe(d, null)) {
                 // Lava daneben, Kies darueber: spaeter nochmal (vielleicht war es ein falscher Block) - nach 5x lassen
                 boolean last = fails.merge(d, 1, Integer::sum) >= BLOCK_FAILS;
                 targetDropped(d, "liquid_or_gravel_next_to_it", last);
-                if (last) avoid.add(d);
+                if (last) avoid(d);
                 else debrisLater.put(d, env.millis() + RETRY_MS);
                 continue;
             }
@@ -724,12 +755,13 @@ final class DebrisTunnel {
                 return true;
             }
             if (routes++ >= ROUTES_PER_TICK) return false; // Rest im naechsten Tick
+            routeTag = "debris";
             List<BlockPos> r = route(feet, goals, d);
             if (r == null) {
                 // gerade kein Weg - spaeter nochmal, aber nicht endlos
                 boolean last = fails.merge(d, 1, Integer::sum) >= DEBRIS_FAILS;
                 targetDropped(d, "no_route", last);
-                if (last) avoid.add(d);
+                if (last) avoid(d);
                 else debrisLater.put(d, env.millis() + RETRY_MS);
                 continue;
             }
@@ -740,7 +772,7 @@ final class DebrisTunnel {
             if (plans.merge(d, 1, Integer::sum) > MAX_PLANS) {
                 host.info(String.format("Debris bei %d %d %d - komme nach %d Versuchen nicht hin, lasse es.", d.getX(), d.getY(), d.getZ(), MAX_PLANS));
                 targetDropped(d, "too_many_plans", true);
-                avoid.add(d);
+                avoid(d);
                 continue;
             }
             host.info(String.format("Debris bei %d %d %d - grabe hin (%d Schritte).", d.getX(), d.getY(), d.getZ(), r.size()));
@@ -775,6 +807,7 @@ final class DebrisTunnel {
                 BlockPos n = at.offset(h);
                 if (Math.hypot(n.getX() + 0.5 - e.pos().x, n.getZ() + 0.5 - e.pos().z) <= 1.2) goals.add(n);
             }
+            routeTag = "item";
             List<BlockPos> r = route(feet, goals, at);
             if (r == null || r.isEmpty()) {
                 itemLater.put(e.id(), env.millis() + ITEM_RETRY_MS);
@@ -805,7 +838,7 @@ final class DebrisTunnel {
                 debrisLater.put(target, env.millis() + RETRY_MS);
             } else {
                 if (isDebris(target)) targetDropped(target, "stuck_while_mining", true);
-                avoid.add(target);
+                avoid(target);
             }
         }
         target = null;
@@ -862,6 +895,8 @@ final class DebrisTunnel {
                 long k = BlockPos.asLong(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                 if (revealed.contains(k) || !seenNow.add(k)) continue;
                 m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                // Auch Waende an fremden Kratern zaehlen: sie nicht zu zaehlen (B3) halbierte im Simulator den Ertrag
+                // bei 50 % Luft und kostete das Zehnfache an Rechenzeit (fast jedes Ziel grenzt dort an Luft)
                 if (useful(m)) n++;
             }
         }
@@ -879,21 +914,27 @@ final class DebrisTunnel {
      * Rundherum ist alles gesehen: das naechste Feld auf Tunnelhoehe suchen, das noch genug Neues zeigt (Ring um Ring
      * nach aussen, bis {@link #FRONTIER_RANGE}), und dorthin graben - statt neben alten Gaengen herzulaufen.
      */
-    private boolean goToFrontier(BlockPos feet, int tunnelY, boolean strict) {
+    /** @return 1 = Weg gesetzt, 0 = kein Ziel mehr, -1 = Such-Budget dieses Ticks verbraucht (naechster Tick weiter) */
+    private int goToFrontier(BlockPos feet, int tunnelY, boolean strict) {
         // Schon unterwegs zu neuem Gestein: dasselbe Ziel weiter (nicht jedes Mal ein anderes - das waere im Kreis)
         if (frontier != null) {
             BlockPos f = frontier;
             frontier = null;
             if (!walked.contains(f) && !f.equals(feet) && gain(f) >= MIN_GAIN) {
+                routeTag = "frontier_near";
                 List<BlockPos> r0 = route(feet, Set.of(f), f);
+                frontierSearches++;
                 if (r0 != null && !r0.isEmpty()) {
                     setPath(r0, "frontier");
                     frontier = f;
-                    return true;
+                    return 1;
                 }
             }
         }
-        int routes = 0;
+        if (frontierFail.size() > 4000) {
+            long now = env.millis();
+            frontierFail.values().removeIf(until -> until <= now);
+        }
         for (int r = LANE_GAP; r <= FRONTIER_RANGE; r += 3) {
             Set<BlockPos> goals = new LinkedHashSet<>();
             BlockPos nearest = null;
@@ -902,7 +943,7 @@ final class DebrisTunnel {
                 for (int dz = -r; dz <= r; dz++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
                     BlockPos c = new BlockPos(feet.getX() + dx, tunnelY, feet.getZ() + dz);
-                    if (walked.contains(c) || triedNear(c) || gain(c) < MIN_GAIN || unseenShare(c) < FRESH_SHARE || !laneStarts(c, strict)) continue;
+                    if (walked.contains(c) || later(frontierFail, c) || triedNear(c) || gain(c) < MIN_GAIN || unseenShare(c) < FRESH_SHARE || !laneStarts(c, strict)) continue;
                     goals.add(c);
                     double d = c.getSquaredDistance(feet);
                     if (d < nearestD) {
@@ -912,16 +953,25 @@ final class DebrisTunnel {
                 }
             }
             if (nearest == null) continue;
-            if (++routes > 3) return false; // Wegsuche ist teuer - naechstes Mal weiter
-            List<BlockPos> r2 = route(feet, goals, nearest);
+            // Eine Suche je Tick (sonst bis zu 6 x 12000 Knoten = bis 900 ms in einem Tick): Rest im naechsten Tick
+            if (frontierSearches >= FRONTIER_SEARCHES_PER_TICK) return -1;
+            frontierSearches++;
+            routeTag = "frontier";
+            List<BlockPos> r2 = route(feet, goals, nearest, FRONTIER_NODES);
+            if (r2 == null) {
+                // Kein Weg zu diesem Ring: 60 s nicht nochmal - sonst sucht er jeden Tick dieselben Wege (bis 300 ms)
+                long until = env.millis() + FRONTIER_FAIL_MS;
+                for (BlockPos g : goals) frontierFail.put(g, until);
+                continue;
+            }
             if (r2 == null || r2.isEmpty()) continue;
             frontier = r2.get(r2.size() - 1);
             frontierTried.add(frontier);
             host.info(String.format("Hier ist alles abgesucht - grabe zu neuem Gestein (%d Schritte).", r2.size()));
             setPath(r2, "frontier");
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
 
     /** Anteil noch ungesehener Plaetze rund um {@code c} (Stichproben, 12 Bloecke weit) - 1 = ganz neue Gegend. */
@@ -990,7 +1040,7 @@ final class DebrisTunnel {
     }
 
     private boolean shaftSafe(BlockPos feet, BlockPos b) {
-        if (avoid.contains(b)) return false;
+        if (avoiding(b)) return false;
         float h = env.hardness(b);
         if (h < 0 || h > MAX_HARDNESS && !env.debris(b) || env.blockEntity(b) || env.fluid(b) || hurts(b)) return false;
         for (Direction d : Direction.values()) if (d != Direction.UP && env.fluid(b.offset(d))) return false;
@@ -1023,12 +1073,31 @@ final class DebrisTunnel {
         if (now < downNext) return false;
         downNext = now + DOWN_RETRY_MS;
         BlockPos toward = new BlockPos(feet.getX(), tunnelY, feet.getZ());
+        routeTag = "down";
         List<BlockPos> r = route(feet, p -> p.getY() == tunnelY, toward, p -> Math.max(0, p.getY() - tunnelY) * 4);
         if (r == null || r.isEmpty()) return false;
         downNext = now + 500; // gefunden - erst laufen
         // Nur die ersten Felder - unten angekommen wird neu geschaut (dort ist mehr zu sehen)
         while (r.size() > 24) r.remove(r.size() - 1);
         setPath(r, "down");
+        return true;
+    }
+
+    /**
+     * Unter der Tunnelhoehe (Krater, Grube): Weg hinauf suchen wie {@link #planDown} (A*, darf graben, Stufen). Frueher
+     * gab es aufwaerts nur die oertliche Treppe - ging die nicht, blieb er unten (A16).
+     */
+    private boolean planUp(BlockPos feet, int tunnelY) {
+        long now = env.millis();
+        if (now < upNext) return false;
+        upNext = now + DOWN_RETRY_MS;
+        BlockPos toward = new BlockPos(feet.getX(), tunnelY, feet.getZ());
+        routeTag = "up";
+        List<BlockPos> r = route(feet, p -> p.getY() == tunnelY, toward, p -> Math.max(0, tunnelY - p.getY()) * 2);
+        if (r == null || r.isEmpty()) return false;
+        upNext = now + 500;
+        while (r.size() > 24) r.remove(r.size() - 1);
+        setPath(r, "up");
         return true;
     }
 
@@ -1048,6 +1117,9 @@ final class DebrisTunnel {
             return true;
         }
         if (!(bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down()) && host.buildSlot() >= 0)) return false;
+        // Auf Seelensand (niedriger Block): das Brueckenfeld liegt in Hoehe der Fuesse - mit Ueberhang laesst es sich
+        // nicht setzen, ohne Ueberhang sieht er nur die Oberseite darunter. Ohne festen Block darunter: keine Bruecke.
+        if (partial(feet.down()) && !solid(to.down(2))) return false;
         // Erst das Feld freigraben - sonst versperrt die Wand Kante und Sicht auf die Setzflaeche
         for (BlockPos c : clearance(feet, to)) {
             if (!open(c)) {
@@ -1073,6 +1145,8 @@ final class DebrisTunnel {
         if (dy < 0 && shaftStep(feet)) return null;
         // Schacht geht nicht (Lava, Kies, Leere darunter): einen Weg nach unten planen - Treppe, Umweg, Sprung
         if (dy < 0 && planDown(feet, tunnelY)) return null;
+        // Zu tief (Krater, Grube): einen Weg hinauf planen
+        if (dy > 0 && planUp(feet, tunnelY)) return null;
         Direction[] order = {lane, lane.rotateYClockwise(), lane.rotateYCounterclockwise(), lane.getOpposite()};
         if (dy == 0) {
             // Versetzen zum naechsten Streifen laeuft
@@ -1119,7 +1193,16 @@ final class DebrisTunnel {
             // Hier ist alles schon gesehen: zum naechsten Streifen versetzen
             if (startShift(feet, tunnelY)) return null;
             // Auch daneben schon gesehen: weiter weg neues Gestein suchen (erst gute Gegend, dann jede)
-            if (goToFrontier(feet, tunnelY, true) || goToFrontier(feet, tunnelY, false)) return null;
+            int good = goToFrontier(feet, tunnelY, true);
+            int any = good == 0 ? goToFrontier(feet, tunnelY, false) : good;
+            if (any != 0) {
+                // Gefunden, oder die eine Suche dieses Ticks ist verbraucht: stehen bleiben, naechster Tick sucht weiter
+                if (any < 0) {
+                    releaseMovement();
+                    stillTicks = 0;
+                }
+                return null;
+            }
         }
         int[] heights = dy == 0 ? new int[] {0} : new int[] {dy, 0};
         for (int pass = 0; pass < 2; pass++) {
@@ -1230,10 +1313,13 @@ final class DebrisTunnel {
         }
         int slot = host.buildSlot();
         BlockPos support = bridge.offset(bridgeDir.getOpposite());
-        boolean fell = env.pos().y < support.getY() + 0.9;
+        // Gefallen = Fuesse unter der Oberkante des Stuetzblocks. Nicht "unter +0,9": auf Seelensand (0,875) galt jeder
+        // Versuch sofort als Sturz - er plante jeden Tick die naechste Bruecke, stundenlang (A16, im Simulator nachgestellt)
+        double supportTop = env.collisionTop(support);
+        boolean fell = env.pos().y < support.getY() + (supportTop > 0 ? supportTop : 1) - 0.2;
         if (slot < 0 || ++bridgeTicks > BRIDGE_TIMEOUT || fell || !solid(support)) {
             diagnosticAt("bridge_failed", bridge, Map.of("reason", slot < 0 ? "no_block" : fell ? "fell" : !solid(support) ? "no_support" : "timeout"));
-            avoid.add(bridge.up());
+            avoid(bridge.up());
             bridge = null;
             aimTicks = 0;
             env.press(TunnelEnv.Key.SNEAK, false);
@@ -1243,6 +1329,15 @@ final class DebrisTunnel {
         env.press(TunnelEnv.Key.SNEAK, true);
         env.press(TunnelEnv.Key.SPRINT, false);
         if (env.selectedSlot() != slot) env.selectSlot(slot);
+        // Der Koerper ragt ins Brueckenfeld (Minecraft setzt dort nichts): geduckt zurueck auf die Stuetze
+        if (env.box().intersects(new Box(bridge))) {
+            Vec3d aim = visibleFace();
+            if (aim != null) env.lookAt(aim);
+            steerTo(Vec3d.ofCenter(support));
+            env.press(TunnelEnv.Key.SNEAK, true);
+            aimTicks = 0;
+            return;
+        }
         // Trifft das Fadenkreuz schon eine Seite, an die der Block kaeme? Dann (nach einem Tick) setzen
         BlockHitResult hit = env.crosshair();
         if (hit != null && hit.getBlockPos().offset(hit.getSide()).equals(bridge) && solid(hit.getBlockPos())) {
@@ -1339,7 +1434,10 @@ final class DebrisTunnel {
      */
     private BlockPos standPos() {
         BlockPos b = env.blockPos();
-        return env.pos().y - b.getY() >= 0.5 && partial(b) ? b.up() : b;
+        // Fuesse in der oberen Haelfte: er steht auf einem niedrigen Block - in dieser Zelle, oder (ueber die Kante
+        // geragt, die Zelle selbst frei) auf dem Seelensand daneben. Beides heisst: eine Lage hoeher.
+        double frac = env.pos().y - b.getY();
+        return frac >= 0.5 && (partial(b) || env.onGround() && !env.collides(b)) ? b.up() : b;
     }
 
     /** Im Platz selbst steckt ein niedriger Block (Seelensand, Stufe, Schnee) - man steht darauf, also hoeher. */
@@ -1368,6 +1466,7 @@ final class DebrisTunnel {
      * {@code needFloor}: unter dem Ziel muss fester Boden sein (sonst wird gebrueckt).
      */
     private int edge(BlockPos from, BlockPos to, boolean needFloor) {
+        if (stepBlocked(to)) return -1;
         int digs = 0;
         for (BlockPos c : clearance(from, to)) {
             if (open(c)) {
@@ -1413,7 +1512,7 @@ final class DebrisTunnel {
             if (open(c)) continue;
             if (k <= 2) return null; // Boden da oder nur 1 tiefer: normaler Schritt
             BlockPos land = edge.down(k - 1);
-            if (!floorSolid(land)) return null;
+            if (!floorSolid(land) || stepBlocked(land)) return null;
             for (BlockPos n : new BlockPos[] {land, land.up()}) {
                 for (Direction h : HORIZONTAL) if (hurts(n.offset(h))) return null;
             }
@@ -1454,15 +1553,35 @@ final class DebrisTunnel {
     /** Wie oben, Ziel als Bedingung, eigene Schaetzung der Restkosten. */
     private List<BlockPos> route(BlockPos start, java.util.function.Predicate<BlockPos> goals, BlockPos toward,
                                  java.util.function.ToIntFunction<BlockPos> guess) {
+        return route(start, goals, toward, guess, ROUTE_NODES);
+    }
+
+    private List<BlockPos> route(BlockPos start, Set<BlockPos> goals, BlockPos toward, int maxNodes) {
+        return route(start, goals::contains, toward, p -> guess(p, toward), maxNodes);
+    }
+
+    private List<BlockPos> route(BlockPos start, java.util.function.Predicate<BlockPos> goals, BlockPos toward,
+                                 java.util.function.ToIntFunction<BlockPos> guess, int maxNodes) {
         if (goals.test(start)) return List.of();
+        long began = System.nanoTime();
+        Map<BlockPos, Integer> visited = new HashMap<>();
+        List<BlockPos> found = search(start, goals, toward, guess, visited, maxNodes);
+        long ms = (System.nanoTime() - began) / 1_000_000;
+        // Teure Suche (meist: kein Weg, alle Knoten verbraucht) - fuer die Rechenzeit-Auswertung
+        if (ms >= SLOW_ROUTE_MS && diagnostics.recording()) diagnosticAt("route_slow", start, Map.of("reason", routeTag,
+            "ms", ms, "nodes", visited.size(), "found", found != null));
+        return found;
+    }
+
+    private List<BlockPos> search(BlockPos start, java.util.function.Predicate<BlockPos> goals, BlockPos toward,
+                                  java.util.function.ToIntFunction<BlockPos> guess, Map<BlockPos, Integer> cost, int maxNodes) {
         int minY = Math.min(start.getY(), toward.getY()) - ROUTE_DY, maxY = Math.max(start.getY(), toward.getY()) + ROUTE_DY;
         Map<BlockPos, BlockPos> prev = new HashMap<>();
-        Map<BlockPos, Integer> cost = new HashMap<>();
         PriorityQueue<long[]> queue = new PriorityQueue<>((a, b) -> Long.compare(a[0], b[0]));
         prev.put(start, start);
         cost.put(start, 0);
         queue.add(new long[] {guess.applyAsInt(start), start.asLong()});
-        while (!queue.isEmpty() && cost.size() < ROUTE_NODES) {
+        while (!queue.isEmpty() && cost.size() < maxNodes) {
             long[] top = queue.poll();
             BlockPos cur = BlockPos.fromLong(top[1]);
             int c = cost.get(cur);
@@ -1524,6 +1643,15 @@ final class DebrisTunnel {
         // Schon im naechsten Feld (noch nicht in der Mitte) oder halb ueber der Stufe/Kante nach unten: weiter hinein,
         // nicht neu planen - sonst verwirft er bei jedem Feld den Weg und sucht sich ein neues Ziel (laeuft im Kreis)
         boolean inside = flat == 0 && next.getY() <= feet.getY();
+        // Schraeg daneben (abgerutscht, Ecke geschnitten): ueber das freie Eckfeld zurueck, statt neu zu planen (A14)
+        if (ground && flat == 2 && next.getX() != feet.getX() && next.getZ() != feet.getZ() && Math.abs(next.getY() - feet.getY()) <= 1) {
+            BlockPos corner = backToPath(feet, next);
+            if (corner != null) {
+                path.addFirst(corner);
+                next = corner;
+                flat = 1;
+            }
+        }
         if (ground && !inside && (flat != 1 || next.getY() - feet.getY() > 1)) {
             pathDropped("off_path", next);
             path.clear(); // nicht mehr direkt daneben (abgerutscht, geschubst): neu planen
@@ -1549,7 +1677,7 @@ final class DebrisTunnel {
                     continue;
                 }
                 if (!digSafe(c, from)) {
-                    avoid.add(c.toImmutable());
+                    avoid(c.toImmutable());
                     bad = true;
                     break;
                 }
@@ -1597,6 +1725,14 @@ final class DebrisTunnel {
             walkStuck = 0;
         }
         lastPos = pos;
+    }
+
+    /** Eckfeld zwischen {@code feet} und dem schraeg liegenden {@code next}, ueber das es ohne Graben weitergeht; null = keins. */
+    private BlockPos backToPath(BlockPos feet, BlockPos next) {
+        for (BlockPos corner : new BlockPos[] {new BlockPos(next.getX(), feet.getY(), feet.getZ()), new BlockPos(feet.getX(), feet.getY(), next.getZ())}) {
+            if (edge(feet, corner, true) == 0 && edge(corner, next, true) == 0) return corner;
+        }
+        return null;
     }
 
     /** Tasten zum Feld hin, relativ zum aktuellen Blick (der Kopf kann dabei woanders hinschauen); Sprint geradeaus. */
@@ -1667,6 +1803,7 @@ final class DebrisTunnel {
      */
     private void retarget(BlockPos in) {
         if (mined.remove(in)) {
+            serverReset(in);
             failed(in);
             return;
         }
@@ -1680,6 +1817,7 @@ final class DebrisTunnel {
     private void startMining(BlockPos b) {
         // Schon einmal abgebaut und wieder da: der Server hat ihn zurueckgesetzt - Fehlversuch
         if (mined.remove(b)) {
+            serverReset(b);
             failed(b.toImmutable());
             return;
         }
@@ -1708,7 +1846,7 @@ final class DebrisTunnel {
         if (!digSafe(target, null)) {
             env.cancelBreaking();
             if (targetDebris) targetDropped(target, "liquid_revealed_next_to_it", true);
-            avoid.add(target);
+            avoid(target);
             target = null;
             dropPath("target_unsafe");
             return;
@@ -1867,7 +2005,10 @@ final class DebrisTunnel {
     /** Block weg: merken und - wenn ein Weg laeuft - im selben Tick den naechsten anfangen (kein leerer Tick). */
     private void brokeTarget(BlockPos feet) {
         // Nur echter Fortschritt setzt den Waechter zurueck - ein Block, den der Server immer wieder zuruecksetzt, nicht
-        if (mined.add(target)) stillTicks = 0;
+        if (mined.add(target)) {
+            stillTicks = 0;
+            resetWatch.broke(env.millis(), target);
+        }
         if (target.equals(shaftDig)) shaftDig = null;
         revealAround(target);
         boolean area = attemptedAreaAxis != null;
@@ -1919,7 +2060,7 @@ final class DebrisTunnel {
             debrisLater.put(b.toImmutable(), env.millis() + RETRY_MS);
         } else {
             if (isDebris(b)) targetDropped(b, "cannot_hit_from_here", true);
-            avoid.add(b.toImmutable());
+            avoid(b.toImmutable());
         }
         if (b.equals(shaftDig)) shaftDig = null;
         dropPath("target_unreachable");
@@ -1957,7 +2098,7 @@ final class DebrisTunnel {
             }
             host.info(String.format("Debris bei %d %d %d %d-mal nicht abgebaut - lasse es.", b.getX(), b.getY(), b.getZ(), n));
             targetDropped(b, "not_broken", true);
-            avoid.add(b.toImmutable()); // nicht ewig versuchen (z. B. geschuetzt)
+            avoid(b.toImmutable()); // nicht ewig versuchen (z. B. geschuetzt)
             return;
         }
         host.info(String.format("Block bei %d %d %d %d-mal nicht abgebaut - lasse ihn.", b.getX(), b.getY(), b.getZ(), BLOCK_FAILS));
@@ -1974,7 +2115,33 @@ final class DebrisTunnel {
     }
 
     private void avoidBlock(BlockPos b) {
-        if (avoid.add(b.toImmutable())) avoided++;
+        avoid(b);
+    }
+
+    /** Block meiden (fuer {@link #AVOID_MS}); true = war noch nicht gemieden. */
+    private boolean avoid(BlockPos b) {
+        Long old = avoid.put(b.toImmutable(), env.millis() + AVOID_MS);
+        return old == null || old <= env.millis();
+    }
+
+    private boolean avoiding(BlockPos b) {
+        Long until = avoid.get(b);
+        if (until == null) return false;
+        if (until > env.millis()) return true;
+        avoid.remove(b);
+        return false;
+    }
+
+    /** Ein schon abgebauter Block ist wieder da: der Server hat ihn zurueckgesetzt. */
+    private void serverReset(BlockPos b) {
+        resetWatch.reset(env.millis(), b);
+        if (diagnostics.recording() && throttled("server_reset")) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("block", env.blockId(b));
+            fields.put("resets_3min", resetWatch.resets());
+            diagnostics.position(fields, "position", b);
+            diagnostics.event("server_reset", fields);
+        }
     }
 
     private boolean inReach(BlockPos b) {
@@ -1986,7 +2153,7 @@ final class DebrisTunnel {
      * darueber - und an keiner Seite Fluessigkeit (sonst laeuft Lava in den Tunnel).
      */
     private boolean digSafe(BlockPos b, BlockPos feet) {
-        if (avoid.contains(b)) return false;
+        if (avoiding(b)) return false;
         float h = env.hardness(b);
         if (h < 0 || h > MAX_HARDNESS && !env.debris(b) || env.blockEntity(b)) return false;
         if (env.fluid(b)) return false;
@@ -2096,6 +2263,14 @@ final class DebrisTunnel {
         return env.loadedChunk(openingPos.getX() >> 4, openingPos.getZ() >> 4) && open(openingPos);
     }
 
+    /** Nur fuer den Simulator-Mitschnitt: der innere Zustand in einer Zeile. */
+    String debugState() {
+        return String.format(Locale.ROOT, "kind=%s next=%s len=%d target=%s bridge=%s/%s still=%d frontier=%s",
+            pathKind, path.isEmpty() ? "-" : path.peekFirst().toShortString(), path.size(),
+            target == null ? "-" : target.toShortString(), bridge == null ? "-" : bridge.toShortString(), bridgeDir, stillTicks,
+            frontier == null ? "-" : frontier.toShortString());
+    }
+
     long revealedRock() {
         return rockRevealed;
     }
@@ -2185,6 +2360,7 @@ final class DebrisTunnel {
 
     /** Ein Weg wird verworfen (gedrosselt: je Grund hoechstens einmal pro Sekunde, Wiederholungen mitgezaehlt). */
     private void pathDropped(String reason, BlockPos first) {
+        if (first != null && !reason.endsWith("_gone") && !reason.equals("debris_out_of_range")) noteStepDrop(first, reason);
         if (!diagnostics.recording() || !throttled("path_dropped:" + reason)) return;
         Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("reason", reason);
@@ -2199,6 +2375,27 @@ final class DebrisTunnel {
         }
         diagnostics.position(fields, "feet", env.blockPos());
         diagnostics.event("path_dropped", fields);
+    }
+
+    /** Derselbe erste Schritt zum zweiten Mal binnen 60 s verworfen: 2 min nicht mehr dorthin planen. */
+    private void noteStepDrop(BlockPos first, String reason) {
+        long now = env.millis();
+        long[] d = stepDrops.computeIfAbsent(first.toImmutable(), k -> new long[] {0, 0});
+        d[1] = now - d[0] <= 60_000 ? d[1] + 1 : 1;
+        d[0] = now;
+        if (d[1] < 2) return;
+        d[1] = 0;
+        noStep.put(first.toImmutable(), now + AVOID_MS);
+        diagnosticAt("step_blocked", first, Map.of("reason", reason, "path_kind", pathKind));
+    }
+
+    private boolean stepBlocked(BlockPos to) {
+        if (noStep.isEmpty()) return false;
+        Long until = noStep.get(to);
+        if (until == null) return false;
+        if (until > env.millis()) return true;
+        noStep.remove(to);
+        return false;
     }
 
     /** Ein Debris-Ziel wird zurueckgestellt ({@code last} = false) oder aufgegeben ({@code last} = true). */

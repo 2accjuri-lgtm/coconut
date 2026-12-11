@@ -367,7 +367,11 @@ public class Farmer extends Module {
     private static final int COLLECT_AT = 6;
 
     // /rtp
-    private static final int MENU_TIMEOUT = 100;
+    /** Weder /rtp-Menue noch Antwort: nach so vielen Ticks (2 s) auf den direkten Teleport warten (frueher 5 s). */
+    private static final int MENU_TIMEOUT = 40;
+    /** HugoSMP: "... weil dein Inventar gerade gespeichert oder geladen wird" - nach 3 s nochmal (303-mal in den Logs). */
+    private static final String INVENTORY_BUSY = "gespeichert oder geladen";
+    private static final int INVENTORY_BUSY_GAP = 60;
     private static final int TELEPORT_TIMEOUT = 400;
     /** /rtp hat keine Abklingzeit: nach einem Fehlschlag nur kurz warten (2 s). */
     private static final int RTP_GAP = 40;
@@ -395,6 +399,16 @@ public class Farmer extends Module {
     private static final double TELEPORT_DISTANCE = 64;
     /** Nach dem Teleport so lange stehen, bis die Gegend da ist. */
     private static final int SETTLE_TICKS = 40;
+    /** Ankunft nach /rtp hoechstens so lange (5 s) - faellt er oder liegt in Lava, geht es trotzdem weiter (Lava-Flucht). */
+    private static final int SETTLE_LIMIT = 100;
+    /** /spawn hat nicht teleportiert: so oft nochmal, dann per /rtp weg (die Stelle gilt nie als Spawn). */
+    private static final int SPAWN_TRIES = 3;
+    /** Ancient: Inventar so lange (ms, 3 min) voll - die Order klappt technisch nicht: /rtp, dort neuer Versuch. */
+    private static final long FULL_LIMIT_MS = 180_000;
+    /** Ancient: so lange (ms, 5 min) ohne Totem bzw. brauchbares Werkzeug gestanden - Modul haelt mit Meldung an. */
+    private static final long MISSING_LIMIT_MS = 300_000;
+    /** Heilen am Spawn hoechstens so lange (ms) - ohne Essen geht es danach trotzdem weiter. */
+    private static final long HEAL_LIMIT_MS = 60_000;
 
     // /order
     /** Befehle bei offenem Menue fuehrt HugoSMP nicht aus: erst schliessen, dann so lange warten. */
@@ -406,6 +420,10 @@ public class Farmer extends Module {
     private static final int MAX_DELIVERIES = 8;
     /** Keine Order gefunden (nach mehreren Versuchen): nach 5 s nochmal; nach einem Fehler so lange (30 s). */
     private static final int NO_ORDER_WAIT = 100;
+    /** Debris: keine offene Order - erst nach 2 min wieder fragen (C1), bis dahin weiter abbauen statt alle 5 s ins Menue. */
+    private static final int NO_ANCIENT_ORDER_WAIT = 2400;
+    /** Debris: Totems erst unter so vielen nachkaufen (C2; frueher die Haelfte von 15 = 7). */
+    private static final int ANCIENT_TOTEM_REBUY = 4;
     /** So oft wird die Order-Liste neu geoeffnet, bevor "keine Order" gilt (der Inhalt kommt manchmal spaet). */
     private static final int ORDER_LIST_TRIES = 3;
     /** Menue-Fehler beim Liefern: so oft gleich nochmal (nach {@link #ORDER_RETRY_WAIT}), erst dann 30 s Pause. */
@@ -438,7 +456,15 @@ public class Farmer extends Module {
     private final DebrisTunnel debris = new DebrisTunnel(new McTunnelEnv(head, stack -> isAreaPickaxe(stack)), diagnostics, new DebrisTunnel.Host() {
         @Override
         public boolean selectTool(BlockPos target, boolean allowArea) {
-            return equipPickaxe(bestAncientTool(mc.world.getBlockState(target), allowArea));
+            boolean ok = equipPickaxe(bestAncientTool(mc.world.getBlockState(target), allowArea));
+            // Bleibt das so (keine Spitzhacke greift), haelt die Notbremse nach 5 min an
+            long now = System.currentTimeMillis();
+            if (ok) toolFailSince = 0;
+            else {
+                if (toolFailSince == 0 || now - toolFailAt > 30_000) toolFailSince = now;
+                toolFailAt = now;
+            }
+            return ok;
         }
 
         @Override public int buildSlot() { return pillarSlot(); }
@@ -510,6 +536,11 @@ public class Farmer extends Module {
     private Vec3d spawnPos;
     /** Nach /spawn: so lange stehen, bis er wirklich da ist (Serverwechsel, Gegend geladen). */
     private int spawnSettle;
+    private int spawnTries;
+    private int settleTicks;
+    /** Seit wann (ms) das Inventar voll ist bzw. Totem/Werkzeug fehlt (0 = nicht); fehlt in diesem Tick etwas? */
+    private long fullSince, missingSince, missingSeenAt, toolFailSince, toolFailAt, healSince;
+    private String missingWhat, missingLast;
     /** Inventar voll und keine Order: am Spawn warten (dort greift nichts an), nach dem Liefern per /rtp weiter. */
     private boolean waitAtSpawn;
     /** Wohin es nach dem Essen bzw. dem Einkauf zurueckgeht (am Spawn: weiter mit dem Spawn-Ablauf). */
@@ -681,6 +712,8 @@ public class Farmer extends Module {
         if (diagnostics.recording()) diagnostics.event("world_joined", Map.of());
         head.reset();
         resetFarm();
+        fullSince = missingSince = missingSeenAt = toolFailSince = toolFailAt = 0;
+        missingWhat = null;
         // Server-Wechsel beim /rtp oder Reconnect: das Modul blieb an - weitermachen
         if (resume) {
             resume = false;
@@ -1018,6 +1051,8 @@ public class Farmer extends Module {
             startSpawn(String.format(Locale.ROOT, "Nur noch %.0f Leben", mc.player.getHealth()));
             return;
         }
+        if (ancient && deadlines()) return;
+        missingWhat = null;
         // Waechter: haengt er irgendwo fest (keine Bewegung, keine neue Phase, nichts im Inventar), alles zuruecksetzen
         if (watchdog()) {
             diagnostics.work("watchdog");
@@ -1267,6 +1302,43 @@ public class Farmer extends Module {
     // ------------------------------------------------------------------ Waechter
 
     /**
+     * Fristen fuer das Warten, das kein Waechter sieht (L3): Inventar 3 min voll (die Order scheitert technisch) - per
+     * /rtp neu versuchen; 5 min ohne Totem oder Werkzeug gestanden (im letzten Tick gemeldet) - anhalten mit Meldung,
+     * statt still im Nether zu stehen.
+     * @return true, wenn gerade eingegriffen wurde
+     */
+    private boolean deadlines() {
+        long now = System.currentTimeMillis();
+        // Spitzhacke: seit 5 min schlaegt jede Wahl fehl (zuletzt vor hoechstens 30 s - keine alte Einzelpanne)
+        if (toolFailSince > 0 && now - toolFailSince > MISSING_LIMIT_MS && now - toolFailAt < 30_000) {
+            toolFailSince = 0;
+            stop("Seit 5 min keine brauchbare Spitzhacke (Reparatur?) - Farmer angehalten.");
+            return true;
+        }
+        // Ein einzelner Tick ohne Meldung (Waechter-Eingriff, kurzer Shop-Gang) setzt die Uhr nicht zurueck - erst 15 s
+        if (missingWhat != null) {
+            missingLast = missingWhat;
+            if (missingSince == 0) missingSince = now;
+            missingSeenAt = now;
+        } else if (now - missingSeenAt > 15_000) missingSince = 0;
+        if (missingSince > 0 && now - missingSince > MISSING_LIMIT_MS && now - missingSeenAt < 15_000) {
+            missingSince = 0;
+            stop("Seit 5 min " + (missingWhat != null ? missingWhat : missingLast) + " - Farmer angehalten.");
+            return true;
+        }
+        boolean waiting = phase == Phase.FARM || phase == Phase.SCAN;
+        if (!inventoryFull() || !waiting) fullSince = waiting ? 0 : fullSince;
+        else if (fullSince == 0) fullSince = now;
+        else if (now - fullSince > FULL_LIMIT_MS) {
+            fullSince = 0;
+            if (diagnostics.recording()) diagnostics.event("rtp_trigger", Map.of("cause", "inventory_full_too_long"));
+            startRtp("Inventar seit 3 min voll, die Order klappt nicht - neuer Versuch nach /rtp");
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * Sicherheitsnetz gegen jedes Festhaengen: aendert sich {@link #STUCK_TICKS} lang nichts - er steht auf demselben
      * Block, in derselben Phase, das Inventar bleibt gleich -, wird alles zurueckgesetzt (Menue zu, Tasten los,
      * Einkauf abgebrochen, Weg und Ziel vergessen) und per /rtp neu angefangen. Wiederholt sich das, per /spawn.
@@ -1288,6 +1360,7 @@ public class Farmer extends Module {
         watchTicks = 0;
         if (phase == Phase.REPAIR) restoreRepairTool();
         warning("Haengt seit %d s fest (%s) - setze zurueck und mache hier weiter.", STUCK_TICKS / 20, phase.name().toLowerCase());
+        if (phase == Phase.SHOP) shopCooldown = SHOP_RETRY; // sonst startet derselbe Einkauf sofort wieder
         shopRun.abort(mc, "Farmer hing fest");
         closeStuckScreen();
         mc.interactionManager.cancelBlockBreaking();
@@ -1331,6 +1404,7 @@ public class Farmer extends Module {
         progressResetAt = now;
         if (diagnostics.recording()) diagnostics.event("progress_watchdog", Map.of("phase", phase.name(), "rtp", again));
         if (phase == Phase.REPAIR) restoreRepairTool();
+        if (phase == Phase.SHOP) shopCooldown = SHOP_RETRY; // sonst startet derselbe Einkauf sofort wieder
         shopRun.abort(mc, "Farmer hing fest");
         closeStuckScreen();
         mc.interactionManager.cancelBlockBreaking();
@@ -1402,12 +1476,27 @@ public class Farmer extends Module {
         phase = Phase.SPAWN;
         timer = SPAWN_WAIT;
         spawnSettle = 0;
+        spawnTries = 1;
     }
 
     private void spawnTick() {
         releaseKeys();
         if (spawnSettle == 0) {
             if (!teleported() && --timer > 0) return;
+            // Kein Teleport (im Kampf, abgelehnt): diese Stelle ist nicht der Spawn - nochmal, dann per /rtp weg
+            if (!teleported() && !atSpawn()) {
+                if (diagnostics.recording()) diagnostics.event("spawn_failed", Map.of("attempt", spawnTries));
+                if (spawnTries++ < SPAWN_TRIES) {
+                    info("/spawn hat nicht teleportiert - nochmal (%d/%d).", spawnTries, SPAWN_TRIES);
+                    rtpPos = mc.player.getEntityPos();
+                    rtpWorld = mc.world;
+                    mc.getNetworkHandler().sendChatCommand("spawn");
+                    timer = SPAWN_WAIT;
+                    return;
+                }
+                startRtp("/spawn klappt nicht");
+                return;
+            }
             spawnSettle = SETTLE_TICKS;
         }
         // Angekommen? Ladescreen weg, Gegend geladen, ein paar Ticks im Spiel - sonst geht das /rtp verloren
@@ -1432,6 +1521,7 @@ public class Farmer extends Module {
         }
         if (waitForTotem()) return;
         if (bestShovel() < 0) {
+            missingWhat = "kein brauchbares Werkzeug (Reparatur?)";
             if (ancient && pickaxeMode.get() == PickaxeMode.Area) {
                 stop("Keine brauchbare 3×3-Spitzhacke. Prüfe den 3×3-Marker oder wähle Auto.");
                 return;
@@ -1448,9 +1538,11 @@ public class Farmer extends Module {
         }
         noShovelSpawnTold = false;
         // Wenig Leben: hier heilen (satt essen, dann regeneriert es) - erst dann weiter
-        if (mc.player.getHealth() < HEALED) {
+        // Heilen hoechstens 60 s (ohne Essen regeneriert er nicht - dann trotzdem weiter, statt am Spawn zu stehen)
+        if (mc.player.getHealth() < HEALED && (healSince == 0 || System.currentTimeMillis() - healSince < HEAL_LIMIT_MS)) {
             if (!healTold) {
                 healTold = true;
+                healSince = System.currentTimeMillis();
                 info("Heile am Spawn (%.0f Leben).", mc.player.getHealth());
             }
             if (mc.player.getHungerManager().getFoodLevel() < 20 && findFood() >= 0) {
@@ -1460,6 +1552,7 @@ public class Farmer extends Module {
             return;
         }
         healTold = false;
+        healSince = 0;
         startRtp(null);
     }
 
@@ -1538,6 +1631,12 @@ public class Farmer extends Module {
             return;
         }
         stable = 0;
+        // "Inventar gerade gespeichert oder geladen": gleich nochmal (3 s), nicht erst das Menue abwarten
+        String busy = replyToRtp();
+        if (busy != null && busy.contains(INVENTORY_BUSY)) {
+            rtpFailed("Server speichert gerade das Inventar");
+            return;
+        }
         if (--timer <= 0) {
             // Kein Menue: vielleicht teleportiert der Server direkt - noch etwas warten, ausser er hat schon geantwortet
             if (replyToRtp() != null) {
@@ -1579,7 +1678,10 @@ public class Farmer extends Module {
         // Hat der Server geantwortet (z. B. "noch 18s im Kampf", Wartezeit)? Dann genau so lange warten
         String reply = replyToRtp();
         rtpGap = RTP_GAP;
-        if (reply != null) {
+        if (reply != null && reply.contains(INVENTORY_BUSY)) {
+            rtpGap = INVENTORY_BUSY_GAP;
+            if (diagnostics.recording()) diagnostics.event("rtp_inventory_busy", Map.of("attempt", rtpFails));
+        } else if (reply != null) {
             java.util.regex.Matcher m = WAIT_SECONDS.matcher(reply);
             if (m.find()) rtpGap = Math.min(MAX_RTP_WAIT, (Integer.parseInt(m.group(1)) + 1) * 20);
             info("%s - Server: \"%s\" - nochmal in %d s.", why, reply.trim(), rtpGap / 20);
@@ -1607,17 +1709,24 @@ public class Farmer extends Module {
         phase = Phase.SETTLE;
         timer = SETTLE_TICKS;
         stable = 0;
+        settleTicks = 0;
     }
 
     private void settleTick() {
         releaseKeys();
         if (!MacroScreens.passive(mc.currentScreen) && !isContainer(mc.currentScreen)) return; // Ladescreen
-        if (!areaLoaded(mc.player.getBlockPos()) || mc.player.age < 20) {
-            timer = SETTLE_TICKS;
-            return;
+        // In Lava gelandet oder faellt laenger: nicht warten - im Farmen laeuft die Lava-Flucht
+        boolean late = ++settleTicks > SETTLE_LIMIT || mc.player.isInLava();
+        if (!late) {
+            if (!areaLoaded(mc.player.getBlockPos()) || mc.player.age < 20) {
+                timer = SETTLE_TICKS;
+                return;
+            }
+            if (!mc.player.isOnGround() && !mc.player.isTouchingWater()) return;
+            if (--timer > 0) return;
+        } else if (diagnostics.recording()) {
+            diagnostics.event("settle_deadline", Map.of("in_lava", mc.player.isInLava(), "on_ground", mc.player.isOnGround()));
         }
-        if (!mc.player.isOnGround() && !mc.player.isTouchingWater()) return;
-        if (--timer > 0) return;
         rtpFails = 0;
         resetFarm();
         phase = Phase.SCAN;
@@ -1986,6 +2095,7 @@ public class Farmer extends Module {
 
         // Keine Schaufel: nicht farmen (auch kein /rtp) - stehen bleiben, bis der Kauf im /ah klappt
         if ((buyInShop.get() || ancient) && bestShovel() < 0 && !mc.player.isTouchingWater()) {
+            missingWhat = "kein brauchbares Werkzeug (Reparatur?)";
             mc.interactionManager.cancelBlockBreaking();
             releaseKeys();
             target = null;
@@ -3650,7 +3760,7 @@ public class Farmer extends Module {
     }
 
     private int totemRefillThreshold() {
-        return ancient ? Math.max(TOTEM_STOCK, totemStock() / 2) : totemStock();
+        return ancient ? ANCIENT_TOTEM_REBUY : totemStock();
     }
 
     private boolean tryUrgentTotemRefill(Phase returnTo) {
@@ -3663,6 +3773,7 @@ public class Farmer extends Module {
     private boolean waitForTotem() {
         if (!ancient || !buyTotems.get() || mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)
             || totems() > 0) return false;
+        missingWhat = "kein Totem (Geld fuer den Kauf?)";
         releaseKeys();
         mc.interactionManager.cancelBlockBreaking();
         diagnostics.work("waiting_totem");
@@ -4035,7 +4146,7 @@ public class Farmer extends Module {
                     return;
                 }
                 if (deliveries == 0) dumpOrderMenu(h, "keine-order");
-                finishOrder(deliveries > 0 ? "Keine weitere " + kind().unit() + "-Order" : "Keine offene " + kind().unit() + "-Order", NO_ORDER_WAIT);
+                finishOrder(deliveries > 0 ? "Keine weitere " + kind().unit() + "-Order" : "Keine offene " + kind().unit() + "-Order", ancient && !inventoryFull() ? NO_ANCIENT_ORDER_WAIT : NO_ORDER_WAIT);
             }
             case DELIVER_MENU -> {
                 ScreenHandler h = freshMenu(9);
