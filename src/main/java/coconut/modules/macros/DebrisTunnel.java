@@ -1,10 +1,6 @@
 package coconut.modules.macros;
 
-import coconut.modules.player.DurabilityGuard;
-import coconut.util.entity.EntityUtils;
-import coconut.util.player.MacroScreens;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import coconut.util.player.SmoothLook;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -17,26 +13,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
-import net.minecraft.block.BlockState;
-import net.minecraft.block.Blocks;
-import net.minecraft.block.FallingBlock;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.entity.ItemEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.item.Items;
-import net.minecraft.registry.Registries;
-import net.minecraft.registry.tag.BlockTags;
-import net.minecraft.registry.tag.FluidTags;
-import net.minecraft.registry.tag.ItemTags;
-import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.RaycastContext;
-import net.minecraft.world.chunk.ChunkStatus;
 
 /**
  * Farmer, Sorte Debris: graebt im Nether einen 1x2-Tunnel auf fester Hoehe und baut jedes Ancient Debris ab,
@@ -57,7 +39,6 @@ final class DebrisTunnel {
         /** Spitzhacke in die Hand - false = keine da (dann nicht abbauen). */
         boolean selectTool(BlockPos target, boolean allowArea);
         boolean areaEnabled();
-        boolean isAreaTool(ItemStack stack);
         int spotDetour();
         int minimumNearbySpots();
         boolean spotSurveyReady();
@@ -153,8 +134,7 @@ final class DebrisTunnel {
      */
     private static final int SIDE_CLEAR = 1;
 
-    private final MinecraftClient mc = MinecraftClient.getInstance();
-    private final SmoothLook head;
+    private final TunnelEnv env;
     private final Host host;
 
     private Direction lane;
@@ -173,7 +153,7 @@ final class DebrisTunnel {
     /** Weg (Fusshoehe); wofuer: ein Debris oder ein Drop (beides null = Tunnelschritt). */
     private final ArrayDeque<BlockPos> path = new ArrayDeque<>();
     private BlockPos pathFor;
-    private ItemEntity pathItem;
+    private TunnelEnv.Drop pathItem;
     /** Brueckenblock, der gerade gesetzt wird, und in welche Richtung; so viele hintereinander. */
     private BlockPos bridge;
     private Direction bridgeDir;
@@ -264,8 +244,8 @@ final class DebrisTunnel {
     /** Tunnelhoehe aus dem letzten tick() (fuer die Diagnose). */
     private int tunnelYSeen = Integer.MIN_VALUE;
 
-    DebrisTunnel(SmoothLook head, AncientFarmerTrace diagnostics, Host host) {
-        this.head = head;
+    DebrisTunnel(TunnelEnv env, AncientFarmerTrace diagnostics, Host host) {
+        this.env = env;
         this.diagnostics = diagnostics;
         this.host = host;
     }
@@ -326,10 +306,12 @@ final class DebrisTunnel {
 
     /** Liegt noch Debris auf dem Boden, das er aufheben koennte? */
     boolean looseDebris() {
-        if (mc.player == null) return false;
-        BlockPos feet = mc.player.getBlockPos();
-        return !mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE),
-            e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && !later(itemLater, e.getId()) && e.getBlockStateAtPos().getFluidState().isEmpty()).isEmpty();
+        if (!env.ready()) return false;
+        BlockPos feet = env.blockPos();
+        for (TunnelEnv.Drop e : env.debrisDrops(new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE))) {
+            if (!later(itemLater, e.id()) && !e.inFluid()) return true;
+        }
+        return false;
     }
 
     /** Nur einsammeln (vor einem /rtp): zum naechsten Debris-Drop laufen bzw. graben. */
@@ -341,13 +323,13 @@ final class DebrisTunnel {
             mineTick(feet);
             return;
         }
-        if (!path.isEmpty() && pathItem != null && pathItem.isAlive()) {
+        if (!path.isEmpty() && pathItem != null && env.dropAlive(pathItem.id())) {
             followPath(feet);
             return;
         }
         path.clear();
         releaseMovement();
-        if (mc.player.isOnGround()) planToItem(feet);
+        if (env.onGround()) planToItem(feet);
     }
 
     /**
@@ -360,7 +342,7 @@ final class DebrisTunnel {
         countGround();
         BlockPos feet = standPos();
         tunnelYSeen = tunnelY;
-        boolean exempt = lavaTicks > 0 || pendingTicks > 0 || surveyWaiting || System.nanoTime() < waitForAreaUntil;
+        boolean exempt = lavaTicks > 0 || pendingTicks > 0 || surveyWaiting || env.nanos() < waitForAreaUntil;
         surveyWaiting = false;
         var verdict = workWatch.tick(rockRevealed + debrisBroken * AncientWorkWatch.DEBRIS_WORK, exempt,
             feet.getX(), feet.getY(), feet.getZ());
@@ -384,7 +366,7 @@ final class DebrisTunnel {
             return lavaTicks > 240 ? "Lava-Flucht ohne sicheren Fortschritt" : null;
         }
         settleExposure();
-        if (System.nanoTime() < waitForAreaUntil) {
+        if (env.nanos() < waitForAreaUntil) {
             diagnostics.work("area_settle");
             releaseMovement();
             return null;
@@ -392,11 +374,11 @@ final class DebrisTunnel {
         if (pathFor != null && !inOreRange(feet, pathFor, radius)) dropPath("debris_out_of_range");
         if (avoided >= PROTECTED_LIMIT) return "Der Server laesst hier nichts abbauen (geschuetzt?)";
         // Kommt nicht voran (plant und verwirft immer wieder dasselbe): diese Richtung lassen, andere nehmen
-        if (mc.player.isOnGround() && !feet.equals(stillAt)) {
+        if (env.onGround() && !feet.equals(stillAt)) {
             stillAt = feet;
             stillTicks = 0;
             reveal(feet);
-        } else if (!feet.equals(stillAt) && !mc.player.isOnGround() && mc.player.fallDistance > 2) {
+        } else if (!feet.equals(stillAt) && !env.onGround() && env.fallDistance() > 2) {
             stillTicks = 0; // faellt gerade (Sprung in die Tiefe)
         } else if (++stillTicks > STILL_LIMIT) {
             unstick(feet);
@@ -412,7 +394,7 @@ final class DebrisTunnel {
         if (feet.getY() <= tunnelY) {
             bestY = Integer.MAX_VALUE;
             downTicks = 0;
-        } else if (mc.player.isOnGround() && feet.getY() < bestY) {
+        } else if (env.onGround() && feet.getY() < bestY) {
             bestY = feet.getY();
             downTicks = 0;
         } else if (pathFor == null && pathItem == null && (target == null || !isDebris(target)) && ++downTicks > DOWN_LIMIT) {
@@ -432,12 +414,12 @@ final class DebrisTunnel {
         if (!path.isEmpty() && pathFor == null && pathItem == null && ++scanAge >= SCAN_EVERY) {
             scanAge = 0;
             // Debris-Drops gehen immer vor
-            if (mc.player.isOnGround() && planToItem(feet)) return null;
+            if (env.onGround() && planToItem(feet)) return null;
             seen = scanDebris(feet, Math.min(radius, MAX_ORE_RADIUS));
-            if (!seen.isEmpty() && mc.player.isOnGround() && target == null && bridge == null && planToDebris(feet, radius)) return null;
+            if (!seen.isEmpty() && env.onGround() && target == null && bridge == null && planToDebris(feet, radius)) return null;
         }
         if (!path.isEmpty()) {
-            if (pathFor != null && !isDebris(pathFor) || pathItem != null && !pathItem.isAlive()) {
+            if (pathFor != null && !isDebris(pathFor) || pathItem != null && !env.dropAlive(pathItem.id())) {
                 pathDropped(pathFor != null ? "debris_gone" : "item_gone", pathFor != null ? pathFor : path.peekFirst());
                 path.clear(); // Debris war falsch (Anti-ESP) oder schon weg, Drop aufgehoben
             } else {
@@ -446,7 +428,7 @@ final class DebrisTunnel {
             }
         }
         releaseMovement();
-        if (!mc.player.isOnGround()) return null;
+        if (!env.onGround()) return null;
         pathItem = null;
         // Am Debris angekommen: abbauen
         if (pathFor != null) {
@@ -463,7 +445,7 @@ final class DebrisTunnel {
         }
         if (planToItem(feet)) return null;
         // Drop des eben abgebauten Debris faellt noch / liegt gleich da: warten statt weggraben
-        if (System.currentTimeMillis() < collectUntil && looseDebris()) return null;
+        if (env.millis() < collectUntil && looseDebris()) return null;
         if (planToDebris(feet, radius)) return null;
         String leave = null;
         if (feet.getY() == tunnelY && host.spotDetour() > 0) {
@@ -500,7 +482,7 @@ final class DebrisTunnel {
         List<Box> boxes = host.spots();
         int minimum = host.minimumNearbySpots();
         if (minimum > 0 && !spotSurvey.accepted()) {
-            var decision = spotSurvey.assess(mc.player.age, host.spotSurveyReady(),
+            var decision = spotSurvey.assess(env.age(), host.spotSurveyReady(),
                 AncientSpotSurvey.nearby(feet, boxes), minimum);
             if (decision == AncientSpotSurvey.Decision.RELOCATE) {
                 diagnosticAt("finder_decision", feet, Map.of("decision", "relocate", "nearby", AncientSpotSurvey.nearby(feet, boxes),
@@ -516,7 +498,7 @@ final class DebrisTunnel {
         }
         if (workingSpot != null && AncientMiningPlan.containsStand(workingSpot, feet)) return null;
         workingSpot = null;
-        long now = System.currentTimeMillis();
+        long now = env.millis();
         int budget = host.spotDetour();
         var candidates = boxes.stream().filter(box -> !enteredSpots.contains(box))
             .filter(box -> spotRetryAfter.getOrDefault(box, 0L) <= now)
@@ -555,10 +537,10 @@ final class DebrisTunnel {
      * @return true, solange er rausschwimmt
      */
     private boolean lavaEscape(BlockPos feet) {
-        boolean inLava = mc.player.isInLava();
+        boolean inLava = env.inLava();
         // Erst fertig, wenn er wieder fest auf sicherem Boden steht - an der Oberflaeche taucht er sonst kurz auf und
         // wieder ein (dann liesse er jedes Mal los)
-        if (!inLava && (lavaTicks == 0 || mc.player.isOnGround() && standable(feet))) {
+        if (!inLava && (lavaTicks == 0 || env.onGround() && standable(feet))) {
             if (lavaTicks > 0) {
                 diagnosticAt("lava_escape", feet, Map.of("state", "ended", "ticks", lavaTicks));
                 escapeTo = null;
@@ -566,13 +548,13 @@ final class DebrisTunnel {
                 host.info("Aus der Lava raus.");
             }
             lavaTicks = 0;
-            if (mc.player.isOnGround() && standable(feet)) lastSafe = feet;
+            if (env.onGround() && standable(feet)) lastSafe = feet;
             return false;
         }
         if (lavaTicks++ == 0) {
             diagnosticAt("lava_escape", feet, Map.of("state", "started", "path_kind", pathKind, "had_target", target != null));
             host.info("In Lava gefallen - schwimme raus.");
-            mc.interactionManager.cancelBlockBreaking();
+            env.cancelBreaking();
             target = null;
             bridge = null;
             path.clear();
@@ -582,15 +564,15 @@ final class DebrisTunnel {
         }
         // Ziel alle paar Ticks neu waehlen (man treibt ab, der Rand ist erst im Schwimmen zu sehen)
         if (escapeTo == null || lavaTicks % 20 == 0 || !standable(escapeTo)) escapeTo = findEscape(feet);
-        mc.options.sneakKey.setPressed(false);
-        mc.options.sprintKey.setPressed(false);
-        mc.options.jumpKey.setPressed(true);
+        env.press(TunnelEnv.Key.SNEAK, false);
+        env.press(TunnelEnv.Key.SPRINT, false);
+        env.press(TunnelEnv.Key.JUMP, true);
         if (escapeTo == null) {
-            mc.options.forwardKey.setPressed(false);
+            env.press(TunnelEnv.Key.FORWARD, false);
             return true;
         }
-        Vec3d goal = Vec3d.ofBottomCenter(escapeTo), pos = mc.player.getEntityPos();
-        head.look((float) Math.toDegrees(Math.atan2(-(goal.x - pos.x), goal.z - pos.z)), 0);
+        Vec3d goal = Vec3d.ofBottomCenter(escapeTo), pos = env.pos();
+        env.look((float) Math.toDegrees(Math.atan2(-(goal.x - pos.x), goal.z - pos.z)), 0);
         steerTo(goal);
         return true;
     }
@@ -604,7 +586,7 @@ final class DebrisTunnel {
     private boolean standable(BlockPos c) {
         if (!open(c) || !open(c.up()) || !floorSolid(c)) return false;
         for (BlockPos p : new BlockPos[] {c, c.up()}) {
-            for (Direction d : HORIZONTAL) if (mc.world.getFluidState(p.offset(d)).isIn(FluidTags.LAVA)) return false;
+            for (Direction d : HORIZONTAL) if (env.lava(p.offset(d))) return false;
         }
         return true;
     }
@@ -627,7 +609,7 @@ final class DebrisTunnel {
     // ------------------------------------------------------------------ Debris finden
 
     private boolean isDebris(BlockPos b) {
-        return mc.world.getBlockState(b).isOf(Blocks.ANCIENT_DEBRIS);
+        return env.debris(b);
     }
 
     static boolean inOreRange(BlockPos feet, BlockPos ore, int radius) {
@@ -642,25 +624,23 @@ final class DebrisTunnel {
         int candidateSections = 0;
         int outside = 0, covered = 0, blocked = 0, exposed = 0;
         List<BlockPos> out = new ArrayList<>();
-        int minY = Math.max(mc.world.getBottomY(), feet.getY() - r);
-        int maxY = Math.min(mc.world.getTopYInclusive(), feet.getY() + r);
+        int minY = Math.max(env.bottomY(), feet.getY() - r);
+        int maxY = Math.min(env.topY(), feet.getY() + r);
         BlockPos.Mutable m = new BlockPos.Mutable();
         int minX = feet.getX() - r, maxX = feet.getX() + r;
         int minZ = feet.getZ() - r, maxZ = feet.getZ() + r;
         for (int cx = minX >> 4; cx <= maxX >> 4; cx++) {
             for (int cz = minZ >> 4; cz <= maxZ >> 4; cz++) {
-                var chunk = mc.world.getChunkManager().getChunk(cx, cz, ChunkStatus.FULL, false);
-                if (chunk == null) continue;
+                if (!env.loadedChunk(cx, cz)) continue;
                 for (int sy = minY >> 4; sy <= maxY >> 4; sy++) {
-                    var section = chunk.getSection(mc.world.sectionCoordToIndex(sy));
                     sections++;
-                    if (!section.hasAny(state -> state.isOf(Blocks.ANCIENT_DEBRIS))) continue;
+                    if (!env.sectionHasDebris(cx, sy, cz)) continue;
                     candidateSections++;
                     for (int x = Math.max(minX, cx << 4); x <= Math.min(maxX, (cx << 4) + 15); x++) {
                         for (int z = Math.max(minZ, cz << 4); z <= Math.min(maxZ, (cz << 4) + 15); z++) {
                             for (int y = Math.max(minY, sy << 4); y <= Math.min(maxY, (sy << 4) + 15); y++) {
-                                if (!section.getBlockState(x & 15, y & 15, z & 15).isOf(Blocks.ANCIENT_DEBRIS)) continue;
                                 m.set(x, y, z);
+                                if (!env.debris(m)) continue;
                                 if (!inOreRange(feet, m, r)) outside++;
                                 else if (avoid.contains(m)) blocked++;
                                 else if (visibleWithOneBlockCover(m)) {
@@ -684,8 +664,8 @@ final class DebrisTunnel {
     }
 
     private void surveyTerrain(BlockPos feet) {
-        if (!diagnostics.recording() || mc.player.age < nextTerrainSurvey) return;
-        nextTerrainSurvey = mc.player.age + 25;
+        if (!diagnostics.recording() || env.age() < nextTerrainSurvey) return;
+        nextTerrainSurvey = env.age() + 25;
         long start = System.nanoTime();
         var sample = new LinkedHashMap<>(AncientTerrainSurvey.sample(feet, this::terrainCell, this::standable));
         sample.put("y", feet.getY());
@@ -695,24 +675,21 @@ final class DebrisTunnel {
     }
 
     private AncientTerrainSurvey.Cell terrainCell(BlockPos cell) {
-        if (!mc.world.getChunkManager().isChunkLoaded(cell.getX() >> 4, cell.getZ() >> 4)) return AncientTerrainSurvey.Cell.UNLOADED;
-        BlockState state = mc.world.getBlockState(cell);
-        var fluid = state.getFluidState();
-        if (fluid.isIn(FluidTags.LAVA)) return AncientTerrainSurvey.Cell.LAVA;
-        if (!fluid.isEmpty()) return AncientTerrainSurvey.Cell.FLUID;
-        if (state.getCollisionShape(mc.world, cell).isEmpty()) return AncientTerrainSurvey.Cell.OPEN;
+        if (!env.loadedChunk(cell.getX() >> 4, cell.getZ() >> 4)) return AncientTerrainSurvey.Cell.UNLOADED;
+        if (env.lava(cell)) return AncientTerrainSurvey.Cell.LAVA;
+        if (env.fluid(cell)) return AncientTerrainSurvey.Cell.FLUID;
+        if (!env.collides(cell)) return AncientTerrainSurvey.Cell.OPEN;
         return useful(cell) ? AncientTerrainSurvey.Cell.ROCK : AncientTerrainSurvey.Cell.SOLID;
     }
 
     private boolean rayCanHit(BlockPos ore) {
-        double reach = mc.player.getBlockInteractionRange() + 0.8;
-        return mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(ore)) <= reach * reach
+        double reach = env.reach() + 0.8;
+        return env.eyePos().squaredDistanceTo(Vec3d.ofCenter(ore)) <= reach * reach
             && sees(aimPoint(ore), ore);
     }
 
     private boolean seeThrough(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        return st.getCollisionShape(mc.world, p).isEmpty() || !st.getFluidState().isEmpty();
+        return !env.collides(p) || env.fluid(p);
     }
 
     /** Hier stehend ist Debris {@code d} abzubauen: daneben auf Fuss- oder Kopfhoehe, schraeg darunter, oder darueber. */
@@ -738,7 +715,7 @@ final class DebrisTunnel {
                 boolean last = fails.merge(d, 1, Integer::sum) >= BLOCK_FAILS;
                 targetDropped(d, "liquid_or_gravel_next_to_it", last);
                 if (last) avoid.add(d);
-                else debrisLater.put(d, System.currentTimeMillis() + RETRY_MS);
+                else debrisLater.put(d, env.millis() + RETRY_MS);
                 continue;
             }
             Set<BlockPos> goals = stands(d);
@@ -753,7 +730,7 @@ final class DebrisTunnel {
                 boolean last = fails.merge(d, 1, Integer::sum) >= DEBRIS_FAILS;
                 targetDropped(d, "no_route", last);
                 if (last) avoid.add(d);
-                else debrisLater.put(d, System.currentTimeMillis() + RETRY_MS);
+                else debrisLater.put(d, env.millis() + RETRY_MS);
                 continue;
             }
             if (r.isEmpty()) {
@@ -775,30 +752,32 @@ final class DebrisTunnel {
     }
 
     /** Steht {@code key} auf der Spaeter-Liste (Zeit noch nicht um)? */
-    private static <K> boolean later(Map<K, Long> map, K key) {
+    private <K> boolean later(Map<K, Long> map, K key) {
         Long t = map.get(key);
-        return t != null && System.currentTimeMillis() < t;
+        return t != null && env.millis() < t;
     }
 
     /** Debris-Drops, die nicht von selbst aufgehoben wurden (Nische, Grube, Kraterboden): hinlaufen bzw. hinspringen. */
     private boolean planToItem(BlockPos feet) {
-        Box grab = mc.player.getBoundingBox().expand(1, 0.5, 1);
-        List<ItemEntity> items = mc.world.getEntitiesByClass(ItemEntity.class, new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE),
-            e -> e.getStack().isOf(Items.ANCIENT_DEBRIS) && e.isOnGround() && !later(itemLater, e.getId())
-                && !grab.intersects(e.getBoundingBox()) && e.getBlockStateAtPos().getFluidState().isEmpty());
+        Box grab = env.box().expand(1, 0.5, 1);
+        List<TunnelEnv.Drop> items = new ArrayList<>();
+        for (TunnelEnv.Drop e : env.debrisDrops(new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE))) {
+            if (e.onGround() && !later(itemLater, e.id()) && !grab.intersects(e.box()) && !e.inFluid()) items.add(e);
+        }
         if (items.isEmpty()) return false;
-        items.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(mc.player)));
-        for (ItemEntity e : items) {
-            BlockPos at = e.getBlockPos();
+        Vec3d me = env.pos();
+        items.sort(Comparator.comparingDouble(e -> e.pos().squaredDistanceTo(me)));
+        for (TunnelEnv.Drop e : items) {
+            BlockPos at = e.blockPos();
             Set<BlockPos> goals = new LinkedHashSet<>();
             goals.add(at);
             for (Direction h : HORIZONTAL) {
                 BlockPos n = at.offset(h);
-                if (Math.hypot(n.getX() + 0.5 - e.getX(), n.getZ() + 0.5 - e.getZ()) <= 1.2) goals.add(n);
+                if (Math.hypot(n.getX() + 0.5 - e.pos().x, n.getZ() + 0.5 - e.pos().z) <= 1.2) goals.add(n);
             }
             List<BlockPos> r = route(feet, goals, at);
             if (r == null || r.isEmpty()) {
-                itemLater.put(e.getId(), System.currentTimeMillis() + ITEM_RETRY_MS);
+                itemLater.put(e.id(), env.millis() + ITEM_RETRY_MS);
                 continue;
             }
             setPath(r, "item");
@@ -814,16 +793,16 @@ final class DebrisTunnel {
             "lane", lane == null ? "" : lane.asString(), "walked", walked.size(), "avoid", avoid.size(), "turns", turns,
             "below_tunnel", tunnelYSeen != Integer.MIN_VALUE && feet.getY() < tunnelYSeen));
         stillTicks = 0;
-        mc.interactionManager.cancelBlockBreaking();
-        if (pathFor != null) debrisLater.put(pathFor, System.currentTimeMillis() + RETRY_MS);
-        if (pathItem != null) itemLater.put(pathItem.getId(), System.currentTimeMillis() + RETRY_MS);
+        env.cancelBreaking();
+        if (pathFor != null) debrisLater.put(pathFor, env.millis() + RETRY_MS);
+        if (pathItem != null) itemLater.put(pathItem.id(), env.millis() + RETRY_MS);
         BlockPos next = path.peekFirst();
         if (next != null) walked.add(next);
         if (target != null) {
             // Debris spaeter nochmal - aber hoechstens BLOCK_FAILS Versuche insgesamt; anderen Block meiden
             if (isDebris(target) && fails.merge(target, 1, Integer::sum) < DEBRIS_FAILS) {
                 targetDropped(target, "stuck_while_mining", false);
-                debrisLater.put(target, System.currentTimeMillis() + RETRY_MS);
+                debrisLater.put(target, env.millis() + RETRY_MS);
             } else {
                 if (isDebris(target)) targetDropped(target, "stuck_while_mining", true);
                 avoid.add(target);
@@ -892,9 +871,8 @@ final class DebrisTunnel {
     /** Lohnt es, diesen Block zu sehen? Fest und abbaubar (Debris kann darin stecken) - nicht Luft, Lava, Obsidian, Bedrock. */
     private boolean useful(BlockPos p) {
         if (seeThrough(p)) return false;
-        BlockState st = mc.world.getBlockState(p);
-        float h = st.getHardness(mc.world, p);
-        return h >= 0 && h <= MAX_HARDNESS || st.isOf(Blocks.ANCIENT_DEBRIS);
+        float h = env.hardness(p);
+        return h >= 0 && h <= MAX_HARDNESS || env.debris(p);
     }
 
     /**
@@ -982,8 +960,7 @@ final class DebrisTunnel {
                     if (side == 0 && (h == 0 || h == 1)) continue; // der Tunnel selbst
                     m.set(cell.getX() + perp.getOffsetX() * side, cell.getY() + h, cell.getZ() + perp.getOffsetZ() * side);
                     if (walked.contains(m) || mined.contains(m)) continue; // eigener Gang
-                    BlockState st = mc.world.getBlockState(m);
-                    if (st.getCollisionShape(mc.world, m).isEmpty() || !st.getFluidState().isEmpty()) return false;
+                    if (!env.collides(m) || env.fluid(m)) return false;
                 }
             }
         }
@@ -997,12 +974,12 @@ final class DebrisTunnel {
      * @return true = laeuft (hingestellt oder Abbau begonnen)
      */
     private boolean shaftStep(BlockPos feet) {
-        if (!mc.player.isOnGround()) return false;
+        if (!env.onGround()) return false;
         BlockPos b = feet.down();
         if (open(b) || !shaftSafe(feet, b)) return false;
-        Vec3d center = Vec3d.ofBottomCenter(feet), pos = mc.player.getEntityPos();
+        Vec3d center = Vec3d.ofBottomCenter(feet), pos = env.pos();
         if (Math.hypot(center.x - pos.x, center.z - pos.z) > 0.15) {
-            head.look(mc.player.getYaw(), 70);
+            env.look(env.yaw(), 70);
             steerTo(center);
             return true;
         }
@@ -1014,27 +991,24 @@ final class DebrisTunnel {
 
     private boolean shaftSafe(BlockPos feet, BlockPos b) {
         if (avoid.contains(b)) return false;
-        BlockState st = mc.world.getBlockState(b);
-        float h = st.getHardness(mc.world, b);
-        if (h < 0 || h > MAX_HARDNESS && !st.isOf(Blocks.ANCIENT_DEBRIS) || st.hasBlockEntity() || !st.getFluidState().isEmpty() || hurts(b)) return false;
-        for (Direction d : Direction.values()) if (d != Direction.UP && !mc.world.getFluidState(b.offset(d)).isEmpty()) return false;
+        float h = env.hardness(b);
+        if (h < 0 || h > MAX_HARDNESS && !env.debris(b) || env.blockEntity(b) || env.fluid(b) || hurts(b)) return false;
+        for (Direction d : Direction.values()) if (d != Direction.UP && env.fluid(b.offset(d))) return false;
         // Nachrutschendes ueber dem Kopf
-        if (mc.world.getBlockState(feet.up(2)).getBlock() instanceof FallingBlock && exposed(feet.up(2))) return false;
+        if (env.falling(feet.up(2)) && exposed(feet.up(2))) return false;
         // Was kommt darunter: fester Boden, oder eine sichere Landung
         BlockPos below = b.down();
         if (!open(below)) {
-            BlockState bs = mc.world.getBlockState(below);
-            return bs.getFluidState().isEmpty() && !hurts(below);
+            return !env.fluid(below) && !hurts(below);
         }
         int limit = maxDrop();
         for (int k = 1; k <= limit + 1; k++) {
             BlockPos c = b.down(k);
-            BlockState cs = mc.world.getBlockState(c);
-            if (!cs.getFluidState().isEmpty() || hurts(c)) return false;
+            if (env.fluid(c) || hurts(c)) return false;
             if (open(c)) continue;
             BlockPos land = c.up();
             if (!floorSolid(land)) return false;
-            for (Direction d : HORIZONTAL) if (hurts(land.offset(d)) || hurts(mc.world.getBlockState(land.up().offset(d)))) return false;
+            for (Direction d : HORIZONTAL) if (hurts(land.offset(d)) || env.hazard(land.up().offset(d))) return false;
             return true;
         }
         return false;
@@ -1045,7 +1019,7 @@ final class DebrisTunnel {
      * {@link #DOWN_RETRY_MS} wieder.
      */
     private boolean planDown(BlockPos feet, int tunnelY) {
-        long now = System.currentTimeMillis();
+        long now = env.millis();
         if (now < downNext) return false;
         downNext = now + DOWN_RETRY_MS;
         BlockPos toward = new BlockPos(feet.getX(), tunnelY, feet.getZ());
@@ -1093,7 +1067,7 @@ final class DebrisTunnel {
      * neben einem alten Gang her. Fehlt der Boden, wird gebrueckt. Sonst (Treppe zur Hoehe, alles zu) wie bisher.
      */
     private String tunnelStep(BlockPos feet, int tunnelY) {
-        if (lane == null) lane = mc.player.getHorizontalFacing();
+        if (lane == null) lane = env.facing();
         int dy = Integer.signum(tunnelY - feet.getY());
         // Zu hoch: senkrecht nach unten graben, solange das sicher ist (sonst wie bisher per Treppe)
         if (dy < 0 && shaftStep(feet)) return null;
@@ -1234,8 +1208,7 @@ final class DebrisTunnel {
 
     /** Hier laesst sich ein Bodenblock setzen: frei, keine Fluessigkeit. */
     private boolean bridgeable(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        return st.isReplaceable() && st.getFluidState().isEmpty() && !hurts(p);
+        return env.replaceable(p) && !env.fluid(p) && !hurts(p);
     }
 
     /**
@@ -1251,34 +1224,31 @@ final class DebrisTunnel {
             bridge = null;
             bridged++;
             stillTicks = 0;
-            mc.options.sneakKey.setPressed(false);
+            env.press(TunnelEnv.Key.SNEAK, false);
             setPath(List.of(to), "bridge");
             return;
         }
         int slot = host.buildSlot();
         BlockPos support = bridge.offset(bridgeDir.getOpposite());
-        boolean fell = mc.player.getY() < support.getY() + 0.9;
+        boolean fell = env.pos().y < support.getY() + 0.9;
         if (slot < 0 || ++bridgeTicks > BRIDGE_TIMEOUT || fell || !solid(support)) {
             diagnosticAt("bridge_failed", bridge, Map.of("reason", slot < 0 ? "no_block" : fell ? "fell" : !solid(support) ? "no_support" : "timeout"));
             avoid.add(bridge.up());
             bridge = null;
             aimTicks = 0;
-            mc.options.sneakKey.setPressed(false);
+            env.press(TunnelEnv.Key.SNEAK, false);
             releaseMovement();
             return;
         }
-        mc.options.sneakKey.setPressed(true);
-        mc.options.sprintKey.setPressed(false);
-        if (mc.player.getInventory().getSelectedSlot() != slot) mc.player.getInventory().setSelectedSlot(slot);
+        env.press(TunnelEnv.Key.SNEAK, true);
+        env.press(TunnelEnv.Key.SPRINT, false);
+        if (env.selectedSlot() != slot) env.selectSlot(slot);
         // Trifft das Fadenkreuz schon eine Seite, an die der Block kaeme? Dann (nach einem Tick) setzen
-        BlockHitResult hit = MacroScreens.look(mc);
+        BlockHitResult hit = env.crosshair();
         if (hit != null && hit.getBlockPos().offset(hit.getSide()).equals(bridge) && solid(hit.getBlockPos())) {
             releaseMovement();
-            mc.options.sneakKey.setPressed(true);
-            if (++aimTicks >= 2 && mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit).isAccepted()) {
-                mc.player.swingHand(Hand.MAIN_HAND);
-                aimTicks = 0;
-            }
+            env.press(TunnelEnv.Key.SNEAK, true);
+            if (++aimTicks >= 2 && env.place(hit)) aimTicks = 0;
             return;
         }
         aimTicks = 0;
@@ -1286,22 +1256,21 @@ final class DebrisTunnel {
         Vec3d aim = visibleFace();
         if (aim != null) {
             releaseMovement();
-            mc.options.sneakKey.setPressed(true);
-            head.lookAt(mc.player, aim);
+            env.press(TunnelEnv.Key.SNEAK, true);
+            env.lookAt(aim);
             return;
         }
         Vec3d edge = Vec3d.ofBottomCenter(support.up()).add(bridgeDir.getOffsetX() * 0.9, 0, bridgeDir.getOffsetZ() * 0.9);
-        head.lookAt(mc.player, Vec3d.ofCenter(support).add(bridgeDir.getOffsetX() * 0.5, -0.3, bridgeDir.getOffsetZ() * 0.5));
+        env.lookAt(Vec3d.ofCenter(support).add(bridgeDir.getOffsetX() * 0.5, -0.3, bridgeDir.getOffsetZ() * 0.5));
         steerTo(edge);
-        mc.options.jumpKey.setPressed(false);
-        mc.options.sprintKey.setPressed(false);
-        mc.options.sneakKey.setPressed(true);
+        env.press(TunnelEnv.Key.JUMP, false);
+        env.press(TunnelEnv.Key.SPRINT, false);
+        env.press(TunnelEnv.Key.SNEAK, true);
     }
 
     /** Fester Block, an den man etwas setzen kann. */
     private boolean solid(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        return !st.getCollisionShape(mc.world, p).isEmpty() && st.getFluidState().isEmpty();
+        return env.collides(p) && !env.fluid(p);
     }
 
     /**
@@ -1309,8 +1278,8 @@ final class DebrisTunnel {
      * Sichtstrahl trifft genau diese Seite) und erreicht. null = keiner.
      */
     private Vec3d visibleFace() {
-        Vec3d eye = mc.player.getEyePos();
-        double reach = mc.player.getBlockInteractionRange() - 0.2;
+        Vec3d eye = env.eyePos();
+        double reach = env.reach() - 0.2;
         for (Direction d : Direction.values()) {
             if (d == Direction.UP) continue;
             BlockPos n = bridge.offset(d);
@@ -1321,8 +1290,7 @@ final class DebrisTunnel {
                 for (double v : new double[] {0, -0.3, 0.3}) {
                     Vec3d pt = facePoint(center, side, u, v);
                     if (eye.distanceTo(pt) > reach) continue;
-                    BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)),
-                        RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+                    BlockHitResult hit = env.raycast(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)));
                     if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(n) && hit.getSide() == side) return pt;
                 }
             }
@@ -1341,15 +1309,15 @@ final class DebrisTunnel {
 
     /** Tasten zu einem Punkt hin, relativ zum aktuellen Blick. */
     private void steerTo(Vec3d goal) {
-        Vec3d pos = mc.player.getEntityPos();
+        Vec3d pos = env.pos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
-        double rad = Math.toRadians(mc.player.getYaw());
+        double rad = Math.toRadians(env.yaw());
         double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
         double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
-        mc.options.forwardKey.setPressed(along > 0.05);
-        mc.options.backKey.setPressed(along < -0.05);
-        mc.options.rightKey.setPressed(side > 0.05);
-        mc.options.leftKey.setPressed(side < -0.05);
+        env.press(TunnelEnv.Key.FORWARD, along > 0.05);
+        env.press(TunnelEnv.Key.BACK, along < -0.05);
+        env.press(TunnelEnv.Key.RIGHT, side > 0.05);
+        env.press(TunnelEnv.Key.LEFT, side < -0.05);
     }
 
     // ------------------------------------------------------------------ Wege
@@ -1360,7 +1328,7 @@ final class DebrisTunnel {
         path.addAll(cells);
         pathFor = null;
         pathItem = null;
-        lastPos = mc.player.getEntityPos();
+        lastPos = env.pos();
         walkStuck = 0;
     }
 
@@ -1370,15 +1338,14 @@ final class DebrisTunnel {
      * er im Block: Feld verworfen, zurueck, wieder hoch - endloses Pendeln (2026-12-10: bis 84 min auf Seelensand).
      */
     private BlockPos standPos() {
-        BlockPos b = mc.player.getBlockPos();
-        return mc.player.getY() - b.getY() >= 0.5 && partial(b) ? b.up() : b;
+        BlockPos b = env.blockPos();
+        return env.pos().y - b.getY() >= 0.5 && partial(b) ? b.up() : b;
     }
 
     /** Im Platz selbst steckt ein niedriger Block (Seelensand, Stufe, Schnee) - man steht darauf, also hoeher. */
     private boolean partial(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        var shape = st.getCollisionShape(mc.world, p);
-        return !shape.isEmpty() && shape.getMax(Direction.Axis.Y) < 1;
+        double top = env.collisionTop(p);
+        return top > 0 && top < 1;
     }
 
     /** Bloecke, die fuer den Schritt {@code from} -> {@code to} frei sein muessen - von oben nach unten. */
@@ -1423,14 +1390,13 @@ final class DebrisTunnel {
      * der Weg geht lieber drumherum.
      */
     private boolean slowDig(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        float h = st.getHardness(mc.world, p);
-        return h >= 3 || h > 0.1f && !st.isIn(BlockTags.PICKAXE_MINEABLE);
+        float h = env.hardness(p);
+        return h >= 3 || h > 0.1f && !env.pickaxeMineable(p);
     }
 
     /** So tief darf er springen: ohne Schaden immer, tiefer nur mit Totem in der Nebenhand (der faengt den Sturz ab). */
     private int maxDrop() {
-        return mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) ? TOTEM_DROP : SAFE_DROP;
+        return env.totemInOffhand() ? TOTEM_DROP : SAFE_DROP;
     }
 
     /**
@@ -1443,8 +1409,7 @@ final class DebrisTunnel {
         int limit = maxDrop();
         for (int k = 1; k <= limit + 1; k++) {
             BlockPos c = edge.down(k);
-            BlockState st = mc.world.getBlockState(c);
-            if (!st.getFluidState().isEmpty() || hurts(c)) return null;
+            if (env.fluid(c) || hurts(c)) return null;
             if (open(c)) continue;
             if (k <= 2) return null; // Boden da oder nur 1 tiefer: normaler Schritt
             BlockPos land = edge.down(k - 1);
@@ -1474,9 +1439,8 @@ final class DebrisTunnel {
     /** Fester Boden unter diesem Platz - kein Magma, keine Lava, kein Kies ueber Leere. */
     private boolean floorSolid(BlockPos at) {
         BlockPos f = at.down();
-        BlockState st = mc.world.getBlockState(f);
-        if (st.getCollisionShape(mc.world, f).isEmpty() || hurts(f)) return false;
-        return !(st.getBlock() instanceof FallingBlock) || !open(f.down());
+        if (!env.collides(f) || hurts(f)) return false;
+        return !env.falling(f) || !open(f.down());
     }
 
     /**
@@ -1555,7 +1519,7 @@ final class DebrisTunnel {
             return;
         }
         BlockPos next = path.peekFirst();
-        boolean ground = mc.player.isOnGround();
+        boolean ground = env.onGround();
         int flat = Math.abs(next.getX() - feet.getX()) + Math.abs(next.getZ() - feet.getZ());
         // Schon im naechsten Feld (noch nicht in der Mitte) oder halb ueber der Stufe/Kante nach unten: weiter hinein,
         // nicht neu planen - sonst verwirft er bei jedem Feld den Weg und sucht sich ein neues Ziel (laeuft im Kreis)
@@ -1567,7 +1531,7 @@ final class DebrisTunnel {
             return;
         }
         // Faellt gerade (Sprung): nur weiter Richtung Landeplatz, nichts abbauen
-        if (!ground && mc.player.fallDistance > 1.5) {
+        if (!ground && env.fallDistance() > 1.5) {
             steer(next);
             return;
         }
@@ -1621,11 +1585,11 @@ final class DebrisTunnel {
             dropPath("next_blocked_cannot_dig");
             return;
         }
-        Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
+        Vec3d goal = Vec3d.ofBottomCenter(next), pos = env.pos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
         // Treppe runter: schon beim Laufen nach unten schauen (dort wird gleich gegraben) - kein Hoch-Runter-Schwenken
         float pitch = next.getY() < feet.getY() ? 50 : next.getY() > feet.getY() ? 5 : 20;
-        if (Math.hypot(dx, dz) > 0.25) head.look((float) Math.toDegrees(Math.atan2(-dx, dz)), pitch);
+        if (Math.hypot(dx, dz) > 0.25) env.look((float) Math.toDegrees(Math.atan2(-dx, dz)), pitch);
         steer(next);
         if (lastPos != null && pos.squaredDistanceTo(lastPos) < 0.0004) {
             if (++walkStuck > WALK_STUCK) dropPath("walk_stuck");
@@ -1637,18 +1601,18 @@ final class DebrisTunnel {
 
     /** Tasten zum Feld hin, relativ zum aktuellen Blick (der Kopf kann dabei woanders hinschauen); Sprint geradeaus. */
     private void steer(BlockPos next) {
-        Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
+        Vec3d goal = Vec3d.ofBottomCenter(next), pos = env.pos();
         double dx = goal.x - pos.x, dz = goal.z - pos.z;
-        double rad = Math.toRadians(mc.player.getYaw());
+        double rad = Math.toRadians(env.yaw());
         double fx = -Math.sin(rad), fz = Math.cos(rad), rx = -Math.cos(rad), rz = -Math.sin(rad);
         double along = dx * fx + dz * fz, side = dx * rx + dz * rz;
-        mc.options.forwardKey.setPressed(along > 0.1);
-        mc.options.backKey.setPressed(along < -0.1);
-        mc.options.rightKey.setPressed(side > 0.1);
-        mc.options.leftKey.setPressed(side < -0.1);
+        env.press(TunnelEnv.Key.FORWARD, along > 0.1);
+        env.press(TunnelEnv.Key.BACK, along < -0.1);
+        env.press(TunnelEnv.Key.RIGHT, side > 0.1);
+        env.press(TunnelEnv.Key.LEFT, side < -0.1);
         boolean up = next.getY() > standPos().getY();
-        mc.options.jumpKey.setPressed(mc.player.isOnGround() && (up && Math.hypot(dx, dz) < 1.3 || mc.player.horizontalCollision));
-        mc.options.sprintKey.setPressed(along > 0.5 && Math.abs(side) < 0.3 && !up && mc.player.getHungerManager().getFoodLevel() > 6);
+        env.press(TunnelEnv.Key.JUMP, env.onGround() && (up && Math.hypot(dx, dz) < 1.3 || env.horizontalCollision()));
+        env.press(TunnelEnv.Key.SPRINT, along > 0.5 && Math.abs(side) < 0.3 && !up && env.food() > 6);
     }
 
     /** Der Block liegt im Weg der naechsten Felder (wird ohnehin gleich abgebaut). */
@@ -1677,8 +1641,8 @@ final class DebrisTunnel {
     /** Weg aufgeben - das Ziel (Debris oder Drop) erst spaeter wieder ansteuern. */
     private void dropPath(String reason) {
         pathDropped(reason, path.peekFirst());
-        if (pathFor != null) debrisLater.put(pathFor, System.currentTimeMillis() + RETRY_MS);
-        if (pathItem != null) itemLater.put(pathItem.getId(), System.currentTimeMillis() + RETRY_MS);
+        if (pathFor != null) debrisLater.put(pathFor, env.millis() + RETRY_MS);
+        if (pathItem != null) itemLater.put(pathItem.id(), env.millis() + RETRY_MS);
         path.clear();
         pathFor = null;
         pathItem = null;
@@ -1687,14 +1651,14 @@ final class DebrisTunnel {
     }
 
     private boolean reached(BlockPos cell) {
-        Vec3d c = Vec3d.ofBottomCenter(cell), p = mc.player.getEntityPos();
+        Vec3d c = Vec3d.ofBottomCenter(cell), p = env.pos();
         return Math.hypot(c.x - p.x, c.z - p.z) < 0.3 && Math.abs(p.y - cell.getY()) < 0.6;
     }
 
     // ------------------------------------------------------------------ Abbauen
 
     private void countGround() {
-        groundTicks = mc.player.isOnGround() ? Math.min(groundTicks + 1, 1000) : 0;
+        groundTicks = env.onGround() ? Math.min(groundTicks + 1, 1000) : 0;
     }
 
     /**
@@ -1742,7 +1706,7 @@ final class DebrisTunnel {
         }
         // Jetzt (neu aufgedeckt) Lava daneben: sofort aufhoeren
         if (!digSafe(target, null)) {
-            mc.interactionManager.cancelBlockBreaking();
+            env.cancelBreaking();
             if (targetDebris) targetDropped(target, "liquid_revealed_next_to_it", true);
             avoid.add(target);
             target = null;
@@ -1751,15 +1715,15 @@ final class DebrisTunnel {
         }
         // Liegt (noch) unter den eigenen Fuessen: erst weitergehen, der Weg bleibt
         if (!digSafe(target, feet)) {
-            mc.interactionManager.cancelBlockBreaking();
+            env.cancelBreaking();
             target = null;
             return;
         }
-        head.lookAt(mc.player, aimPoint(target));
-        BlockHitResult hit = MacroScreens.look(mc);
+        env.lookAt(aimPoint(target));
+        BlockHitResult hit = env.crosshair();
         if (hit == null || !hit.getBlockPos().equals(target)) {
             aimTicks = 0;
-            if (!head.aligned(mc.player, AIM_TOLERANCE)) {
+            if (!env.aligned(AIM_TOLERANCE)) {
                 if (++blockedTicks > 60) giveUp(target); // kommt nie hin
                 return;
             }
@@ -1793,27 +1757,22 @@ final class DebrisTunnel {
         boolean allowArea = host.areaEnabled() && safeArea(target, feet, hit.getSide().getAxis());
         if (!betterHotbarTool(target) && !host.selectTool(target, allowArea)) {
             diagnostics.work("missing_usable_tool");
-            mc.interactionManager.cancelBlockBreaking();
+            env.cancelBreaking();
             unreachable(target);
             return;
         }
-        Direction.Axis axis = allowArea && host.isAreaTool(mc.player.getMainHandStack()) ? hit.getSide().getAxis() : null;
+        Direction.Axis axis = allowArea && env.holdingAreaTool() ? hit.getSide().getAxis() : null;
         if (!target.equals(exposureTarget) || axis != attemptedAreaAxis) captureExposure(axis);
         diagnostics.work(targetDebris ? "ore" : "mining");
-        BlockState st = mc.world.getBlockState(target);
         // Gerade gelandet: kurz stehen, sonst rechnet der Server noch mit "in der Luft" und setzt den Block zurueck
-        if (mc.player.isOnGround() && groundTicks < LAND_SETTLE && !mc.interactionManager.isBreakingBlock()) return;
-        float delta = st.calcBlockBreakingDelta(mc.player, mc.world, target);
+        if (env.onGround() && groundTicks < LAND_SETTLE && !env.breaking()) return;
+        float delta = env.breakDelta(target);
         int expected = delta > 0 ? (int) Math.ceil(1 / delta) : 600;
         if (++targetTicks > expected * 3 / 2 + 40) {
             giveUp(target);
             return;
         }
-        Direction side = hit.getSide();
-        if (mc.interactionManager.updateBlockBreakingProgress(target, side)) {
-            mc.world.spawnBlockBreakingParticle(target, side);
-            mc.player.swingHand(Hand.MAIN_HAND);
-        }
+        env.breakStep(target, hit.getSide());
         if (open(target)) brokeTarget(standPos());
     }
 
@@ -1821,7 +1780,7 @@ final class DebrisTunnel {
     private boolean safeArea(BlockPos center, BlockPos feet, Direction.Axis axis) {
         boolean shaft = axis == Direction.Axis.Y && center.equals(shaftDig);
         return AncientMiningPlan.safeArea(center, axis, block -> {
-            if (!mc.world.getChunkManager().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4)) return rejectArea("unloaded", block);
+            if (!env.loadedChunk(block.getX() >> 4, block.getZ() >> 4)) return rejectArea("unloaded", block);
             if (hurts(block)) return rejectArea("hazard", block);
             if (block.getY() < feet.getY()) {
                 if (!shaft || (!block.equals(center) && !floorSolid(block))) return rejectArea("below_feet", block);
@@ -1843,33 +1802,15 @@ final class DebrisTunnel {
      * die den Block deutlich schneller abbaut, die nehmen. true = genommen.
      */
     private boolean betterHotbarTool(BlockPos b) {
-        BlockState st = mc.world.getBlockState(b);
-        if (st.isIn(BlockTags.PICKAXE_MINEABLE) || st.getHardness(mc.world, b) <= 0.1f) return false;
-        var inv = mc.player.getInventory();
-        int best = -1;
-        float bestSpeed = 1.5f; // Spitzhacke/Hand: 1 - erst deutlich schneller lohnt der Wechsel
-        for (int i = 0; i < 9; i++) {
-            var stack = inv.getStack(i);
-            if (stack.isEmpty() || stack.isIn(ItemTags.PICKAXES) || host.isAreaTool(stack)
-                || DurabilityGuard.blocks(stack) || stack.isDamageable() && stack.getMaxDamage() - stack.getDamage() <= 2) continue;
-            float speed = stack.getMiningSpeedMultiplier(st);
-            if (speed > bestSpeed) {
-                bestSpeed = speed;
-                best = i;
-            }
-        }
+        int best = env.fasterHotbarToolSlot(b);
         if (best < 0) return false;
-        if (inv.getSelectedSlot() != best) inv.setSelectedSlot(best);
+        if (env.selectedSlot() != best) env.selectSlot(best);
         return true;
     }
 
     /** Was der Server sieht: Strahl mit dem zuletzt gesendeten Blick. */
     private BlockHitResult serverLook() {
-        var acc = (coconut.mixin.ClientPlayerEntityAccessor) mc.player;
-        Vec3d eye = mc.player.getEyePos();
-        Vec3d end = eye.add(Vec3d.fromPolar(acc.coconut$lastPitchClient(), acc.coconut$lastYawClient()).multiply(mc.player.getBlockInteractionRange()));
-        BlockHitResult h = mc.world.raycast(new RaycastContext(eye, end, RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
-        return h.getType() == HitResult.Type.BLOCK ? h : null;
+        return env.serverLook();
     }
 
     /**
@@ -1887,16 +1828,15 @@ final class DebrisTunnel {
     }
 
     private boolean sees(Vec3d pt, BlockPos b) {
-        Vec3d eye = mc.player.getEyePos();
-        if (eye.distanceTo(pt) > mc.player.getBlockInteractionRange() - 0.2) return false;
-        BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)),
-            RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        Vec3d eye = env.eyePos();
+        if (eye.distanceTo(pt) > env.reach() - 0.2) return false;
+        BlockHitResult hit = env.raycast(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)));
         return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b);
     }
 
     private Vec3d findAim(BlockPos b) {
-        Vec3d eye = mc.player.getEyePos(), look = mc.player.getRotationVector();
-        double reach = mc.player.getBlockInteractionRange() - 0.2;
+        Vec3d eye = env.eyePos(), look = env.rotationVector();
+        double reach = env.reach() - 0.2;
         Vec3d best = null;
         double bestDot = -2;
         for (Direction side : Direction.values()) {
@@ -1913,8 +1853,7 @@ final class DebrisTunnel {
                     if (incidence < 0.2) continue;
                     double dot = dir.dotProduct(look) + 0.15 * incidence;
                     if (dot <= bestDot) continue;
-                    BlockHitResult hit = mc.world.raycast(new RaycastContext(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)),
-                        RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+                    BlockHitResult hit = env.raycast(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)));
                     if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b)) {
                         best = pt;
                         bestDot = dot;
@@ -1937,9 +1876,9 @@ final class DebrisTunnel {
                 : approachSpot != null ? MiningWork.SPOT_ACCESS : frontier != null ? MiningWork.ACCESS
                 : shiftLeft > 0 ? MiningWork.SIDE : MiningWork.MAIN;
             pendingExposure.addLast(new PendingExposure(targetExposure, workingSpot != null ? workingSpot : approachSpot,
-                work, System.nanoTime() + EXPOSURE_CONFIRM_NANOS));
+                work, env.nanos() + EXPOSURE_CONFIRM_NANOS));
         }
-        if (area) waitForAreaUntil = System.nanoTime() + AncientMiningPlan.areaWaitNanos(EntityUtils.getPing(mc.player));
+        if (area) waitForAreaUntil = env.nanos() + AncientMiningPlan.areaWaitNanos(env.ping());
         diagnosticAt("block_finished", target, Map.of("block", targetBlockId, "debris", targetDebris, "area", area,
             "wall_branch", shiftLeft > 0, "mining_ticks", targetTicks, "aim_ticks", aimTicks));
         clearExposureSnapshot();
@@ -1947,7 +1886,7 @@ final class DebrisTunnel {
             debrisBroken++;
             // Debris weg: zuerst den Drop holen (faellt er runter, hinterher) - nicht weitergraben
             lastDebrisBreak = target;
-            collectUntil = System.currentTimeMillis() + 4000;
+            collectUntil = env.millis() + 4000;
             target = null;
             walking = false;
             path.clear();
@@ -1959,7 +1898,7 @@ final class DebrisTunnel {
         walking = false;
         if (!area && !path.isEmpty()) {
             followPath(feet);
-            if (target != null) head.lookAt(mc.player, aimPoint(target));
+            if (target != null) env.lookAt(aimPoint(target));
         }
     }
 
@@ -1972,12 +1911,12 @@ final class DebrisTunnel {
 
     /** Ziel von hier aus nicht zu treffen: meiden und neu planen (zaehlt nicht als geschuetzter Block). */
     private void unreachable(BlockPos b) {
-        mc.interactionManager.cancelBlockBreaking();
+        env.cancelBreaking();
         target = null;
         // Debris nur von hier nicht zu treffen: spaeter von einem anderen Platz aus nochmal, nicht fuer immer meiden
         if (isDebris(b) && fails.merge(b.toImmutable(), 1, Integer::sum) < DEBRIS_FAILS) {
             targetDropped(b, "cannot_hit_from_here", false);
-            debrisLater.put(b.toImmutable(), System.currentTimeMillis() + RETRY_MS);
+            debrisLater.put(b.toImmutable(), env.millis() + RETRY_MS);
         } else {
             if (isDebris(b)) targetDropped(b, "cannot_hit_from_here", true);
             avoid.add(b.toImmutable());
@@ -1997,7 +1936,7 @@ final class DebrisTunnel {
      * in eine andere Richtung weiter. Debris wird nie aufgegeben - nur spaeter nochmal.
      */
     private void failed(BlockPos b) {
-        mc.interactionManager.cancelBlockBreaking();
+        env.cancelBreaking();
         target = null;
         releaseMovement();
         int n = fails.merge(b, 1, Integer::sum);
@@ -2012,7 +1951,7 @@ final class DebrisTunnel {
             if (n < DEBRIS_FAILS) {
                 // Debris nicht aufgeben: gleich anderes erledigen und es danach (anderer Weg, anderer Platz) nochmal
                 targetDropped(b, "not_broken", false);
-                debrisLater.put(b.toImmutable(), System.currentTimeMillis() + RETRY_MS);
+                debrisLater.put(b.toImmutable(), env.millis() + RETRY_MS);
                 host.info(String.format("Debris bei %d %d %d %d-mal nicht abgebaut - gleich nochmal von woanders.", b.getX(), b.getY(), b.getZ(), n));
                 return;
             }
@@ -2039,7 +1978,7 @@ final class DebrisTunnel {
     }
 
     private boolean inReach(BlockPos b) {
-        return mc.player.getEyePos().distanceTo(Vec3d.ofCenter(b)) <= mc.player.getBlockInteractionRange() - 0.3;
+        return env.eyePos().distanceTo(Vec3d.ofCenter(b)) <= env.reach() - 0.3;
     }
 
     /**
@@ -2048,14 +1987,13 @@ final class DebrisTunnel {
      */
     private boolean digSafe(BlockPos b, BlockPos feet) {
         if (avoid.contains(b)) return false;
-        BlockState st = mc.world.getBlockState(b);
-        float h = st.getHardness(mc.world, b);
-        if (h < 0 || h > MAX_HARDNESS && !st.isOf(Blocks.ANCIENT_DEBRIS) || st.hasBlockEntity()) return false;
-        if (!st.getFluidState().isEmpty()) return false;
+        float h = env.hardness(b);
+        if (h < 0 || h > MAX_HARDNESS && !env.debris(b) || env.blockEntity(b)) return false;
+        if (env.fluid(b)) return false;
         if (feet != null && b.getX() == feet.getX() && b.getZ() == feet.getZ() && b.getY() < feet.getY() && !b.equals(shaftDig)) return false;
         if (fallsOn(b)) return false;
         for (Direction d : Direction.values()) {
-            if (!mc.world.getFluidState(b.offset(d)).isEmpty()) return false;
+            if (env.fluid(b.offset(d))) return false;
         }
         return true;
     }
@@ -2063,7 +2001,7 @@ final class DebrisTunnel {
     /** Ueber {@code b} liegt Kies/Sand, der nachrutschen wuerde - nur echter (an Luft), im Gestein zeigt der Anti-Xray falsche. */
     private boolean fallsOn(BlockPos b) {
         BlockPos up = b.up();
-        return mc.world.getBlockState(up).getBlock() instanceof FallingBlock && exposed(up);
+        return env.falling(up) && exposed(up);
     }
 
     /** Grenzt an Luft oder Fluessigkeit - nur solche Bloecke zeigt der Server echt. */
@@ -2074,13 +2012,7 @@ final class DebrisTunnel {
 
     /** Begehbar: keine Kollision, keine Fluessigkeit. */
     private boolean open(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        return st.getCollisionShape(mc.world, p).isEmpty() && st.getFluidState().isEmpty();
-    }
-
-    private static boolean hurts(BlockState s) {
-        return s.isIn(BlockTags.FIRE) || s.isIn(BlockTags.CAMPFIRES) || s.isOf(Blocks.MAGMA_BLOCK) || s.isOf(Blocks.WITHER_ROSE)
-            || s.isOf(Blocks.POINTED_DRIPSTONE) || s.getFluidState().isIn(FluidTags.LAVA);
+        return !env.collides(p) && !env.fluid(p);
     }
 
     /**
@@ -2088,9 +2020,8 @@ final class DebrisTunnel {
      * Anti-Xray falsche Bloecke, darunter Magma - wird dort gegraben, zeigt der Server den echten Block.
      */
     private boolean hurts(BlockPos p) {
-        BlockState st = mc.world.getBlockState(p);
-        if (!hurts(st)) return false;
-        return !st.isOf(Blocks.MAGMA_BLOCK) || exposed(p);
+        if (!env.hazard(p)) return false;
+        return !env.magma(p) || exposed(p);
     }
 
     private void clearExposureSnapshot() {
@@ -2102,7 +2033,7 @@ final class DebrisTunnel {
     private void captureExposure(Direction.Axis axis) {
         exposureTarget = target;
         attemptedAreaAxis = axis;
-        targetBlockId = Registries.BLOCK.getId(mc.world.getBlockState(target).getBlock()).toString();
+        targetBlockId = env.blockId(target);
         var openings = new LinkedHashMap<BlockPos, LongOpenHashSet>();
         java.util.function.Predicate<BlockPos> capture = block -> {
             var hidden = AncientCoverage.hiddenBefore(block, this::openAt, this::hiddenRock);
@@ -2116,19 +2047,19 @@ final class DebrisTunnel {
 
     private boolean hiddenRock(long key) {
         BlockPos block = exposurePos.set(BlockPos.unpackLongX(key), BlockPos.unpackLongY(key), BlockPos.unpackLongZ(key));
-        return !countedExposure.contains(key) && mc.world.getChunkManager().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4)
-            && AncientCoverage.useful(mc.world, block) && !AncientCoverage.visibleFrom(block, this::openAt);
+        return !countedExposure.contains(key) && env.loadedChunk(block.getX() >> 4, block.getZ() >> 4)
+            && coverageUseful(block) && !AncientCoverage.visibleFrom(block, this::openAt);
     }
 
     void settleExposure() {
-        if (mc.world == null) return;
-        long now = System.nanoTime();
+        if (!env.ready()) return;
+        long now = env.nanos();
         while (!pendingExposure.isEmpty() && pendingExposure.peekFirst().confirmAfter() <= now) {
             var shot = pendingExposure.removeFirst();
             int added = 0;
             for (var entry : shot.openings().entrySet()) {
                 added += AncientCoverage.confirmExposure(entry.getKey(), entry.getValue(), this::openAt,
-                    key -> AncientCoverage.useful(mc.world,
+                    key -> coverageUseful(
                         exposurePos.set(BlockPos.unpackLongX(key), BlockPos.unpackLongY(key), BlockPos.unpackLongZ(key))),
                     key -> {
                         if (!countedExposure.add(key)) return false;
@@ -2149,13 +2080,20 @@ final class DebrisTunnel {
         }
     }
 
+    /** Wie {@link AncientCoverage#useful}: mit der Spitzhacke abbaubar, keine Fluessigkeit, nicht zu hart (Debris schon). */
+    private boolean coverageUseful(BlockPos p) {
+        if (!env.pickaxeMineable(p) || env.fluid(p)) return false;
+        float h = env.hardness(p);
+        return h >= 0 && h <= AncientCoverage.MAX_HARDNESS || env.debris(p);
+    }
+
     private boolean visibleWithOneBlockCover(BlockPos ore) {
         return AncientCoverage.visibleFrom(ore, this::openAt);
     }
 
     private boolean openAt(long position) {
         openingPos.set(BlockPos.unpackLongX(position), BlockPos.unpackLongY(position), BlockPos.unpackLongZ(position));
-        return mc.world.getChunkManager().isChunkLoaded(openingPos.getX() >> 4, openingPos.getZ() >> 4) && open(openingPos);
+        return env.loadedChunk(openingPos.getX() >> 4, openingPos.getZ() >> 4) && open(openingPos);
     }
 
     long revealedRock() {
@@ -2187,14 +2125,14 @@ final class DebrisTunnel {
         fields.put("mining_target_active", target != null);
         BlockPos waypoint = path.peekFirst();
         if (waypoint != null) {
-            Vec3d delta = Vec3d.ofBottomCenter(waypoint).subtract(mc.player.getEntityPos());
+            Vec3d delta = Vec3d.ofBottomCenter(waypoint).subtract(env.pos());
             fields.put("waypoint_distance", AncientFarmerMotion.rounded(delta.length()));
             fields.put("waypoint_height_delta", AncientFarmerMotion.rounded(delta.y));
             if (delta.horizontalLengthSquared() > 0.0001) {
                 double heading = Math.toDegrees(Math.atan2(-delta.x, delta.z));
                 fields.put("waypoint_yaw", AncientFarmerMotion.rounded(heading));
                 fields.put("waypoint_yaw_error",
-                    AncientFarmerMotion.rounded(AncientFarmerMotion.angleDelta(heading, mc.player.getYaw())));
+                    AncientFarmerMotion.rounded(AncientFarmerMotion.angleDelta(heading, env.yaw())));
             }
             diagnostics.position(fields, "waypoint", waypoint);
         }
@@ -2222,15 +2160,15 @@ final class DebrisTunnel {
         fields.put("walked", walked.size());
         fields.put("avoid", avoid.size());
         fields.put("in_spot", workingSpot != null);
-        fields.put("on_ground", mc.player.isOnGround());
-        fields.put("standing_on", Registries.BLOCK.getId(mc.world.getBlockState(feet.down()).getBlock()).toString());
+        fields.put("on_ground", env.onGround());
+        fields.put("standing_on", env.blockId(feet.down()));
         fields.put("below_tunnel", tunnelYSeen != Integer.MIN_VALUE && feet.getY() < tunnelYSeen);
         diagnosticAt("work_stall", feet, fields);
         host.info(stage == 1 ? "Komme seit 2 min nicht voran - verwerfe den Plan hier und schaue neu."
             : "Komme hier auch danach nicht voran - an eine andere Stelle.");
         if (stage != 1) return;
-        mc.interactionManager.cancelBlockBreaking();
-        if (pathFor != null) debrisLater.put(pathFor, System.currentTimeMillis() + RETRY_MS);
+        env.cancelBreaking();
+        if (pathFor != null) debrisLater.put(pathFor, env.millis() + RETRY_MS);
         target = null;
         bridge = null;
         path.clear();
@@ -2241,7 +2179,7 @@ final class DebrisTunnel {
         laneStart = null;
         lane = null;
         stillTicks = 0;
-        mc.options.sneakKey.setPressed(false);
+        env.press(TunnelEnv.Key.SNEAK, false);
         releaseMovement();
     }
 
@@ -2255,11 +2193,11 @@ final class DebrisTunnel {
         fields.put("repeats", throttle.get("path_dropped:" + reason)[1]);
         throttle.get("path_dropped:" + reason)[1] = 0;
         if (first != null) {
-            fields.put("first_block", Registries.BLOCK.getId(mc.world.getBlockState(first).getBlock()).toString());
-            fields.put("first_dy", first.getY() - mc.player.getBlockPos().getY());
+            fields.put("first_block", env.blockId(first));
+            fields.put("first_dy", first.getY() - env.blockPos().getY());
             diagnostics.position(fields, "first", first);
         }
-        diagnostics.position(fields, "feet", mc.player.getBlockPos());
+        diagnostics.position(fields, "feet", env.blockPos());
         diagnostics.event("path_dropped", fields);
     }
 
@@ -2271,19 +2209,19 @@ final class DebrisTunnel {
         fields.put("final", last);
         fields.put("fails", fails.getOrDefault(d, 0));
         fields.put("plans", plans.getOrDefault(d, 0));
-        fields.put("block", Registries.BLOCK.getId(mc.world.getBlockState(d).getBlock()).toString());
-        fields.put("distance", Math.round(Math.sqrt(d.getSquaredDistance(mc.player.getBlockPos())) * 10) / 10.0);
+        fields.put("block", env.blockId(d));
+        fields.put("distance", Math.round(Math.sqrt(d.getSquaredDistance(env.blockPos())) * 10) / 10.0);
         diagnosticAt("target_dropped", d, fields);
     }
 
     /** true = dieses Ereignis jetzt schreiben; sonst nur mitzaehlen (hoechstens einmal je 20 Ticks). */
     private boolean throttled(String key) {
         int[] t = throttle.computeIfAbsent(key, k -> new int[] {Integer.MIN_VALUE / 2, 0});
-        if (mc.player.age - t[0] < 20) {
+        if (env.age() - t[0] < 20) {
             t[1]++;
             return false;
         }
-        t[0] = mc.player.age;
+        t[0] = env.age();
         return true;
     }
 
@@ -2295,12 +2233,12 @@ final class DebrisTunnel {
     }
 
     private void releaseMovement() {
-        mc.options.forwardKey.setPressed(false);
-        mc.options.backKey.setPressed(false);
-        mc.options.leftKey.setPressed(false);
-        mc.options.rightKey.setPressed(false);
-        mc.options.jumpKey.setPressed(false);
-        mc.options.sprintKey.setPressed(false);
-        if (bridge == null) mc.options.sneakKey.setPressed(false);
+        env.press(TunnelEnv.Key.FORWARD, false);
+        env.press(TunnelEnv.Key.BACK, false);
+        env.press(TunnelEnv.Key.LEFT, false);
+        env.press(TunnelEnv.Key.RIGHT, false);
+        env.press(TunnelEnv.Key.JUMP, false);
+        env.press(TunnelEnv.Key.SPRINT, false);
+        if (bridge == null) env.press(TunnelEnv.Key.SNEAK, false);
     }
 }

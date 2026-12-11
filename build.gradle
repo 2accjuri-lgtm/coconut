@@ -39,7 +39,27 @@ dependencies {
 }
 
 test {
-	useJUnitPlatform()
+	useJUnitPlatform {
+		excludeTags 'sim'
+	}
+}
+
+// Szenario-Laeufe des Ancient Farmers im nachgebauten Nether (langsam): ./gradlew simTest --offline [-Dsim.only=Name] [-Dsim.minutes=60]
+tasks.register('simTest', Test) {
+	description = 'Ancient-Farmer-Szenarien im Simulator'
+	group = 'verification'
+	testClassesDirs = sourceSets.test.output.classesDirs
+	classpath = sourceSets.test.runtimeClasspath
+	useJUnitPlatform {
+		includeTags 'sim'
+	}
+	maxHeapSize = '3g'
+	outputs.upToDateWhen { false }
+	testLogging.showStandardStreams = true
+	systemProperty 'sim.only', System.getProperty('sim.only', '')
+	systemProperty 'sim.minutes', System.getProperty('sim.minutes', '60')
+	systemProperty 'sim.seeds', System.getProperty('sim.seeds', '3')
+	systemProperty 'sim.out', layout.buildDirectory.dir('sim').get().asFile.absolutePath
 }
 
 processResources {

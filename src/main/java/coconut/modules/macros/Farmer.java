@@ -435,7 +435,7 @@ public class Farmer extends Module {
     /** Debris: Tunnel im Nether - Abbau, Wege und Lava-Schutz unter Tage. */
     private final AncientFarmerTrace diagnostics = new AncientFarmerTrace();
     private final AncientFarmerMotion diagnosticMotion = new AncientFarmerMotion();
-    private final DebrisTunnel debris = new DebrisTunnel(head, diagnostics, new DebrisTunnel.Host() {
+    private final DebrisTunnel debris = new DebrisTunnel(new McTunnelEnv(head, stack -> isAreaPickaxe(stack)), diagnostics, new DebrisTunnel.Host() {
         @Override
         public boolean selectTool(BlockPos target, boolean allowArea) {
             return equipPickaxe(bestAncientTool(mc.world.getBlockState(target), allowArea));
@@ -444,8 +444,6 @@ public class Farmer extends Module {
         @Override public int buildSlot() { return pillarSlot(); }
 
         @Override public boolean areaEnabled() { return pickaxeMode.get() != PickaxeMode.Normal; }
-
-        @Override public boolean isAreaTool(ItemStack stack) { return isAreaPickaxe(stack); }
 
         @Override public int spotDetour() { return spotBudget(); }
 

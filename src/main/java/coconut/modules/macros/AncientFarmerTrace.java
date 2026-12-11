@@ -45,6 +45,8 @@ final class AncientFarmerTrace {
     }
 
     private final Map<String, Integer> activityTicks = new LinkedHashMap<>();
+    /** Nur fuer Tests (Simulator): sieht jedes Ereignis, auch ohne Datei. */
+    private java.util.function.BiConsumer<String, Map<String, ?>> tap;
     private volatile LogFile file;
     private volatile LogFile closingFile;
     private boolean coordinates;
@@ -78,7 +80,15 @@ final class AncientFarmerTrace {
         return path;
     }
 
+    /** Nur fuer Tests: jedes Ereignis zusaetzlich hierhin (Koordinaten an); zaehlt als Aufzeichnung. */
+    void tap(java.util.function.BiConsumer<String, Map<String, ?>> listener) {
+        tap = listener;
+        coordinates = true;
+        lastSnapshotAt = System.nanoTime();
+    }
+
     boolean recording() {
+        if (tap != null) return true;
         LogFile writer = file;
         return writer != null && !writer.finished;
     }
@@ -123,6 +133,7 @@ final class AncientFarmerTrace {
     }
 
     void event(String name, Map<String, ?> fields) {
+        if (tap != null) tap.accept(name, fields);
         LogFile writer = file;
         if (writer != null && !writer.finished && !writer.closeRequested) {
             writer.offer(new Row(writer.elapsedMillis(), name, Map.copyOf(fields)));
