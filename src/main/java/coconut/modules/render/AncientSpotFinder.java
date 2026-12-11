@@ -54,7 +54,7 @@ public class AncientSpotFinder extends Module {
 
     public AncientSpotFinder() {
         super(Categories.Render, "ancient-spot-finder",
-            "Markiert im Nether Bereiche ab 10x10x5 mit hoechstens 10 %% Luft und ohne Lava auf Y %d bis %d."
+            "Markiert im Nether Bereiche ab 10x10x5 ohne Luft oder Lava auf Y %d bis %d."
                 .formatted(MIN_Y, MAX_Y), "ancient");
         autoSubscribe = false;
         Coconut.EVENTS.subscribe(this);

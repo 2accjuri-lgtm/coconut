@@ -71,11 +71,50 @@ Schwankung). Bericht: `sim/nachher-pakete3-5.txt`.
 
 ## Simulator: Lavafluss
 
-Lava fließt wie im Nether (`SimWorld.flowStep`, alle 10 Ticks; nach unten, sonst seitlich bis Stufe 7; nur neben frisch
-geöffneten Feldern). Test `SimEnvTest.lavaFlowsIntoOpenedCellsLikeInTheNether`.
+Lava fließt wie im Nether (`SimWorld.flowTick`): je Feld 10 Ticks nach der Änderung nebenan, nach unten, sonst seitlich
+bis Stufe 7. Vor dem Start läuft alle Lava neben offenen Feldern einmal aus (`settleLava`) – im echten Nether liegt
+Lava nie still neben Luft; vorher floss sie erst los, wenn der Bot daneben grub, und täuschte Unfälle vor.
+Tests `SimEnvTest.lavaFlowsIntoOpenedCellsLikeInTheNether`.
+
+## Schritt 5: jedes Debris holen (2026-12-11)
+
+Gemessen mit `-Dsim.missdump=true`: für jedes verpasste Debris Grund (letzter Abbruch), Lage (Lava, Kies, höher/tiefer)
+und die 3×5×3-Umgebung; dazu verlorene Drops und jeder Lava-Kontakt mit Bot-Zustand; `-Dsim.traceAt=Tick` gibt
+120 Ticks lang alles aus (Umgebung, Tasten, Zustand, Tätigkeit).
+
+| Fund | Umbau |
+|---|---|
+| Debris neben/über Lava wurde nie abgebaut | `debrisDiggable`: abbauen, wenn Bausteine da sind; danach `sealTick`: schon auf eine Setzfläche im Loch zielen, Drop aufheben lassen (≤ 12 Ticks), Block hinein; geht das nicht, zurückweichen. Nur Stände, von denen aus das Zusetzen sicher geht (`canSealFrom`, Strahl durch das dann offene Loch). Lava nur darunter: sofort zusetzen (sonst schwimmt der Drop dort) |
+| Debris unter Kies wurde nie abgebaut | abbauen, aber nie von direkt darunter |
+| Debris schräg neben Luft galt als "verdeckt" | Der Server zeigt Erz bis 2 Schritte von offenen Feldern echt, auch schräg (Paper-Anti-Xray, Radius 2 als Raute): `AncientCoverage.revealedFrom` |
+| Debris hängt nach Sprengungen frei in der Luft (häufigster Rest) | `reachStands`: auch Stände auf Abstand (bis 3 zur Seite, 4 darunter, in Reichweite, freie Sicht) – nur ohne Lava daran |
+| Drops auf Lava wurden ignoriert | Netherit-Zeug schwimmt oben: vom Ufer aus aufheben |
+| Stürze in Lava beim Gehen | abwärts nie springen/sprinten; neben Löchern mit Lava darunter oder > 4 tief schleichen (auch neben dem Zielfeld) |
+| Hänger auf Seelensand (Paket 3): Vorprüfung erlaubte Brücke, der Schritt nicht → jeden Tick neu | eine gemeinsame Prüfung `canBridge`; gescheiterter Schritt fällt auf den nächsten Weg durch |
+| Hänger am Blockrand (Mitte über dem Loch, Brücke scheitert 900×) | steht er 2 s still auf einer Kante: zurück auf die Mitte des tragenden Blocks |
+
+Einzelfälle als Tests (`SimCasesTest`, je 3 min, muss abgebaut **und** aufgehoben sein): Lava dahinter, an der Decke,
+unter dem Boden, Kies darüber, in der Wand, Lava darüber, Lava darunter, schwebend im Krater, schwebend hoch.
+
+### Messung Schritt 5 (10 Szenarien × 3 Welten × 60 min, Simulator mit auslaufender Lava)
+
+| | vor Schritt 5 (ca45764) | nach Schritt 5 |
+|---|---|---|
+| Debris/h (Summe der Szenarien) | 257 | **341 (+33 %)** |
+| gesehenes Debris geholt | 80 % (196 von 971 verpasst) | **95 %** (53 von 1086) |
+| Pausen ≥ 2 min | 2 | **0** |
+| Lava-Kontakte je Welt (Krater/Inseln/Seelensand/Magma) | 14–27 | **0–1** |
+| Unsticks Seelensand-Tal | 40 | 3 |
+| längster Tick | 133–366 ms | 74–188 ms |
+
+Pro Szenario Debris/h: dicht 76→113, Krater 50 % 10→14, Inseln 18→26, Lavasee 22→24, Seelensand 22→19,
+Gruben 37→48, Server setzt zurück 16→20, falsches Magma 7→12, schwieriges Debris 49→64. Berichte:
+`sim/vorher-schritt5.txt`, `sim/nachher-schritt5.txt`.
+
+Pausen bis 120 s gibt es noch: dann läuft er durch schon abgesuchtes Gestein zu neuem (die Messung zählt nur neu
+gesehenes Gestein als Arbeit) – kein Stillstand.
 
 ## Offen
 
-- Schritt 5, nächster Umbau: Debris neben/über Lava (abbauen, Drop holen, Loch zusetzen, sonst zurück) und unter Kies
-  (abbauen, wenn er nicht darunter steht). Im Szenario "schwieriges Debris" verpasst er heute ~24 von ~75, davon
-  ~12 neben Lava und ~8 unter Kies.
+- Debris, das frei in der Luft neben Lava hängt: bleibt bewusst liegen (Lava fließt beim Abbau herunter).
+- Krater 70 %: dort liegt kein Debris (Sprengungen schon abgeerntet), er sucht per /rtp weiter (~180/h).

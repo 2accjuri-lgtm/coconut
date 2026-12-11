@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.function.Predicate;
@@ -349,10 +350,25 @@ final class SimEnv implements TunnelEnv {
         return drops.size();
     }
 
+    /** Verlorene Debris-Drops (verschwunden oder am Ende noch liegend): wo, wie weit vom Spieler. */
+    final List<String> lostDrops = new ArrayList<>();
+
+    List<String> lostDrops() {
+        List<String> out = new ArrayList<>(lostDrops);
+        for (SimDrop d : drops) out.add(describe(d, "liegt noch"));
+        return out;
+    }
+
+    private String describe(SimDrop d, String what) {
+        BlockPos at = BlockPos.ofFloored(d.x, d.y, d.z);
+        return String.format(Locale.ROOT, "Drop %s bei %s (Alter %d, Boden %b, Lava %b, Spieler %.1f weg, dy %d)", what,
+            at.toShortString(), d.age, d.onGround, d.inLava, Math.sqrt(at.getSquaredDistance(blockPos())), at.getY() - blockPos().getY());
+    }
+
     // ------------------------------------------------------------------ Ein Tick Physik (nach der Logik des Bots)
 
     void physics() {
-        if (age % 10 == 0) world.flowStep();
+        world.flowTick();
         turnHead();
         Box start = box();
         inLava = touches(start, Kind.LAVA);
@@ -561,7 +577,10 @@ final class SimEnv implements TunnelEnv {
             if (d.age >= 10 && grab.intersects(d.box())) {
                 debrisCollected++;
                 it.remove();
-            } else if (d.age > 6000 || d.y < -10) it.remove();
+            } else if (d.age > 6000 || d.y < -10) {
+                lostDrops.add(describe(d, "verschwunden"));
+                it.remove();
+            }
         }
     }
 }

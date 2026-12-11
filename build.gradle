@@ -61,6 +61,8 @@ tasks.register('simTest', Test) {
 	systemProperty 'sim.seeds', System.getProperty('sim.seeds', '3')
 	systemProperty 'sim.finder', System.getProperty('sim.finder', '1')
 	systemProperty 'sim.trace', System.getProperty('sim.trace', 'false')
+	systemProperty 'sim.missdump', System.getProperty('sim.missdump', 'false')
+	systemProperty 'sim.traceAt', System.getProperty('sim.traceAt', '0')
 	systemProperty 'sim.out', layout.buildDirectory.dir('sim').get().asFile.absolutePath
 }
 

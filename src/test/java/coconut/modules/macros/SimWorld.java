@@ -4,9 +4,9 @@ import net.minecraft.util.math.BlockPos;
 
 import java.util.BitSet;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Nachgebauter Nether fuer die Szenario-Tests: ein Gitter aus Blockarten, dazu die Sicht des Clients mit Anti-Xray.
@@ -67,7 +67,9 @@ final class SimWorld {
      * geoeffneten Feldern liegt, fliesst - die erzeugte Welt gilt als ausgeflossen.
      */
     private final Map<Long, Integer> lavaLevel = new HashMap<>();
-    private Set<Long> lavaActive = new HashSet<>();
+    /** Lava, die fliessen soll, und ab welchem Schritt (wie im Spiel: 10 Ticks nach der Aenderung nebenan). */
+    private final Map<Long, Integer> lavaDue = new HashMap<>();
+    private int flowClock;
     int lavaFlowed;
 
     SimWorld(int x0, int z0, int sx, int sy, int sz, long seed) {
@@ -146,20 +148,49 @@ final class SimWorld {
             for (net.minecraft.util.math.Direction d : net.minecraft.util.math.Direction.values()) {
                 if (d == net.minecraft.util.math.Direction.DOWN) continue; // Lava darunter steigt nicht
                 BlockPos n = p.offset(d);
-                if (truth(n) == Kind.LAVA) lavaActive.add(n.asLong());
+                if (truth(n) == Kind.LAVA) lavaDue.putIfAbsent(n.asLong(), flowClock + 10);
             }
         }
     }
 
+    private void settleLava() {
+        for (int x = x0; x < x0 + sx; x++) {
+            for (int z = z0; z < z0 + sz; z++) {
+                for (int y = 0; y < sy; y++) {
+                    if (truth(x, y, z) != Kind.LAVA) continue;
+                    BlockPos p = new BlockPos(x, y, z);
+                    for (net.minecraft.util.math.Direction d : net.minecraft.util.math.Direction.values()) {
+                        if (d != net.minecraft.util.math.Direction.UP && truth(p.offset(d)) == Kind.AIR) {
+                            lavaDue.putIfAbsent(p.asLong(), flowClock);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < 4000 && !lavaDue.isEmpty(); i++) flowTick();
+        lavaFlowed = 0;
+    }
+
+    /** Zehn Ticks weiter (Test: ein ganzer Fluss-Schritt). */
+    int flowStep() {
+        int added = 0;
+        for (int i = 0; i < 10; i++) added += flowTick();
+        return added;
+    }
+
     /**
-     * Ein Fluss-Schritt (Nether-Lava: alle 10 Ticks). Kann sie nach unten, fliesst sie nur nach unten (frisch, Stufe 1);
-     * sonst zur Seite mit Stufe+1 bis Stufe 7.
+     * Ein Tick Lavafluss (Nether: 10 Ticks je Schritt, gezaehlt ab der Aenderung nebenan). Kann sie nach unten, fliesst
+     * sie nur nach unten (frisch, Stufe 1); sonst zur Seite mit Stufe+1 bis Stufe 7.
      * @return neu geflutete Felder
      */
-    int flowStep() {
-        if (lavaActive.isEmpty()) return 0;
-        Set<Long> now = lavaActive;
-        lavaActive = new HashSet<>();
+    int flowTick() {
+        flowClock++;
+        if (lavaDue.isEmpty()) return 0;
+        List<Long> now = new ArrayList<>();
+        for (var e : lavaDue.entrySet()) if (e.getValue() <= flowClock) now.add(e.getKey());
+        if (now.isEmpty()) return 0;
+        for (long key : now) lavaDue.remove(key);
         int added = 0;
         for (long key : now) {
             BlockPos c = BlockPos.fromLong(key);
@@ -183,7 +214,7 @@ final class SimWorld {
     private int flood(BlockPos p, int level) {
         set(p, Kind.LAVA);
         lavaLevel.put(p.asLong(), level);
-        lavaActive.add(p.asLong());
+        lavaDue.put(p.asLong(), flowClock + 10);
         return 1;
     }
 
@@ -199,8 +230,12 @@ final class SimWorld {
         }
     }
 
-    /** Nach dem Erzeugen: was bis 2 Schritte an Luft/Lava liegt, ist echt (so schickt der Server den Chunk). */
+    /**
+     * Nach dem Erzeugen: Lava neben offenen Feldern laeuft aus, bis alles ruht - im echten Nether liegt sie nie still
+     * neben Luft, wenn man ankommt. Danach zeigt der Server, was bis 2 Schritte an Luft/Lava liegt, echt.
+     */
     void initialReveal() {
+        settleLava();
         revealed.clear();
         for (int x = x0; x < x0 + sx; x++) {
             for (int z = z0; z < z0 + sz; z++) {

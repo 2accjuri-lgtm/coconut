@@ -6,6 +6,7 @@ import net.minecraft.util.math.Box;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -42,6 +43,8 @@ final class SimRun {
         String name;
         int ticks, rtps, farmerResets, progressResets, workResets, workLeaves, unsticks;
         int debrisMined, debrisCollected, seenReal, missed, missedNearLava;
+        /** Verpasstes Debris nach Grund (letzter Abbruch des Bots) und Lage. */
+        final Map<String, Integer> missedWhy = new TreeMap<>();
         int blocksBroken, serverResets, lavaTicks, lavaEntries, hardFalls, placed, gravelFalls, lavaFlowed;
         double maxFall, maxTickMs, avgTickMs;
         int longestIdle, hangs60, hangs120, hangTicks;
@@ -67,6 +70,7 @@ final class SimRun {
                 blocksBroken, serverResets, placed, gravelFalls, lavaTicks, lavaEntries, hardFalls, maxFall, lavaFlowed));
             b.append(String.format(Locale.ROOT, "   Tick: max %.1f ms, Schnitt %.3f ms%n", maxTickMs, avgTickMs));
             if (!slowTicks.isEmpty()) b.append("   Ticks ueber 20 ms je Taetigkeit: ").append(slowTicks).append('\n');
+            if (!missedWhy.isEmpty()) b.append("   Verpasst, warum: ").append(missedWhy).append('\n');
             b.append("   Gruende: ").append(reasons).append('\n');
             b.append("   Ereignisse: ").append(events).append('\n');
             for (String n : notes) b.append("   * ").append(n).append('\n');
@@ -87,11 +91,18 @@ final class SimRun {
     private final ArrayDeque<String> lastInfo = new ArrayDeque<>();
     private final ArrayDeque<String> lastEvents = new ArrayDeque<>();
     private final Set<BlockPos> seenReal = new HashSet<>();
+    private final Map<BlockPos, String> lastTry = new HashMap<>();
+    private final Set<BlockPos> scanned = new HashSet<>();
+    private final Map<BlockPos, String> lastFeet = new HashMap<>();
     /** -Dsim.finder: off, oder der feste Anteil, den ein Kasten braucht (1 = komplett fest wie bisher, 0.9 = fast fest). */
     private static final String FINDER_MODE = System.getProperty("sim.finder", "1");
     private static final boolean FINDER = !FINDER_MODE.equals("off");
     /** -Dsim.trace=true: beim ersten Stillstand ab 30 s zehn Sekunden Tick fuer Tick ausgeben. */
     private static final boolean TRACE = Boolean.getBoolean("sim.trace");
+    private static final boolean MISSDUMP = Boolean.getBoolean("sim.missdump");
+    /** -Dsim.traceAt=Tick: ab diesem Tick 120 Ticks lang alles ausgeben (nur mit sim.seeds=1 sinnvoll). */
+    private static final int TRACE_AT = Integer.getInteger("sim.traceAt", 0);
+    private int lavaSeen;
     private int traced;
     private final coconut.modules.render.SimSpotFinder finder = new coconut.modules.render.SimSpotFinder();
     private final coconut.modules.render.SimSpotFinder.View finderView = new coconut.modules.render.SimSpotFinder.View() {
@@ -146,6 +157,11 @@ final class SimRun {
         // Lava: aus welchem Weg heraus (debris, frontier, up, ...) - fuer die Auswertung der Lava-Stuerze
         if (name.equals("lava_escape") && "started".equals(fields.get("state"))) reason = "von_" + fields.get("path_kind");
         String key = reason == null ? name : name + ":" + reason;
+        if ((name.equals("target_dropped") || name.equals("block_target")) && fields.get("position") instanceof List<?> l && l.size() == 3) {
+            BlockPos at = new BlockPos(((Number) l.get(0)).intValue(), ((Number) l.get(1)).intValue(), ((Number) l.get(2)).intValue());
+            lastTry.put(at, name.equals("block_target") ? "angefangen" : String.valueOf(reason));
+            lastFeet.put(at, env.blockPos().toShortString());
+        }
         result.events.merge(key, 1, Integer::sum);
         remember(lastEvents, env.age + " " + key, 8);
     }
@@ -174,6 +190,11 @@ final class SimRun {
             long t0 = System.nanoTime();
             long startedAt = trace.beginTick();
             String reason = tunnel.tick(tunnelY, sc.radius);
+            if (MISSDUMP && env.lavaEntries != lavaSeen && result.notes.size() < 40) {
+                lavaSeen = env.lavaEntries;
+                result.notes.add(String.format(Locale.ROOT, "Lava #%d t=%d feet=%s y=%.2f %s", lavaSeen, env.age(),
+                    env.blockPos().toShortString(), env.pos().y, tunnel.debugState()));
+            }
             if (reason != null) {
                 String cause = reason.replaceAll("[0-9]+", "#");
                 boolean lava = reason.startsWith("Lava");
@@ -220,6 +241,23 @@ final class SimRun {
             }
             env.physics();
             if (t % 20 == 0) lookAround();
+            if (TRACE_AT > 0 && t >= TRACE_AT && t < TRACE_AT + 120) {
+                BlockPos f = env.blockPos();
+                if ((t - TRACE_AT) % 20 == 0) {
+                    StringBuilder m = new StringBuilder("     Umgebung " + f.toShortString() + " (x -2..2 je Zeile, z -2..2, y +2..-1):");
+                    for (int oy = 2; oy >= -1; oy--) {
+                        m.append("\n       y").append(oy).append(' ');
+                        for (int oz = -2; oz <= 2; oz++) {
+                            for (int ox = -2; ox <= 2; ox++) m.append(world.truth(f.add(ox, oy, oz)).name().charAt(0));
+                            m.append(' ');
+                        }
+                    }
+                    System.out.println(m);
+                }
+                System.out.printf(Locale.ROOT, "%d pos=%.2f,%.2f,%.2f g=%s keys=%s under=%s,%s,%s | %s | %s%n", t, env.pos().x, env.pos().y,
+                    env.pos().z, env.onGround, env.debugKeys(), world.truth(f.down()), world.truth(f.down(2)), world.truth(f.down(3)),
+                    tunnel.debugState() + " work=" + trace.activityOr("-"), String.join(" / ", lastEvents));
+            }
             // Arbeit = neues Gestein gesehen oder Debris; Pausen messen
             long work = tunnel.revealedRock() + env.debrisMined * 100L + env.debrisCollected * 100L;
             if (work != lastWork || env.inLava) {
@@ -279,6 +317,7 @@ final class SimRun {
         for (BlockPos p : BlockPos.iterate(feet.add(-r, -r, -r), feet.add(r, r, r))) {
             if (world.truth(p) == Kind.DEBRIS && world.revealed(p) && DebrisTunnel.inOreRange(feet, p, r)) seenReal.add(p.toImmutable());
         }
+        scanned.addAll(tunnel.scannedDebris());
     }
 
     private void finish() {
@@ -297,12 +336,29 @@ final class SimRun {
         result.workLeaves = result.events.getOrDefault("work_stall:2", 0);
         result.unsticks = result.events.entrySet().stream().filter(e -> e.getKey().startsWith("unstick")).mapToInt(Map.Entry::getValue).sum();
         result.seenReal = seenReal.size();
+        if (Boolean.getBoolean("sim.missdump")) result.notes.addAll(env.lostDrops());
         for (BlockPos p : seenReal) {
             if (world.truth(p) != Kind.DEBRIS) continue; // abgebaut
             result.missed++;
             boolean lava = false;
             for (BlockPos n : BlockPos.iterate(p.add(-1, -1, -1), p.add(1, 1, 1))) lava |= world.truth(n) == Kind.LAVA;
             if (lava) result.missedNearLava++;
+            boolean gravel = world.truth(p.up()) == Kind.GRAVEL;
+            int dy = p.getY() - sc.params.tunnelY();
+            String why = lastTry.getOrDefault(p, scanned.contains(p) ? "gescannt_nie_versucht" : "nie_gescannt") + (lava ? "+lava" : "") + (gravel ? "+kies" : "")
+                + (dy != 0 ? (dy > 0 ? "+hoeher" : "+tiefer") : "");
+            result.missedWhy.merge(why, 1, Integer::sum);
+            if (Boolean.getBoolean("sim.missdump")) {
+                StringBuilder n = new StringBuilder();
+                for (int oy = 2; oy >= -2; oy--) {
+                    n.append(" y").append(oy).append(':');
+                    for (int dz = -1; dz <= 1; dz++) {
+                        for (int dx = -1; dx <= 1; dx++) n.append(world.truth(p.add(dx, oy, dz)).name().charAt(0));
+                        n.append('/');
+                    }
+                }
+                result.notes.add("verpasst " + p.toShortString() + " " + why + " lastFeet=" + lastFeet.get(p) + n);
+            }
         }
     }
 }

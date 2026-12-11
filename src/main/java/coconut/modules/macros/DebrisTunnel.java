@@ -61,6 +61,19 @@ final class DebrisTunnel {
     private static final long SLOW_ROUTE_MS = 15;
     /** Ein Frontier-Ziel ohne Weg so lange (ms) nicht wieder suchen. */
     private static final long FRONTIER_FAIL_MS = 60_000;
+    /**
+     * Debris an Lava: so viele Ticks auf das Aufheben des Drops warten, bevor das Loch zugesetzt wird (Aufheben geht ab
+     * 10 Ticks; Nether-Lava fliesst 10 Ticks nach dem Abbau ins Loch und weitere 10 Ticks spaeter zu ihm), und
+     * hoechstens so lange zielen, dann zurueckweichen.
+     */
+    private static final int SEAL_WAIT = 12, SEAL_LIMIT = 30;
+    /** Staende auf Abstand zum Debris: so weit zur Seite, so weit darunter, hoechstens so viele. */
+    private static final int REACH_STAND_SIDE = 3, REACH_STAND_DOWN = 4, REACH_STANDS = 12;
+    private static final double EYE_HEIGHT = 1.62;
+    /** So tief darf er neben dem Weg abstuerzen koennen, ohne zu schleichen. */
+    private static final int EDGE_DROP = 4;
+    /** So lange (Ticks) ohne Bewegung auf einer Kante, bevor er auf die Mitte des tragenden Blocks zuruecktritt. */
+    private static final int RECENTER_STILL = 40;
     /** Frontier-Wegsuchen je Tick und Knoten je Suche (Ziele liegen hoechstens 40 Felder weit). */
     private static final int FRONTIER_SEARCHES_PER_TICK = 1, FRONTIER_NODES = 6000;
     /** Kein Weg zu einem Debris/Drop: nicht aufgeben, nach so langer Zeit (ms) nochmal versuchen. */
@@ -257,6 +270,13 @@ final class DebrisTunnel {
     /** Wofuer die naechste Wegsuche ist (nur Diagnose). */
     private String routeTag = "";
     private final Map<BlockPos, Long> frontierFail = new HashMap<>();
+    /** Debris an Lava: nach dem Abbau dieses Feld zusetzen (null = nichts zu tun). */
+    private BlockPos sealCell;
+    private int sealTicks;
+    /** Auf das Aufheben des Drops warten (das Loch selbst wird zugesetzt, Lava fliesst hinein). */
+    private boolean sealWait;
+    /** steer() schleicht gerade wegen einer Kante. */
+    private boolean edgeSneak;
     private int frontierSearches;
     /** Abgebautes Debris (Arbeit fuer den Waechter); wird bei reset() nicht geloescht. */
     private long debrisBroken;
@@ -290,6 +310,7 @@ final class DebrisTunnel {
         revealed.clear();
         frontierTried.clear();
         frontierFail.clear();
+        sealCell = null;
         frontier = null;
         shiftLeft = 0;
         sweepSide = null;
@@ -397,6 +418,10 @@ final class DebrisTunnel {
             return lavaTicks > 240 ? "Lava-Flucht ohne sicheren Fortschritt" : null;
         }
         settleExposure();
+        if (sealCell != null && sealTick(feet)) {
+            diagnostics.work("debris_seal");
+            return null;
+        }
         if (env.nanos() < waitForAreaUntil) {
             diagnostics.work("area_settle");
             releaseMovement();
@@ -731,17 +756,99 @@ final class DebrisTunnel {
             out.add(d.offset(h).down());
             out.add(d.offset(h).up());
         }
-        out.add(d.down(2));
+        // Direkt darunter nur, wenn nichts nachkommt (Kies faellt, Lava fliesst durch das Loch auf den Kopf)
+        if (!needsSeal(d) && !fallsOn(d)) out.add(d.down(2));
+        // Auf Abstand nur ohne Lava daran: dort muss er direkt daneben stehen, den Drop sofort aufheben und zusetzen
+        if (!needsSeal(d) && !env.fluid(d.down())) out.addAll(reachStands(d));
         out.removeIf(this::avoiding);
+        // Lava daran: nur Staende, von denen aus er das Loch nach dem Abbau auch zusetzen kann
+        BlockPos seal = sealCellFor(d);
+        if (seal != null) out.removeIf(s -> !canSealFrom(new Vec3d(s.getX() + 0.5, s.getY() + EYE_HEIGHT, s.getZ() + 0.5), seal, d, s));
         return out;
+    }
+
+    /** Welches Feld nach dem Abbau von Debris {@code d} zugesetzt werden muss (null = keins). */
+    private BlockPos sealCellFor(BlockPos d) {
+        return needsSeal(d) ? d : env.fluid(d.down()) ? d.down() : null;
+    }
+
+    /**
+     * Kann er von {@code eye} aus nach dem Abbau von {@code mined} einen Block ins Feld {@code cell} setzen? Dazu muss er
+     * eine Seite eines festen Nachbarn von {@code cell} sehen - durch das dann offene {@code mined} hindurch.
+     */
+    private boolean canSealFrom(Vec3d eye, BlockPos cell, BlockPos mined) {
+        return canSealFrom(eye, cell, mined, null);
+    }
+
+    /** Wie oben; {@code stand}: dieser Stand wird erst noch freigegraben (seine zwei Felder zaehlen als offen). */
+    private boolean canSealFrom(Vec3d eye, BlockPos cell, BlockPos mined, BlockPos stand) {
+        double reach = env.reach() - 0.2;
+        for (Direction dir : Direction.values()) {
+            BlockPos n = cell.offset(dir);
+            if (n.equals(mined) || !solid(n) || env.fluid(n) || env.falling(n)) continue;
+            Vec3d center = Vec3d.ofCenter(cell).add(dir.getOffsetX() * 0.5, dir.getOffsetY() * 0.5, dir.getOffsetZ() * 0.5);
+            for (double u : new double[] {0, -0.3, 0.3}) {
+                for (double v : new double[] {0, -0.3, 0.3}) {
+                    Vec3d pt = facePoint(center, dir.getOpposite(), u, v);
+                    if (eye.distanceTo(pt) > reach) continue;
+                    Vec3d step = pt.subtract(eye).normalize().multiply(0.05), from = eye;
+                    for (int i = 0; stand != null && i < 60; i++) {
+                        BlockPos in = BlockPos.ofFloored(from);
+                        if (!in.equals(stand) && !in.equals(stand.up())) break;
+                        from = from.add(step);
+                    }
+                    BlockHitResult hit = env.raycast(from, pt.add(step));
+                    if (hit.getType() != HitResult.Type.BLOCK) continue;
+                    if (hit.getBlockPos().equals(mined) || hit.getBlockPos().equals(n) && hit.getSide() == dir.getOpposite()) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Staende auf Abstand: freie Felder mit festem Boden, von denen aus {@code d} in Reichweite und frei zu sehen ist.
+     * Fuer Debris, das nach Sprengungen in der Luft haengt (kein Feld daneben hat Boden) - von unten oder schraeg
+     * daneben abbauen statt hinbauen.
+     */
+    private List<BlockPos> reachStands(BlockPos d) {
+        List<BlockPos> out = new ArrayList<>();
+        double reach = env.reach() - 0.3;
+        Vec3d center = Vec3d.ofCenter(d);
+        BlockPos.Mutable c = new BlockPos.Mutable();
+        for (int dy = -REACH_STAND_DOWN; dy <= 1; dy++) {
+            for (int dx = -REACH_STAND_SIDE; dx <= REACH_STAND_SIDE; dx++) {
+                for (int dz = -REACH_STAND_SIDE; dz <= REACH_STAND_SIDE; dz++) {
+                    if (Math.abs(dx) + Math.abs(dz) <= 1 && dy >= -2) continue; // die nahen Staende kommen schon oben
+                    c.set(d.getX() + dx, d.getY() + dy, d.getZ() + dz);
+                    Vec3d eye = new Vec3d(c.getX() + 0.5, c.getY() + EYE_HEIGHT, c.getZ() + 0.5);
+                    if (eye.distanceTo(center) > reach || !env.loadedChunk(c.getX() >> 4, c.getZ() >> 4)) continue;
+                    if (!standable(c) || fallsOn(c) || !seesFrom(eye, d)) continue;
+                    out.add(c.toImmutable());
+                    if (out.size() >= REACH_STANDS) return out;
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Von {@code eye} aus trifft ein Strahl die Mitte einer zugewandten Seite von {@code b}. */
+    private boolean seesFrom(Vec3d eye, BlockPos b) {
+        for (Direction side : Direction.values()) {
+            Vec3d pt = Vec3d.ofCenter(b).add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+            if (eye.subtract(pt).dotProduct(Vec3d.of(side.getVector())) <= 0.1) continue;
+            BlockHitResult hit = env.raycast(eye, pt.add(pt.subtract(eye).normalize().multiply(0.05)));
+            if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(b)) return true;
+        }
+        return false;
     }
 
     private boolean planToDebris(BlockPos feet, int radius) {
         int routes = 0;
         for (BlockPos d : seen) {
             if (!inOreRange(feet, d, radius) || avoiding(d) || later(debrisLater, d) || !isDebris(d)) continue;
-            // Wuerde an Lava/Wasser aufmachen: liegen lassen
-            if (!digSafe(d, null)) {
+            // Wuerde an Lava/Wasser aufmachen und laesst sich danach nicht zusetzen: liegen lassen
+            if (!debrisDiggable(d, null)) {
                 // Lava daneben, Kies darueber: spaeter nochmal (vielleicht war es ein falscher Block) - nach 5x lassen
                 boolean last = fails.merge(d, 1, Integer::sum) >= BLOCK_FAILS;
                 targetDropped(d, "liquid_or_gravel_next_to_it", last);
@@ -794,7 +901,8 @@ final class DebrisTunnel {
         Box grab = env.box().expand(1, 0.5, 1);
         List<TunnelEnv.Drop> items = new ArrayList<>();
         for (TunnelEnv.Drop e : env.debrisDrops(new Box(feet).expand(ITEM_RANGE, ITEM_DY, ITEM_RANGE))) {
-            if (e.onGround() && !later(itemLater, e.id()) && !grab.intersects(e.box()) && !e.inFluid()) items.add(e);
+            // Auf Lava schwimmt Netherit-Zeug oben (brennt nicht): vom Ufer aus aufheben
+            if ((e.onGround() || e.inFluid()) && !later(itemLater, e.id()) && !grab.intersects(e.box())) items.add(e);
         }
         if (items.isEmpty()) return false;
         Vec3d me = env.pos();
@@ -802,10 +910,17 @@ final class DebrisTunnel {
         for (TunnelEnv.Drop e : items) {
             BlockPos at = e.blockPos();
             Set<BlockPos> goals = new LinkedHashSet<>();
-            goals.add(at);
+            if (!e.inFluid()) goals.add(at);
             for (Direction h : HORIZONTAL) {
                 BlockPos n = at.offset(h);
-                if (Math.hypot(n.getX() + 0.5 - e.pos().x, n.getZ() + 0.5 - e.pos().z) <= 1.2) goals.add(n);
+                if (Math.hypot(n.getX() + 0.5 - e.pos().x, n.getZ() + 0.5 - e.pos().z) > 1.2) continue;
+                if (!e.inFluid()) goals.add(n);
+                // Ufer: gleich hoch wie die Lava oder einen hoeher (der Drop schwimmt oben im Lavablock)
+                else for (BlockPos c : new BlockPos[] {n, n.up()}) if (!env.fluid(c) && !env.fluid(c.up()) && floorSolid(c)) goals.add(c);
+            }
+            if (goals.isEmpty()) {
+                itemLater.put(e.id(), env.millis() + ITEM_RETRY_MS);
+                continue;
             }
             routeTag = "item";
             List<BlockPos> r = route(feet, goals, at);
@@ -1105,7 +1220,17 @@ final class DebrisTunnel {
     private boolean canStep(BlockPos feet, Direction d) {
         BlockPos to = feet.offset(d);
         if (edge(feet, to, true) >= 0) return true;
-        return bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down()) && host.buildSlot() >= 0;
+        return canBridge(feet, to);
+    }
+
+    /**
+     * Eine Bruecke nach {@code to} geht. Auf Seelensand (niedriger Block) liegt das Brueckenfeld in Hoehe der Fuesse -
+     * mit Ueberhang laesst es sich nicht setzen, ohne Ueberhang sieht er nur die Oberseite darunter: dort nur mit festem
+     * Block darunter.
+     */
+    private boolean canBridge(BlockPos feet, BlockPos to) {
+        if (!(bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down()) && host.buildSlot() >= 0)) return false;
+        return !partial(feet.down()) || solid(to.down(2));
     }
 
     /** Einen Schritt in Richtung {@code d} anfangen (mehrere geradeaus, wenn {@code ahead}); false = geht nicht. */
@@ -1116,10 +1241,7 @@ final class DebrisTunnel {
             setPath(ahead ? straight(to, d, tunnelY) : List.of(to), ahead ? "lane" : "step");
             return true;
         }
-        if (!(bridged < MAX_BRIDGE && edge(feet, to, false) >= 0 && bridgeable(to.down()) && host.buildSlot() >= 0)) return false;
-        // Auf Seelensand (niedriger Block): das Brueckenfeld liegt in Hoehe der Fuesse - mit Ueberhang laesst es sich
-        // nicht setzen, ohne Ueberhang sieht er nur die Oberseite darunter. Ohne festen Block darunter: keine Bruecke.
-        if (partial(feet.down()) && !solid(to.down(2))) return false;
+        if (!canBridge(feet, to)) return false;
         // Erst das Feld freigraben - sonst versperrt die Wand Kante und Sicht auf die Setzflaeche
         for (BlockPos c : clearance(feet, to)) {
             if (!open(c)) {
@@ -1140,6 +1262,17 @@ final class DebrisTunnel {
      */
     private String tunnelStep(BlockPos feet, int tunnelY) {
         if (lane == null) lane = env.facing();
+        // Steht nur noch mit der Kante auf dem Nachbarblock (die Mitte ist ueber dem Loch) und kommt seit 2 s nicht weiter:
+        // erst zurueck auf dessen Mitte - von dort aus geht weder Bruecke noch Schritt (sonst nicht eingreifen: ueber
+        // Loecher im Gang laeuft er sonst ganz normal)
+        if (stillTicks > RECENTER_STILL && env.onGround() && !floorSolid(feet) && !partial(feet.down())) {
+            BlockPos on = supportCell(feet);
+            if (on != null) {
+                diagnostics.work("recenter");
+                steer(on);
+                return null;
+            }
+        }
         int dy = Integer.signum(tunnelY - feet.getY());
         // Zu hoch: senkrecht nach unten graben, solange das sicher ist (sonst wie bisher per Treppe)
         if (dy < 0 && shaftStep(feet)) return null;
@@ -1187,8 +1320,7 @@ final class DebrisTunnel {
             if (best != null && bestRaw >= MIN_LOOK_GAIN) {
                 turns = 0;
                 lane = best;
-                step(feet, best, tunnelY, true);
-                return null;
+                if (step(feet, best, tunnelY, true)) return null;
             }
             // Hier ist alles schon gesehen: zum naechsten Streifen versetzen
             if (startShift(feet, tunnelY)) return null;
@@ -1373,11 +1505,16 @@ final class DebrisTunnel {
      * Sichtstrahl trifft genau diese Seite) und erreicht. null = keiner.
      */
     private Vec3d visibleFace() {
+        return visibleFace(bridge, false);
+    }
+
+    /** Wie oben fuer das Feld {@code cell}; {@code underside}: auch die Unterseite des Blocks darueber. */
+    private Vec3d visibleFace(BlockPos cell, boolean underside) {
         Vec3d eye = env.eyePos();
         double reach = env.reach() - 0.2;
         for (Direction d : Direction.values()) {
-            if (d == Direction.UP) continue;
-            BlockPos n = bridge.offset(d);
+            if (d == Direction.UP && !underside) continue;
+            BlockPos n = cell.offset(d);
             if (!solid(n)) continue;
             Direction side = d.getOpposite();
             Vec3d center = Vec3d.ofCenter(n).add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
@@ -1735,6 +1872,46 @@ final class DebrisTunnel {
         return null;
     }
 
+    /** Das Nachbarfeld mit festem Boden, auf dessen Kante er gerade steht (das naechste zu seiner Mitte); null = keins. */
+    private BlockPos supportCell(BlockPos feet) {
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        Vec3d pos = env.pos();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                BlockPos n = feet.add(dx, 0, dz);
+                if (dx == 0 && dz == 0 || !open(n) || !open(n.up()) || !floorSolid(n)) continue;
+                double d = Vec3d.ofBottomCenter(n).squaredDistanceTo(pos);
+                if (d < bestD && d < 1.5 * 1.5) {
+                    best = n;
+                    bestD = d;
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Ein Nachbarfeld (auch schraeg), in das er hineinlaufen koennte, ohne Boden: darunter Lava oder mehr als
+     * {@link #EDGE_DROP} Bloecke frei.
+     */
+    private boolean dangerousDropNear(BlockPos feet) {
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                BlockPos n = feet.add(dx, 0, dz);
+                if (!open(n) || env.fluid(n) || floorSolid(n)) continue;
+                for (int k = 1; ; k++) {
+                    BlockPos c = n.down(k);
+                    if (env.lava(c)) return true;
+                    if (solid(c)) break;
+                    if (k > EDGE_DROP) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Tasten zum Feld hin, relativ zum aktuellen Blick (der Kopf kann dabei woanders hinschauen); Sprint geradeaus. */
     private void steer(BlockPos next) {
         Vec3d goal = Vec3d.ofBottomCenter(next), pos = env.pos();
@@ -1746,9 +1923,18 @@ final class DebrisTunnel {
         env.press(TunnelEnv.Key.BACK, along < -0.1);
         env.press(TunnelEnv.Key.RIGHT, side > 0.1);
         env.press(TunnelEnv.Key.LEFT, side < -0.1);
-        boolean up = next.getY() > standPos().getY();
-        env.press(TunnelEnv.Key.JUMP, env.onGround() && (up && Math.hypot(dx, dz) < 1.3 || env.horizontalCollision()));
-        env.press(TunnelEnv.Key.SPRINT, along > 0.5 && Math.abs(side) < 0.3 && !up && env.food() > 6);
+        int rise = next.getY() - standPos().getY();
+        boolean up = rise > 0;
+        // Neben einem Loch mit Lava darunter oder tiefem Absturz: schleichen (faellt nicht ueber die Kante), nicht springen
+        // (auch neben dem Zielfeld: mit Schwung geht es leicht ein Feld zu weit)
+        // Nicht, wenn das Zielfeld selbst keinen Boden hat (geplanter Sprung hinunter) - Schleichen wuerde ihn festhalten
+        boolean edge = rise >= 0 && env.onGround() && floorSolid(next)
+            && (dangerousDropNear(standPos()) || dangerousDropNear(next));
+        if (edge || edgeSneak) env.press(TunnelEnv.Key.SNEAK, edge);
+        edgeSneak = edge;
+        // Abwaerts nie springen oder sprinten: mit Schwung geht es ueber die Stufe hinaus (dahinter kann eine Grube sein)
+        env.press(TunnelEnv.Key.JUMP, env.onGround() && (up && Math.hypot(dx, dz) < 1.3 || rise == 0 && !edge && env.horizontalCollision()));
+        env.press(TunnelEnv.Key.SPRINT, along > 0.5 && Math.abs(side) < 0.3 && rise == 0 && !edge && env.food() > 6);
     }
 
     /** Der Block liegt im Weg der naechsten Felder (wird ohnehin gleich abgebaut). */
@@ -1842,8 +2028,8 @@ final class DebrisTunnel {
             brokeTarget(feet);
             return;
         }
-        // Jetzt (neu aufgedeckt) Lava daneben: sofort aufhoeren
-        if (!digSafe(target, null)) {
+        // Jetzt (neu aufgedeckt) Lava daneben: sofort aufhoeren (Debris nur, wenn er das Loch nicht zusetzen kann)
+        if (targetDebris ? !debrisDiggable(target, null) : !digSafe(target, null)) {
             env.cancelBreaking();
             if (targetDebris) targetDropped(target, "liquid_revealed_next_to_it", true);
             avoid(target);
@@ -1851,8 +2037,20 @@ final class DebrisTunnel {
             dropPath("target_unsafe");
             return;
         }
-        // Liegt (noch) unter den eigenen Fuessen: erst weitergehen, der Weg bleibt
-        if (!digSafe(target, feet)) {
+        // Liegt (noch) unter den eigenen Fuessen: erst weitergehen, der Weg bleibt. Debris an Lava: nur, wenn er das Loch
+        // von hier aus zusetzen kann
+        BlockPos sealHere = targetDebris && !env.breaking() ? sealCellFor(target) : null;
+        if (sealHere != null && !canSealFrom(env.eyePos(), sealHere, target)) {
+            // Nicht jeden Tick neu: spaeter nochmal von einem anderen Stand, nach BLOCK_FAILS lassen
+            boolean last = fails.merge(target, 1, Integer::sum) >= BLOCK_FAILS;
+            targetDropped(target, "cannot_seal_from_here", last);
+            if (last) avoid(target);
+            else debrisLater.put(target, env.millis() + RETRY_MS);
+            env.cancelBreaking();
+            target = null;
+            return;
+        }
+        if (targetDebris ? !debrisDiggable(target, feet) : !digSafe(target, feet)) {
             env.cancelBreaking();
             target = null;
             return;
@@ -2025,6 +2223,15 @@ final class DebrisTunnel {
         clearExposureSnapshot();
         if (targetDebris) {
             debrisBroken++;
+            // Lava daneben/darueber: Drop holen, dann das Loch zusetzen, bevor sie zu ihm fliesst. Lava nur darunter:
+            // sofort einen Block hinein - sonst schwimmt der Drop dort, einen Block zu tief zum Aufheben
+            BlockPos seal = sealCellFor(target);
+            if (seal != null && host.buildSlot() >= 0) {
+                sealCell = seal;
+                sealWait = seal.equals(target);
+                sealTicks = 0;
+                aimTicks = 0;
+            }
             // Debris weg: zuerst den Drop holen (faellt er runter, hinterher) - nicht weitergraben
             lastDebrisBreak = target;
             collectUntil = env.millis() + 4000;
@@ -2165,6 +2372,76 @@ final class DebrisTunnel {
         return true;
     }
 
+    /**
+     * Debris abbauen? Wie {@link #digSafe}, aber Kies darueber ist egal (er steht nie darunter, siehe {@link #stands})
+     * und Lava/Wasser seitlich oder darueber auch - wenn er danach das Loch zusetzen kann. Lava darunter steigt nicht.
+     */
+    private boolean debrisDiggable(BlockPos d, BlockPos feet) {
+        if (digSafe(d, feet)) return true;
+        if (avoiding(d) || !env.debris(d) || env.fluid(d) || env.blockEntity(d)) return false;
+        if (feet != null && d.getX() == feet.getX() && d.getZ() == feet.getZ() && d.getY() < feet.getY()) return false;
+        // Lava darunter steigt nicht, nimmt aber den Drop: auch dann Bloecke zum Zusetzen noetig
+        return !needsSeal(d) && !env.fluid(d.down()) || host.buildSlot() >= 0;
+    }
+
+    /** Fluessigkeit seitlich oder darueber: fliesst nach dem Abbau ins Loch und weiter. */
+    private boolean needsSeal(BlockPos d) {
+        for (Direction dir : Direction.values()) {
+            if (dir != Direction.DOWN && env.fluid(d.offset(dir))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Nach dem Abbau von Debris an Lava: stehen bleiben, bis der Drop aufgehoben ist (hoechstens {@link #SEAL_WAIT}),
+     * dabei schon auf eine Setzflaeche im Loch zielen, dann einen Block hineinsetzen. Geht das nicht, zurueckweichen.
+     * @return true, solange er damit beschaeftigt ist
+     */
+    private boolean sealTick(BlockPos feet) {
+        BlockPos c = sealCell;
+        sealTicks++;
+        releaseMovement();
+        if (!open(c) && !env.fluid(c)) {
+            sealCell = null; // schon zu (Kies nachgerutscht, Block gesetzt)
+            return false;
+        }
+        int slot = host.buildSlot();
+        Vec3d aim = slot >= 0 ? visibleFace(c, true) : null;
+        if (aim != null && sealTicks <= SEAL_LIMIT) {
+            if (env.selectedSlot() != slot) env.selectSlot(slot);
+            BlockHitResult hit = env.crosshair();
+            boolean onFace = hit != null && hit.getBlockPos().offset(hit.getSide()).equals(c) && solid(hit.getBlockPos());
+            if (!onFace) {
+                aimTicks = 0;
+                env.lookAt(aim);
+                return true;
+            }
+            // Drop noch nicht aufgehoben und die Lava noch nicht im Loch: warten (er zielt schon)
+            if (sealWait && looseDebris() && sealTicks < SEAL_WAIT && !env.fluid(c)) return true;
+            if (++aimTicks >= 2 && env.place(hit)) {
+                aimTicks = 0;
+                sealCell = null;
+                diagnosticAt("debris_sealed", c, Map.of("ticks", sealTicks));
+                return true;
+            }
+            return true;
+        }
+        // Keine Setzflaeche (oder keine Bloecke): weg vom Loch, die Lava-Flucht faengt den Rest ab
+        sealCell = null;
+        diagnosticAt("debris_seal_failed", c, Map.of("ticks", sealTicks, "blocks", slot >= 0));
+        Direction away = Direction.getFacing(feet.getX() - c.getX(), 0, feet.getZ() - c.getZ());
+        List<BlockPos> back = new ArrayList<>();
+        BlockPos at = feet;
+        for (int i = 0; i < 3 && away.getAxis() != Direction.Axis.Y; i++) {
+            BlockPos n = at.offset(away);
+            if (edge(at, n, false) != 0) break;
+            back.add(n);
+            at = n;
+        }
+        if (!back.isEmpty()) setPath(back, "retreat");
+        return !back.isEmpty();
+    }
+
     /** Ueber {@code b} liegt Kies/Sand, der nachrutschen wuerde - nur echter (an Luft), im Gestein zeigt der Anti-Xray falsche. */
     private boolean fallsOn(BlockPos b) {
         BlockPos up = b.up();
@@ -2255,7 +2532,7 @@ final class DebrisTunnel {
     }
 
     private boolean visibleWithOneBlockCover(BlockPos ore) {
-        return AncientCoverage.visibleFrom(ore, this::openAt);
+        return AncientCoverage.revealedFrom(ore, this::openAt);
     }
 
     private boolean openAt(long position) {
@@ -2263,12 +2540,18 @@ final class DebrisTunnel {
         return env.loadedChunk(openingPos.getX() >> 4, openingPos.getZ() >> 4) && open(openingPos);
     }
 
+    /** Nur fuer den Simulator: was der letzte Erz-Scan gefunden hat. */
+    List<BlockPos> scannedDebris() {
+        return seen;
+    }
+
     /** Nur fuer den Simulator-Mitschnitt: der innere Zustand in einer Zeile. */
     String debugState() {
-        return String.format(Locale.ROOT, "kind=%s next=%s len=%d target=%s bridge=%s/%s still=%d frontier=%s",
+        return String.format(Locale.ROOT, "kind=%s next=%s len=%d target=%s%s bridge=%s/%s still=%d frontier=%s shaft=%s seal=%s",
             pathKind, path.isEmpty() ? "-" : path.peekFirst().toShortString(), path.size(),
-            target == null ? "-" : target.toShortString(), bridge == null ? "-" : bridge.toShortString(), bridgeDir, stillTicks,
-            frontier == null ? "-" : frontier.toShortString());
+            target == null ? "-" : target.toShortString(), targetDebris ? "(D)" : "", bridge == null ? "-" : bridge.toShortString(),
+            bridgeDir, stillTicks, frontier == null ? "-" : frontier.toShortString(), shaftDig == null ? "-" : shaftDig.toShortString(),
+            sealCell == null ? "-" : sealCell.toShortString());
     }
 
     long revealedRock() {

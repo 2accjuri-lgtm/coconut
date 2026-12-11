@@ -119,6 +119,23 @@ final class AncientCoverage {
         return false;
     }
 
+    /**
+     * Schickt der Server diesen Block echt? Ja, wenn ein offenes Feld hoechstens 2 Schritte entfernt liegt (auch schraeg:
+     * Paper-Anti-Xray deckt beim Abbau mit Radius 2 auf, als Raute). Fuer Erz; die Gestein-Zaehlung nutzt weiter
+     * {@link #visibleFrom}.
+     */
+    static boolean revealedFrom(BlockPos ore, LongPredicate open) {
+        if (visibleFrom(ore, open)) return true;
+        int x = ore.getX(), y = ore.getY(), z = ore.getZ();
+        for (int a = -1; a <= 1; a += 2) {
+            for (int b = -1; b <= 1; b += 2) {
+                if (open.test(BlockPos.asLong(x + a, y + b, z)) || open.test(BlockPos.asLong(x + a, y, z + b))
+                    || open.test(BlockPos.asLong(x, y + a, z + b))) return true;
+            }
+        }
+        return false;
+    }
+
     static Corridor toward(BlockPos start, BlockPos goal, Direction direction, int budget,
                            ToIntBiFunction<BlockPos, BlockPos> edge) {
         List<BlockPos> steps = new ArrayList<>();
