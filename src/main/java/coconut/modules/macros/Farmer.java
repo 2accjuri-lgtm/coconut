@@ -395,6 +395,8 @@ public class Farmer extends Module {
     private static final int SHOP_CLICK_DELAY = 4;
     /** Nachkauf fehlgeschlagen: diese Ware erst nach 2 min wieder; zwischen zwei Shop-Gaengen mindestens 5 s. */
     private static final int SHOP_RETRY = 2400;
+    /** XP-Kauf gescheitert, und ohne Reparatur geht keine Spitzhacke mehr: schon nach 30 s wieder. */
+    private static final int XP_BLOCKED_RETRY = 600;
     private static final int TOTEM_RETRY = 600;
     private static final int SHOP_GAP = 100;
     /** Keine Schaufel: so oft (Ticks) neu im /ah suchen, bis eine da ist. */
@@ -1318,6 +1320,10 @@ public class Farmer extends Module {
         // Spitzhacke: seit 5 min schlaegt jede Wahl fehl (zuletzt vor hoechstens 30 s - keine alte Einzelpanne)
         if (toolFailSince > 0 && now - toolFailSince > MISSING_LIMIT_MS && now - toolFailAt < 30_000) {
             toolFailSince = 0;
+            if (kind().nether()) {
+                keepGoing("tool", "Seit 5 min keine brauchbare Spitzhacke (XP-Kauf scheitert, Server-Menüs?)");
+                return true;
+            }
             stop("Seit 5 min keine brauchbare Spitzhacke (Reparatur?) - Farmer angehalten.");
             return true;
         }
@@ -1329,7 +1335,12 @@ public class Farmer extends Module {
         } else if (now - missingSeenAt > 15_000) missingSince = 0;
         if (missingSince > 0 && now - missingSince > MISSING_LIMIT_MS && now - missingSeenAt < 15_000) {
             missingSince = 0;
-            stop("Seit 5 min " + (missingWhat != null ? missingWhat : missingLast) + " - Farmer angehalten.");
+            String what = missingWhat != null ? missingWhat : missingLast;
+            if (kind().nether()) {
+                keepGoing("missing", "Seit 5 min " + what);
+                return true;
+            }
+            stop("Seit 5 min " + what + " - Farmer angehalten.");
             return true;
         }
         boolean waiting = phase == Phase.FARM || phase == Phase.SCAN;
@@ -1528,7 +1539,7 @@ public class Farmer extends Module {
         if (waitForTotem()) return;
         if (bestShovel() < 0) {
             missingWhat = "kein brauchbares Werkzeug (Reparatur?)";
-            if (ancient && pickaxeMode.get() == PickaxeMode.Area) {
+            if (ancient && pickaxeMode.get() == PickaxeMode.Area && !hasAreaPickaxe()) {
                 stop("Keine brauchbare 3×3-Spitzhacke. Prüfe den 3×3-Marker oder wähle Auto.");
                 return;
             }
@@ -3378,6 +3389,12 @@ public class Farmer extends Module {
         return AreaPickaxe.matches(stack, areaMarker.get());
     }
 
+    /** Irgendeine 3×3-Spitzhacke dabei, auch eine, die gerade repariert werden muss? */
+    private boolean hasAreaPickaxe() {
+        for (int i = 0; i < 36; i++) if (isAreaPickaxe(mc.player.getInventory().getStack(i))) return true;
+        return isAreaPickaxe(mc.player.getOffHandStack());
+    }
+
     private int bestAncientTool(BlockState block, boolean allowArea) {
         PlayerInventory inventory = mc.player.getInventory();
         int best = -1;
@@ -3465,7 +3482,8 @@ public class Farmer extends Module {
     private boolean selectShovel() {
         PlayerInventory inv = mc.player.getInventory();
         int best = bestShovel();
-        if (best < 0 && ancient && pickaxeMode.get() == PickaxeMode.Area) {
+        // Gar keine 3×3-Spitzhacke dabei: Einstellung falsch, Warten hilft nicht. Nur beschaedigt: reparieren wie sonst
+        if (best < 0 && ancient && pickaxeMode.get() == PickaxeMode.Area && !hasAreaPickaxe()) {
             stop("Keine brauchbare 3×3-Spitzhacke. Prüfe den 3×3-Marker oder wähle Auto.");
             return false;
         }
@@ -3897,7 +3915,10 @@ public class Farmer extends Module {
             else totemFails = 0;
             totemRetry = TOTEM_RETRY << Math.min(3, Math.max(0, totemFails - 1));
         }
-        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : w.equals("totem") && ancient ? totemRetry : SHOP_RETRY);
+        // XP und keine Spitzhacke mehr frei: ohne Reparatur steht er - darum schon nach 30 s wieder versuchen
+        boolean xpBlocks = ancient && failed.contains("xp") && bestShovel() < 0;
+        for (String w : failed) needCooldown.put(w, w.equals("shovel") ? SHOVEL_RETRY : w.equals("totem") && ancient ? totemRetry
+            : w.equals("xp") && xpBlocks ? XP_BLOCKED_RETRY : SHOP_RETRY);
         if (failed.contains("shovel")) info("Keine passende " + kind().toolName() + " gekauft - neuer Versuch in %d s.", SHOVEL_RETRY / 20);
         else if (failed.contains("totem") && ancient && totemFails >= 3) warning("Totems lassen sich seit %d Versuchen nicht kaufen (Geld?) - neuer Versuch in %d s.", totemFails, totemRetry / 20);
         else if (failed.contains("totem") && ancient) info("Totem-Vorrat noch zu niedrig - neuer Versuch in %d s.", totemRetry / 20);
@@ -4351,6 +4372,19 @@ public class Farmer extends Module {
     /** Ein fremdes Behaelter-Fenster (Server-Menue) - nicht das eigene Inventar. */
     private static boolean isContainer(Screen s) {
         return s instanceof HandledScreen<?> && !(s instanceof InventoryScreen) && !(s instanceof CreativeInventoryScreen);
+    }
+
+    /**
+     * Debris: nie abschalten. Statt der Notbremse ein /rtp - die Server-Menues (/order, /shop) bleiben manchmal
+     * 20-40 min stumm und kommen oft nach einem Weltwechsel wieder. Danach Einkauf sofort neu versuchen.
+     */
+    private void keepGoing(String cause, String why) {
+        if (diagnostics.recording()) diagnostics.event("keep_going", Map.of("phase", phase.name(), "cause", cause));
+        warning("%s - der Farmer bleibt an und versucht es nach /rtp weiter.", why);
+        needCooldown.remove("xp");
+        needCooldown.remove("totem");
+        if (phase == Phase.SHOP && shopRun.running()) return; // laufender Einkauf darf erst fertig werden
+        startRtp(null);
     }
 
     private void stop(String why) {
