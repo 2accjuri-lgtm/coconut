@@ -298,6 +298,12 @@ public class Farmer extends Module {
     private static final int SPAWN_WAIT = 300;
     /** Ab so vielen Plaetzen Muell: gleich wegwerfen (vor jedem /rtp fliegt ohnehin alles raus). */
     private static final int TRASH_SLOTS = 3;
+    /**
+     * Debris: so viele Plaetze bleiben immer ganz leer. Der Server zaehlt nur leere Plaetze - ohne sie geht kein
+     * /order ("Dein Inventar ist voll"), kein XP-Kauf ("Kein Platz") und damit keine Reparatur, und /rtp klappte
+     * auch nicht mehr (2026-12-12: 20 Stapel Netherrack, kein leerer Platz, ein angefangener Debris-Stapel).
+     */
+    private static final int KEEP_FREE = 3;
     /** Wegwerfen: so steil nach oben (Grad, negativ = hoch), hoechstens so lange darauf warten. */
     private static final float DROP_PITCH = -40;
     private static final int DROP_AIM_TICKS = 30;
@@ -2826,11 +2832,12 @@ public class Farmer extends Module {
     }
 
     /**
-     * Debris: wird gerade Platz gebraucht? Kein Platz mehr fuer Debris (voll), oder es fehlen Totems und fuer den
+     * Debris: wird gerade Platz gebraucht? Kein Platz mehr fuer Debris (voll), weniger als {@link #KEEP_FREE} leere
+     * Plaetze, oder es fehlen Totems und fuer den
      * Nachkauf ist zu wenig frei (Totems stapeln nicht - jedes braucht einen Platz).
      */
     private boolean needRoom() {
-        if (inventoryFull()) return true;
+        if (inventoryFull() || freeSlots() < KEEP_FREE) return true;
         if (freeSlots() == 0 && due("xp", shopXpNeeded())) return true;
         return due("totem", totemRestockEnabled() && totems() < totemRefillThreshold())
             && freeSlots() <= totemStock() - totems();
