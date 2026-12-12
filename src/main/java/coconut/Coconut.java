@@ -103,6 +103,7 @@ public class Coconut implements ClientModInitializer {
         OwnWater.init();
         Statistics.init();
         AncientSearchRecording.init();
+        coconut.util.misc.NoRiskHudCache.init();
 
         EVENTS.subscribe(Coconut.class);
 
