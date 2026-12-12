@@ -373,16 +373,21 @@ public class Farmer extends Module {
     private static final int COLLECT_AT = 6;
 
     // /rtp
-    /** Weder /rtp-Menue noch Antwort: nach so vielen Ticks (2 s) auf den direkten Teleport warten (frueher 5 s). */
-    private static final int MENU_TIMEOUT = 40;
+    /** So lange (5 s) auf das /rtp-Menue warten. Es kommt sonst nach 0,2 s (laengstens 1,5 s gemessen). */
+    private static final int MENU_TIMEOUT = 100;
+    /**
+     * Kein /rtp-Menue: nach 15 s neu senden. Ohne Menue kam fast nie ein Teleport (18 von 922 Mal) - auf HugoSMP
+     * gehen dann fuer ein Konto oft 5-80 min gar keine Menues auf. Warten bringt nichts, alle 15 s neu versuchen.
+     */
+    private static final int NO_MENU_GAP = 300;
     /** HugoSMP: "... weil dein Inventar gerade gespeichert oder geladen wird" - nach 3 s nochmal (303-mal in den Logs). */
     private static final String INVENTORY_BUSY = "gespeichert oder geladen";
     private static final int INVENTORY_BUSY_GAP = 60;
     /**
-     * So lange (2 min) nach dem Klick im /rtp-Menue auf den Teleport warten. Frueher 20 s: der Server braucht inzwischen
-     * oft laenger - 894 von 1367 Wartezeiten liefen ab, und ein neues /rtp faengt beim Server wieder von vorn an.
+     * So lange (45 s) nach dem Klick im /rtp-Menue auf den Teleport warten. Gemessen: meist unter 2 s, hoechstens 20 s
+     * (813 Teleports); 45 s lassen Luft, falls der Server mal laenger braucht.
      */
-    private static final int TELEPORT_TIMEOUT = 2400;
+    private static final int TELEPORT_TIMEOUT = 900;
     /** /rtp hat keine Abklingzeit: nach einem Fehlschlag nur kurz warten (2 s). */
     private static final int RTP_GAP = 40;
     private static final int MAX_RTP_FAILS = 30;
@@ -1661,13 +1666,11 @@ public class Farmer extends Module {
             return;
         }
         if (--timer <= 0) {
-            // Kein Menue: vielleicht teleportiert der Server direkt - noch etwas warten, ausser er hat schon geantwortet
-            if (replyToRtp() != null) {
-                rtpFailed("Kein /rtp-Menue");
-                return;
-            }
-            phase = Phase.RTP_WAIT;
-            timer = TELEPORT_TIMEOUT;
+            // Kein Menue: dann kommt auch kein Teleport (Server-Menues gehen gerade nicht auf) - nicht warten, bald neu senden
+            if (diagnostics.recording()) diagnostics.event("rtp_no_menu", Map.of("attempt", rtpFails + 1));
+            boolean answered = replyToRtp() != null;
+            rtpFailed("Kein /rtp-Menue (Server-Menues gehen gerade nicht auf)");
+            if (!answered && phase == Phase.RTP && rtpGap < NO_MENU_GAP) rtpGap = NO_MENU_GAP;
         }
     }
 
@@ -1687,7 +1690,7 @@ public class Farmer extends Module {
         }
         if (--timer <= 0) {
             if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
-            rtpFailed("Kein Teleport nach /rtp (2 min gewartet)");
+            rtpFailed("Kein Teleport nach /rtp (45 s gewartet)");
         }
     }
 
