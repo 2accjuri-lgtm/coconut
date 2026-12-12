@@ -378,7 +378,11 @@ public class Farmer extends Module {
     /** HugoSMP: "... weil dein Inventar gerade gespeichert oder geladen wird" - nach 3 s nochmal (303-mal in den Logs). */
     private static final String INVENTORY_BUSY = "gespeichert oder geladen";
     private static final int INVENTORY_BUSY_GAP = 60;
-    private static final int TELEPORT_TIMEOUT = 400;
+    /**
+     * So lange (2 min) nach dem Klick im /rtp-Menue auf den Teleport warten. Frueher 20 s: der Server braucht inzwischen
+     * oft laenger - 894 von 1367 Wartezeiten liefen ab, und ein neues /rtp faengt beim Server wieder von vorn an.
+     */
+    private static final int TELEPORT_TIMEOUT = 2400;
     /** /rtp hat keine Abklingzeit: nach einem Fehlschlag nur kurz warten (2 s). */
     private static final int RTP_GAP = 40;
     private static final int MAX_RTP_FAILS = 30;
@@ -1365,7 +1369,9 @@ public class Farmer extends Module {
     private boolean watchdog() {
         BlockPos pos = mc.player.getBlockPos();
         int inv = inventorySignature();
-        boolean waiting = phase == Phase.RTP_WAIT || inventoryFull() && orderCooldown > 0;
+        // Jedes /rtp-Warten zaehlt (auch die Pause vor dem naechsten Versuch, bis 2 min) - es wiederholt sich selbst
+        boolean waiting = phase == Phase.RTP || phase == Phase.RTP_MENU || phase == Phase.RTP_WAIT
+            || inventoryFull() && orderCooldown > 0;
         if (waiting || !pos.equals(watchPos) || phase != watchPhase || inv != watchInv) {
             watchPos = pos;
             watchPhase = phase;
@@ -1672,9 +1678,16 @@ public class Farmer extends Module {
             beginSettle();
             return;
         }
+        // Lange warten lohnt nur, solange der Server nicht schon abgelehnt hat ("Inventar wird gespeichert")
+        String reply = replyToRtp();
+        if (reply != null && reply.contains(INVENTORY_BUSY)) {
+            if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
+            rtpFailed("Server speichert gerade das Inventar");
+            return;
+        }
         if (--timer <= 0) {
             if (isContainer(mc.currentScreen)) mc.player.closeHandledScreen();
-            rtpFailed("Kein Teleport nach /rtp (im Kampf?)");
+            rtpFailed("Kein Teleport nach /rtp (2 min gewartet)");
         }
     }
 
