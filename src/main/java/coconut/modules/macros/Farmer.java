@@ -30,6 +30,7 @@ import coconut.setting.SettingGroup;
 import coconut.util.player.InvUtils;
 import coconut.util.player.MacroScreens;
 import coconut.util.player.SmoothLook;
+import coconut.util.misc.Reconnector;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -380,6 +381,8 @@ public class Farmer extends Module {
      * gehen dann fuer ein Konto oft 5-80 min gar keine Menues auf. Warten bringt nichts, alle 15 s neu versuchen.
      */
     private static final int NO_MENU_GAP = 300;
+    /** So viele Menues (/rtp, /order) hintereinander nicht aufgegangen: neu verbinden (hoechstens alle 5 min). */
+    private static final int MENU_MISSES_RECONNECT = 3;
     /** HugoSMP: "... weil dein Inventar gerade gespeichert oder geladen wird" - nach 3 s nochmal (303-mal in den Logs). */
     private static final String INVENTORY_BUSY = "gespeichert oder geladen";
     private static final int INVENTORY_BUSY_GAP = 60;
@@ -579,6 +582,8 @@ public class Farmer extends Module {
     // /rtp
     private int rtpFails;
     private int rtpGap;
+    /** Menues hintereinander, die nicht aufgingen - ein offenes Menue setzt zurueck. */
+    private int menuMisses;
     private ClientWorld rtpWorld;
     private Vec3d rtpPos;
 
@@ -893,6 +898,12 @@ public class Farmer extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
+        // Verbindung wird gerade neu aufgebaut: nichts mehr senden, bis man wieder drin ist
+        if (Reconnector.pending()) {
+            releaseKeys();
+            return;
+        }
+        if (isContainer(mc.currentScreen)) menuMisses = 0;
         if (!ancient) {
             tickFarmer();
             return;
@@ -1671,7 +1682,28 @@ public class Farmer extends Module {
             boolean answered = replyToRtp() != null;
             rtpFailed("Kein /rtp-Menue (Server-Menues gehen gerade nicht auf)");
             if (!answered && phase == Phase.RTP && rtpGap < NO_MENU_GAP) rtpGap = NO_MENU_GAP;
+            if (!answered && menuMissed() && phase == Phase.RTP) {
+                // Nach dem Wiederverbinden gleich das naechste /rtp
+                rtpGap = 0;
+                rtpFails = 0;
+                timer = 0;
+            }
         }
+    }
+
+    /**
+     * Ein Menue ging nicht auf. Nach {@link #MENU_MISSES_RECONNECT} hintereinander neu verbinden - auf HugoSMP oeffnet
+     * der Server einem Konto sonst oft 5-80 min lang gar keine Menues. Der Farmer bleibt an und macht danach weiter.
+     *
+     * @return true, wenn jetzt neu verbunden wird
+     */
+    private boolean menuMissed() {
+        if (++menuMisses < MENU_MISSES_RECONNECT || !Reconnector.canReconnect(System.currentTimeMillis())) return false;
+        int misses = menuMisses;
+        menuMisses = 0;
+        if (diagnostics.recording()) diagnostics.event("reconnect", Map.of("phase", phase.name(), "menu_misses", misses));
+        warning("%d Server-Menues hintereinander gingen nicht auf - verbinde neu.", misses);
+        return Reconnector.reconnect(misses + " Menues gingen nicht auf");
     }
 
     private void rtpWaitTick() {
@@ -4089,6 +4121,11 @@ public class Farmer extends Module {
                 "server", serverText == null ? "" : serverText));
         }
         if (mc.currentScreen instanceof HandledScreen<?> hs && isContainer(hs)) dumpOrderMenu(hs.getScreenHandler(), "fehler-" + orderStep.name().toLowerCase(Locale.ROOT));
+        if (mc.currentScreen == null && "Menue ging nicht auf".equals(problem) && menuMissed()) {
+            // Nach dem Wiederverbinden die Lieferung von vorn
+            orderRetries = 0;
+            return;
+        }
         if (orderRetries < ORDER_RETRIES) {
             orderRetries++;
             info("%s (%s) - gleich nochmal (%d/%d).", problem, orderStep.name().toLowerCase(Locale.ROOT).replace('_', ' '), orderRetries, ORDER_RETRIES);
