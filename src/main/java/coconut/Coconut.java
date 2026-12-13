@@ -104,6 +104,7 @@ public class Coconut implements ClientModInitializer {
         Statistics.init();
         AncientSearchRecording.init();
         coconut.util.misc.NoRiskHudCache.init();
+        coconut.util.misc.InventoryCloseSync.init();
 
         EVENTS.subscribe(Coconut.class);
 
