@@ -389,7 +389,10 @@ tasks.register('allJars', Copy) {
 	description = 'Baut Coconut fuer 1.21.11, 26.1.2 und 26.2 und legt alle Jars nach build/dist.'
 	dependsOn 'build'
 	portVersions.each { dependsOn jarTaskName(it) }
-	from(tasks.named('remapJar'))
+	// Im dist-Ordner (und damit im Release) traegt jedes Jar seine Minecraft-Version im Namen.
+	from(tasks.named('remapJar')) {
+		rename { "coconut-${project.minecraft_version}.jar" }
+	}
 	portVersions.each { v ->
 		from(file("versions/${v}/build/libs")) {
 			include "*-${v}.jar"
