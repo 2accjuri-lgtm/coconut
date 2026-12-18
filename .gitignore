@@ -10,3 +10,11 @@ cryptolens.properties
 
 # IDE
 .idea/
+
+# Versions-Builds (26.1.2 / 26.2): erzeugte Quellen und Build-Ausgaben
+versions/*/work/
+versions/*/.gen/
+versions/*/build/
+versions/*/.gradle/
+versions/*/run/
+versions/**/__pycache__/

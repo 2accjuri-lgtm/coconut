@@ -1,0 +1,3 @@
+# Dateien aus der erzeugten Fassung, die es in dieser Version nicht gibt (pflegt port.py save)
+java/coconut/mixin/GameRendererAccessor.java
+java/coconut/render/CoconutVertexFormatElements.java

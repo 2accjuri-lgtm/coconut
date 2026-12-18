@@ -1,0 +1,105 @@
+// Coconut fuer Minecraft 26.1.2. Die Quellen in work/ erzeugt versions/tools/port.py aus dem
+// 1.21.11-Code (siehe Kopf von versions/tools/port.py) - dort nichts dauerhaft aendern ohne `port.py save 26.1.2`.
+plugins {
+	id 'net.fabricmc.fabric-loom' version '1.17.19'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+repositories {
+	maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+	mavenCentral()
+}
+
+sourceSets {
+	main {
+		java.srcDirs = ['work/src/main/java']
+		resources.srcDirs = ['work/src/main/resources']
+	}
+}
+
+loom {
+	accessWidenerPath = file('work/src/main/resources/coconut.accesswidener')
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+processResources {
+	inputs.property "version", project.version
+	filesMatching("fabric.mod.json") {
+		expand "version": project.version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+	it.options.encoding = 'UTF-8'
+	it.options.compilerArgs << '-Xmaxerrs' << '5000'
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+// Mixin-Pruefung gegen das echte Minecraft-Jar (versions/tools/mixincheck). Ohne Remap prueft sonst
+// niemand die Mixin-Strings - falsche Ziele fielen erst beim Start im Spiel auf.
+configurations { mixinCheck }
+dependencies { mixinCheck 'org.ow2.asm:asm-tree:9.10.1' }
+
+def checkClasspathFile = layout.buildDirectory.file('mixincheck/classpath.txt')
+tasks.register('checkMixins', Exec) {
+	group = 'verification'
+	description = 'Prueft alle Mixin-Ziele gegen Minecraft (ohne Spielstart).'
+	dependsOn tasks.classes
+	def checker = file('../tools/mixincheck/MixinCheck.java')
+	inputs.files(sourceSets.main.output.classesDirs, checker)
+	outputs.upToDateWhen { false }
+	doFirst {
+		def f = checkClasspathFile.get().asFile
+		f.parentFile.mkdirs()
+		f.text = sourceSets.main.compileClasspath.asPath
+	}
+	def javaBin = new File(System.getProperty('java.home'), 'bin/java').absolutePath
+	commandLine javaBin, '-cp', configurations.mixinCheck.asPath, checker.absolutePath,
+		sourceSets.main.output.classesDirs.singleFile.absolutePath,
+		file('work/src/main/resources/coconut.mixins.json').absolutePath,
+		'@' + checkClasspathFile.get().asFile.absolutePath
+}
+tasks.named('check') { dependsOn 'checkMixins' }
+
+// Probelauf: ./gradlew -p versions/<v> runAudit  startet den Client bis zum Titelbild, erzwingt alle
+// Mixins (versions/tools/audit, nicht im Jar) und beendet sich. Ergebnis: Zeile "COCONUT-AUDIT" im Log.
+sourceSets {
+	audit {
+		java.srcDirs = ['../tools/audit/java']
+		resources.srcDirs = ['../tools/audit/resources']
+		compileClasspath += sourceSets.main.compileClasspath
+		runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
+	}
+}
+
+loom {
+	mods {
+		coconut { sourceSet sourceSets.main }
+		'coconut-audit' { sourceSet sourceSets.audit }
+	}
+	runs {
+		audit {
+			client()
+			configName = 'Mixin-Audit'
+			source sourceSets.audit
+			runDir 'run'
+			ideConfigGenerated false
+		}
+	}
+}

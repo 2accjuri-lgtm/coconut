@@ -1,0 +1,8 @@
+# Dateien aus der erzeugten Fassung, die es in dieser Version nicht gibt (pflegt port.py save)
+java/coconut/iface/IGameRenderer.java
+java/coconut/mixin/InputAccessor.java
+java/coconut/mixin/PlayerInteractEntityC2SPacketAccessor.java
+java/coconut/mixin/ProjectionMatrix2Accessor.java
+java/coconut/util/render/NoopImmediateVertexConsumerProvider.java
+java/coconut/util/render/NoopOutlineVertexConsumerProvider.java
+java/coconut/util/render/NoopVertexConsumer.java

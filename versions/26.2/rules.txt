@@ -1,0 +1,24 @@
+# Regeln fuer 26.2 (Eingabe: fertige 26.1.2-Quellen). Format siehe Kopf von versions/tools/port.py
+
+# Entity-Typen-Konstanten liegen seit 26.2 in EntityTypes
+java \bEntityType\.(?=[A-Z][A-Z0-9_]*\b) => EntityTypes.
+java ^import net\.minecraft\.world\.entity\.EntityType; => import net.minecraft.world.entity.EntityType;\nimport net.minecraft.world.entity.EntityTypes;
+
+# Kamera, Render-Ziel, Bildschirm und HUD sind in 26.2 umgezogen
+java \.getMainCamera\(\) => .mainCamera()
+java (\b(?:mc|minecraft|client)|Minecraft\.getInstance\(\))\.getMainRenderTarget\(\) => \1.gameRenderer.mainRenderTarget()
+java (\b(?:mc|minecraft|client)|Minecraft\.getInstance\(\))\.screen\b(?!\s*=[^=]) => \1.gui.screen()
+java (\b(?:mc|minecraft|client)|Minecraft\.getInstance\(\))\.setScreen\( => \1.gui.setScreen(
+java (\b(?:mc|minecraft|client)|Minecraft\.getInstance\(\))\.gui\.getChat\(\) => \1.gui.hud.getChat()
+java \.options\.hideGui\b(?!\s*=[^=]) => .gui.hud.isHidden()
+java (\b(?:mc|minecraft|client)|Minecraft\.getInstance\(\))\.getOverlay\(\) => \1.gui.overlay()
+java \.levelRenderer\.allChanged\b => .levelExtractor.allChanged
+java \.levelRenderer::allChanged\b => .levelExtractor::allChanged
+java \bDRIPSTONE_THICKNESS\b => SPELEOTHEM_THICKNESS
+
+# Render-Pipelines: Vertex-Format und Primitiv getrennt
+java \.withVertexFormat\(([^,()]+), VertexFormat\.Mode\.(\w+)\) => .withVertexBinding(0, \1).withPrimitiveTopology(PrimitiveTopology.\2)
+
+# 26.2 rechnet mit umgekehrter Tiefe (nah = 1, fern = 0): Tiefentest und Shader-Vergleiche umdrehen
+java \bCompareOp\.LESS_THAN_OR_EQUAL\b => DepthStencilState.DEFAULT.depthTest()
+text *.frag texture\(u_Depth, uv\)\.r < 0\.99999 => texture(u_Depth, uv).r > 0.00001

@@ -1,0 +1,16 @@
+# Regeln fuer 26.1.2 (Eingabe: 1.21.11 mit Mojang-Namen). Format siehe Kopf von versions/tools/port.py
+#   rename <Regex>  =>  <Ersatz>          Pfad unter src/main umbenennen
+#   java   <Regex>  =>  <Ersatz>          in allen .java-Dateien ersetzen
+#   text   <Glob> <Regex>  =>  <Ersatz>   in passenden Ressourcen ersetzen
+
+# Shader heissen seit 26.1 .vert/.frag
+rename \.vsh$ => .vert
+rename \.fsh$ => .frag
+
+# Reine Umbenennungen in 26.1 (gleiches Paket, gleiche Bedeutung)
+java \bGuiGraphics\b => GuiGraphicsExtractor
+java \bClickType\b => ContainerInput
+java \bhandleInventoryMouseClick\b => handleContainerInput
+java \.displayClientMessage\((.+), false\); => .sendSystemMessage(\1);
+java \.displayClientMessage\((.+), true\); => .sendOverlayMessage(\1);
+java \bChunkPos\.asLong\( => ChunkPos.pack(

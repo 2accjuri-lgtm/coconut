@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "coconut-audit",
+  "version": "1.0.0",
+  "name": "Coconut Mixin-Audit (nur Probelauf)",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["coconut.audit.CoconutAudit"]
+  },
+  "depends": {
+    "coconut": "*",
+    "fabric-api": "*"
+  }
+}

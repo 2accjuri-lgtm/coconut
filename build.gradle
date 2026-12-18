@@ -330,3 +330,71 @@ tasks.matching { it.name == 'remapJar' }.configureEach {
 		inputFile.set(obfJar)
 	}
 }
+
+// ===========================================================================
+// WEITERE MINECRAFT-VERSIONEN: 26.1.2 und 26.2 aus DIESEM Quelltext.
+//
+//     ./gradlew allJars        -> build/dist/  (1.21.11 + 26.1.2 + 26.2)
+//
+// Kette: src (Yarn) -> mojangSources (Loom migrateMappings) -> port.py mojang
+//        -> port.py gen 26.1.2 -> port.py gen 26.2 -> je ein eigener Gradle-Build (Java 25)
+// in versions/<v>/. Was sich je Version unterscheidet, steht in versions/<v>/overlay + rules.txt.
+// Bricht es ab (Konflikt / Compile-Fehler in 26.x), steht oben in versions/tools/port.py, was zu tun ist.
+// ===========================================================================
+def portVersions = ['26.1.2', '26.2']
+def portPython = (project.findProperty('python') ?: 'python').toString()
+def portScript = file('versions/tools/port.py').absolutePath
+def gradlewCmd = file(System.getProperty('os.name').toLowerCase().contains('windows') ? 'gradlew.bat' : 'gradlew').absolutePath
+def portTaskName = { String v -> 'port' + v.replace('.', '_') }
+def jarTaskName = { String v -> 'jar' + v.replace('.', '_') }
+
+tasks.register('mojangSources', net.fabricmc.loom.task.MigrateMappingsTask) {
+	group = 'port'
+	description = 'Schreibt die 1.21.11-Quellen von Yarn auf Mojang-Namen um (Eingabe fuer 26.x).'
+	inputDir = file('src/main/java')
+	outputDir = layout.buildDirectory.dir('port/mojang-raw')
+	mappings = 'net.minecraft:mappings:1.21.11'
+	doFirst { delete layout.buildDirectory.dir('port/mojang-raw') }
+}
+
+tasks.register('portMojang', Exec) {
+	group = 'port'
+	description = 'Yarn-Reste in Mixin-Strings, Ressourcen und Access Widener auf Mojang-Namen.'
+	dependsOn 'mojangSources'
+	commandLine portPython, portScript, 'mojang'
+}
+
+portVersions.eachWithIndex { v, i ->
+	tasks.register(portTaskName(v), Exec) {
+		group = 'port'
+		description = "Erzeugt versions/${v}/work aus dem aktuellen Quelltext."
+		dependsOn(i == 0 ? 'portMojang' : portTaskName(portVersions[i - 1]))
+		commandLine portPython, portScript, 'gen', v
+	}
+
+	tasks.register(jarTaskName(v), Exec) {
+		group = 'port'
+		description = "Baut das Mod-Jar fuer Minecraft ${v} (versions/${v}/build/libs)."
+		dependsOn portTaskName(v)
+		if (i > 0) mustRunAfter jarTaskName(portVersions[i - 1])
+		def props = new Properties()
+		file("versions/${v}/gradle.properties").withInputStream { props.load(it) }
+		environment 'JAVA_HOME', props.getProperty('org.gradle.java.home')
+		commandLine gradlewCmd, '-p', file("versions/${v}").absolutePath, 'build', '--console=plain'
+	}
+}
+
+tasks.register('allJars', Copy) {
+	group = 'build'
+	description = 'Baut Coconut fuer 1.21.11, 26.1.2 und 26.2 und legt alle Jars nach build/dist.'
+	dependsOn 'build'
+	portVersions.each { dependsOn jarTaskName(it) }
+	from(tasks.named('remapJar'))
+	portVersions.each { v ->
+		from(file("versions/${v}/build/libs")) {
+			include "*-${v}.jar"
+		}
+	}
+	into layout.buildDirectory.dir('dist')
+	doFirst { delete layout.buildDirectory.dir('dist') }
+}
